@@ -1,0 +1,23 @@
+{
+  "flashinfer_version": "0.7.2.post1",
+  "upstream_prs": [
+    "https://github.com/flashinfer-ai/flashinfer/pull/7085",
+    "https://github.com/flashinfer-ai/flashinfer/pull/8740"
+  ],
+  "upstream_commits": [
+    "42af468a74861243ffe78ac36f196a06513d69ff",
+    "54a05f8647f41e5ea16a37ca69f9ceaa3c92c731"
+  ],
+  "files": {
+    "README.md": "6f85dcd528420569e342387091aef8d9487bc999bfa675bda2244bcd1e3debba",
+    "__init__.py": "1381ca7535e991fc7bfaae310f8c3ee0f252fae3cf6ad2295505a0ec871b03a2",
+    "_api.py": "d6abc97176c389c48648dc1432e339083f8dd2511fc3cadc194a09c2a386beeb",
+    "csrc/binding.cu": "9e1cb04e0892bc1d0e67cf2d941ae4de0f364926708739437527ca76b0e80204",
+    "csrc/decode_candidates.cuh": "7648a1dfd8165fee4a8e8bcf48845b3ff89e7338bc810e4db176b16c8fb77707",
+    "csrc/decode_common.cuh": "2554c3081bcc8a7e541dc57c19e8f5f6cfc5e9f2c4a52c30121ff682a57c2599",
+    "csrc/decode_scan.cuh": "1a799f27a3ceb758ccc402b8d83cb267359a2c957c6232978deb1977ea94d473",
+    "csrc/decode_select_long.cuh": "dc2097118f158d33b4fff854fed3b7d1aaa0c9d8a74603d239ab9053a06fa9df",
+    "csrc/decode_select_row.cuh": "9c5a584b573ad66680551d2c13ca6fb118498a83d21ede9a79e3e61d1d913e09",
+    "csrc/sm120_dsa_indexer.cuh": "94d4f8eaffed51dd165b0c9dcc1f62c5e565691d673974ac982408deca752361"
+  }
+}

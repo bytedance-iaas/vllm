@@ -463,6 +463,7 @@ def sparse_attn_indexer(
     candidate_block_size: int = 0,
     candidate_write: bool = False,
     topk_backend: str = "auto",
+    publisher_covers_topk: bool = False,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
@@ -532,6 +533,7 @@ def sparse_attn_indexer(
             candidate_blocks=candidate_blocks,
             candidate_block_size=candidate_block_size,
             candidate_write=candidate_write,
+            publisher_covers_topk=publisher_covers_topk,
         )
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
     assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
@@ -859,6 +861,65 @@ def sparse_attn_indexer(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
+        if (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and not has_prefill
+            and not use_pcp
+            and dcp_world_size == 1
+            and get_tp_group().world_size == 1
+            and candidate_blocks is not None
+            and not candidate_write
+            and publisher_covers_topk
+            and topk_backend in ("auto", "persistent")
+            and not use_fp4_cache
+            and q_scale is None
+            and head_dim == 128
+            and padded_q_quant_cast.dtype == torch.float8_e4m3fn
+            and padded_q_quant_cast.shape[2] in (32, 64)
+            and next_n == 1
+            and not needs_padded_path
+            and batch_size == num_decode_tokens > 0
+            and seq_lens.shape == (batch_size, 1)
+            and seq_lens.dtype == torch.int32
+            and weights.dtype == torch.float32
+            and candidate_blocks.dtype == torch.int32
+            and candidate_blocks.shape[0] >= batch_size
+            and topk_tokens in (512, 1024, 2048)
+            and kv_cache.shape[0] > 0
+            and kv_cache.shape[1] in (32, 64, 128, 256)
+            and 8 <= candidate_block_size <= min(kv_cache.shape[1], 128)
+            and candidate_block_size & (candidate_block_size - 1) == 0
+            and candidate_blocks.shape[1] * candidate_block_size <= 16384
+            and candidate_blocks.shape[1] * candidate_block_size
+            - (candidate_block_size - 1)
+            >= topk_tokens
+            and kv_cache[0].is_contiguous()
+            and kv_cache[0].numel() * kv_cache.element_size() >= kv_cache.shape[1] * 132
+            and kv_cache.data_ptr() % 16 == 0
+            and kv_cache.stride(0) * kv_cache.element_size() >= kv_cache.shape[1] * 132
+            and kv_cache.stride(0) * kv_cache.element_size() % 16 == 0
+            and decode_metadata.block_table.dtype == torch.int32
+            and decode_metadata.block_table.stride(1) == 1
+            and topk_indices_buffer[:batch_size, :topk_tokens].is_contiguous()
+        ):
+            from vllm.model_executor.kernels.attention.dsa.flashinfer_candidate import (
+                candidate_topk_paged,
+            )
+
+            candidate_topk_paged(
+                padded_q_quant_cast,
+                kv_cache,
+                weights[:batch_size],
+                seq_lens,
+                decode_metadata.block_table[:batch_size],
+                candidate_blocks[:batch_size],
+                candidate_block_size,
+                topk_indices_buffer[:batch_size, :topk_tokens],
+                attn_metadata_narrowed.max_seq_len,
+                topk_backend,
+            )
+            return topk_indices_buffer
         if current_platform.is_xpu():
             if padded_q_scale is not None:
                 raise RuntimeError("XPU fp8_paged_mqa_logits does not support FP4 Q")
@@ -987,6 +1048,7 @@ def sparse_attn_indexer_fake(
     candidate_block_size: int = 0,
     candidate_write: bool = False,
     topk_backend: str = "auto",
+    publisher_covers_topk: bool = False,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1054,6 +1116,16 @@ class SparseAttnIndexer(CustomOp):
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
+        config = vllm_config.model_config.hf_text_config
+        # The publisher writes distinct visible blocks and the complete short
+        # prefix. Resolve this contract outside forward/graph execution.
+        self.publisher_covers_topk = (
+            candidate_blocks is not None
+            and getattr(config, "candidate_source_layer_id", -1) >= 0
+            and candidate_blocks.shape[1] == getattr(config, "candidate_topk_blocks", 0)
+            and candidate_block_size == getattr(config, "candidate_block_size", 0)
+            and topk_tokens == getattr(config, "index_topk", 0)
+        )
         self._parallel_config = parallel_config
         self.dcp_world_size = parallel_config.decode_context_parallel_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
@@ -1151,6 +1223,7 @@ class SparseAttnIndexer(CustomOp):
             candidate_block_size=self.candidate_block_size,
             candidate_write=self.candidate_write,
             topk_backend=self.topk_backend,
+            publisher_covers_topk=self.publisher_covers_topk,
         )
 
     def forward_xpu(
