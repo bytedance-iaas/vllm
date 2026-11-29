@@ -26,8 +26,38 @@ def _copy_to_cpu(value, device=None, dtype=None, out=None):
     return tensor
 
 
+@pytest.mark.parametrize("pcp_size", [2, 4, 8])
+@pytest.mark.parametrize("shard_decode_requests", [False, True])
+@pytest.mark.parametrize("max_decode_query_len", [1, 6])
+def test_profile_budget_covers_mixed_rank_local_rows(
+    pcp_size, shard_decode_requests, max_decode_query_len
+):
+    manager = PCPManager(
+        pcp_world_size=pcp_size,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=shard_decode_requests,
+    )
+    for query_len in range(1, 4 * pcp_size**2 + 2):
+        for num_decodes in (0, 3, 7):
+            query_lens = np.array(
+                [max_decode_query_len] * num_decodes + [query_len] * (7 - num_decodes),
+                dtype=np.int32,
+            )
+            prefilling = np.arange(7) >= num_decodes
+            global_rows = int(query_lens.sum())
+            bound = manager.get_profile_num_tokens(
+                global_rows, len(query_lens), max_decode_query_len
+            )
+            assert manager.get_num_tokens_for_dispatch(query_lens, prefilling) <= bound
+            assert bound <= global_rows
+    if pcp_size == 8 and max_decode_query_len == 6:
+        assert manager.get_profile_num_tokens(16384, 32, max_decode_query_len) == 2216
+
+
 def _make_config(cudagraph_mode: CUDAGraphMode):
     return SimpleNamespace(
+        is_dsv41_full_prefill_pcp_mooncake=False,
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=2,
             decode_context_parallel_size=1,
