@@ -79,6 +79,7 @@ class EicTierManager(SecondaryTierManager):
         batch_chunks: int = 8,
         max_queued_jobs: int = 64,
         cuda_id: int = 0,
+        deduplicate_replicated_groups: bool = False,
         backpressure_detector: BackpressureDetector | None = None,
     ) -> None:
         super().__init__(
@@ -100,6 +101,10 @@ class EicTierManager(SecondaryTierManager):
         if offloading_spec.blocks_per_chunk != 1:
             raise ValueError("EIC direct layout requires one GPU block per chunk")
         config = offloading_spec.config
+        self._deduplicate = deduplicate_replicated_groups
+        self._ranks = config.parallel.world_size
+        self._bytes_per_rank = config.worker_kv_bytes_per_block
+        self._local_ranges = dict(config.packed_group_byte_ranges)
         self._group_ranges = {
             group: tuple(
                 (rank * config.worker_kv_bytes_per_block + begin,
@@ -138,6 +143,8 @@ class EicTierManager(SecondaryTierManager):
             "chunk_bytes": self.block_size_bytes,
             "group_ranges": self._group_ranges,
         }
+        if self._deduplicate:
+            identity["replica_dedup"] = True
         digest = hashlib.sha256(
             json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
@@ -187,10 +194,11 @@ class EicTierManager(SecondaryTierManager):
         self._rejected: list[tuple[TransferJob, JobResult]] = []
         self._lookup = _EicLookup(self)
 
-    def _keys(self, keys: Iterable[OffloadKey]):
+    def _keys(self, keys: Iterable[OffloadKey], replicas: Iterable[bool]):
         vector = self._sdk.StringVector()
-        for key in keys:
-            vector.append(self._prefix + key.hex())
+        for key, replica in zip(keys, replicas, strict=True):
+            suffix = (":r" if replica else ":f") if self._deduplicate else ""
+            vector.append(self._prefix + key.hex() + suffix)
         return vector
 
     def _outcomes(self, status, outcome, count: int, *, missing_ok: bool) -> list[bool]:
@@ -207,51 +215,106 @@ class EicTierManager(SecondaryTierManager):
             raise RuntimeError(f"EIC batch error {status}, outcomes={len(entries)}/{count}")
         return [item == code.SUCCESS for item in entries]
 
+    def _exist_batch(self, keys: list[OffloadKey], *, replica: bool) -> list[bool]:
+        if not keys:
+            return []
+        option = self._sdk.ExistOption()
+        option.ns = self._namespace
+        with self._sdk_lock:
+            status, result = self._storage.mexist(
+                self._keys(keys, [replica] * len(keys)), option
+            )
+        return self._outcomes(status, result, len(keys), missing_ok=True)
+
+    def _read_modes(self, keys: list[OffloadKey]) -> list[bool | None]:
+        """True uses the replica object, False the full object, None is absent."""
+        if not self._deduplicate:
+            return [False if found else None for found in self._exist_batch(keys, replica=False)]
+        replica = self._exist_batch(keys, replica=True)
+        remaining = [key for key, found in zip(keys, replica, strict=True) if not found]
+        full = iter(self._exist_batch(remaining, replica=False))
+        return [True if found else False if next(full) else None for found in replica]
+
     def exists(self, keys: list[OffloadKey]) -> list[bool]:
         found = []
         try:
             for start in range(0, len(keys), self._batch_chunks):
-                batch = keys[start : start + self._batch_chunks]
-                option = self._sdk.ExistOption()
-                option.ns = self._namespace
-                with self._sdk_lock:
-                    status, result = self._storage.mexist(self._keys(batch), option)
-                found.extend(self._outcomes(status, result, len(batch), missing_ok=True))
+                modes = self._read_modes(keys[start : start + self._batch_chunks])
+                found.extend(mode is not None for mode in modes)
         except Exception as exc:
             logger.warning("EIC probe failed; falling back to recomputation: %s", exc)
             found.extend([False] * (len(keys) - len(found)))
         return found
 
+    def _can_store_replica(self, key: OffloadKey, chunk: int) -> bool:
+        if not self._deduplicate or self._ranks < 2:
+            return False
+        offset = chunk * self.block_size_bytes
+        spans = self._local_ranges[get_offload_group_idx(key)]
+        for begin, end in spans:
+            source = self._data[offset + begin : offset + end]
+            for rank in range(1, self._ranks):
+                start = offset + rank * self._bytes_per_rank
+                if self._data[start + begin : start + end] != source:
+                    return False
+        return True
+
     def _copy_batch(
         self, keys: list[OffloadKey], chunk_ids: list[int], *, load: bool
-    ) -> list[bool]:
+    ) -> list[int]:
+        if load and self._deduplicate:
+            modes = self._read_modes(keys)
+        elif load:
+            modes = [False] * len(keys)
+        else:
+            modes = [
+                self._can_store_replica(key, chunk)
+                for key, chunk in zip(keys, chunk_ids, strict=True)
+            ]
         buffers = self._sdk.IOBuffers()
-        for i, (key, chunk) in enumerate(zip(keys, chunk_ids, strict=True)):
-            spans = self._group_ranges[get_offload_group_idx(key)]
+        active = []
+        for i, (key, chunk, replica) in enumerate(zip(keys, chunk_ids, modes, strict=True)):
+            if replica is None:
+                continue
+            group = get_offload_group_idx(key)
+            spans = self._local_ranges[group] if replica else self._group_ranges[group]
             start = i * self._staging_stride
             nbytes = sum(end - begin for begin, end in spans)
             buffers.append(self._staging.data_ptr() + start, nbytes, True)
+            active.append((i, key, chunk, replica, spans, nbytes))
             if not load:
                 self._copy_spans(spans, chunk, start, load=False)
+
+        counts = [0] * len(keys)
+        if not active:
+            return counts
+        vector = self._keys(
+            (key for _, key, *_ in active),
+            (replica for _, _, _, replica, *_ in active),
+        )
         with self._sdk_lock:
             if load:
                 option = self._sdk.GetOption()
                 option.ns = self._namespace
-                status, _, result = self._storage.mget(self._keys(keys), option, buffers)
+                status, _, result = self._storage.mget(vector, option, buffers)
             else:
                 option = self._sdk.SetOption()
                 option.ns = self._namespace
                 option.ttl_second = self._ttl_seconds
-                status, result = self._storage.mset(self._keys(keys), buffers, option)
-        successes = self._outcomes(status, result, len(keys), missing_ok=load)
-        if load:
-            for i, (key, chunk, success) in enumerate(
-                zip(keys, chunk_ids, successes, strict=True)
-            ):
-                if success:
-                    spans = self._group_ranges[get_offload_group_idx(key)]
-                    self._copy_spans(spans, chunk, i * self._staging_stride, load=True)
-        return successes
+                status, result = self._storage.mset(vector, buffers, option)
+        successes = self._outcomes(status, result, len(active), missing_ok=load)
+        for success, (i, _, chunk, replica, spans, nbytes) in zip(
+            successes, active, strict=True
+        ):
+            if not success:
+                continue
+            counts[i] = nbytes
+            if load:
+                start = i * self._staging_stride
+                self._copy_spans(
+                    spans, chunk, start, load=True, copies=self._ranks if replica else 1
+                )
+        return counts
 
     def _copy_spans(
         self,
@@ -260,21 +323,26 @@ class EicTierManager(SecondaryTierManager):
         stage_offset: int,
         *,
         load: bool,
+        copies: int = 1,
     ) -> None:
-        primary_offset = chunk * self.block_size_bytes
-        for start, end in spans:
-            stage_end = stage_offset + end - start
-            primary = slice(primary_offset + start, primary_offset + end)
-            staging = slice(stage_offset, stage_end)
-            if load:
-                self._data[primary] = self._staging_view[staging]
-            else:
-                self._staging_view[staging] = self._data[primary]
-            stage_offset = stage_end
+        row_offset = chunk * self.block_size_bytes
+        for rank in range(copies):
+            primary_offset = row_offset + rank * self._bytes_per_rank
+            cursor = stage_offset
+            for start, end in spans:
+                stage_end = cursor + end - start
+                primary = slice(primary_offset + start, primary_offset + end)
+                staging = slice(cursor, stage_end)
+                if load:
+                    self._data[primary] = self._staging_view[staging]
+                else:
+                    self._staging_view[staging] = self._data[primary]
+                cursor = stage_end
 
     def _transfer(self, job: TransferJob, *, load: bool) -> JobResult:
         started = time.monotonic()
         successful = []
+        bytes_transferred = 0
         keys = list(job.keys)
         chunks = [int(chunk) for chunk in job.chunk_ids]
         if len(keys) != len(chunks) or any(
@@ -286,8 +354,9 @@ class EicTierManager(SecondaryTierManager):
             for start in range(0, len(keys), self._batch_chunks):
                 stop = start + self._batch_chunks
                 batch = keys[start:stop]
-                stored = self._copy_batch(batch, chunks[start:stop], load=load)
-                successful.extend(key for key, ok in zip(batch, stored, strict=True) if ok)
+                sizes = self._copy_batch(batch, chunks[start:stop], load=load)
+                bytes_transferred += sum(sizes)
+                successful.extend(key for key, count in zip(batch, sizes, strict=True) if count)
         except Exception as exc:
             logger.warning("EIC transfer %s failed: %s", job.job_id, exc)
         return JobResult(
@@ -295,11 +364,7 @@ class EicTierManager(SecondaryTierManager):
             success=len(successful) == len(keys),
             successful_keys=tuple(successful) if load else None,
             transfer_time=time.monotonic() - started,
-            transfer_bytes=sum(
-                end - begin
-                for key in successful
-                for begin, end in self._group_ranges[get_offload_group_idx(key)]
-            ),
+            transfer_bytes=bytes_transferred,
         )
 
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
