@@ -3,8 +3,8 @@
 import copy
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 
@@ -28,6 +28,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetric,
     PromMetricT,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingConnectorMetadata,
+    OffloadingWorkerMetadata,
+)
+from vllm.distributed.parallel_state import get_pcp_group
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -51,9 +56,49 @@ class MultiKVConnectorMetadata(KVConnectorMetadata):
     extra_async_saves: dict[str, int] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class PrefillTransfer:
+    request_id: str
+    epoch: str
+    connector: int
+    direction: Literal["send", "load", "load_sync", "store"]
+    job: int | str
+
+
+def _apply_prefill_owners(
+    pending: dict[PrefillTransfer, set[int]],
+    completed: dict[PrefillTransfer, set[int]],
+    pcp_ranks: set[int],
+) -> tuple[set[str], set[str], dict[int, int]]:
+    sent: set[str] = set()
+    loaded: set[str] = set()
+    offloaded: dict[int, int] = {}
+    for key, ranks in completed.items():
+        remaining = pending.get(key)
+        if remaining is None:
+            # The job was already finished or belongs to an older epoch.
+            continue
+        eligible = {0} if key.direction == "send" else pcp_ranks
+        if not ranks <= eligible:
+            raise RuntimeError(f"Invalid PCP completion owner for {key}")
+        newly_finished = len(remaining & ranks)
+        remaining.difference_update(ranks)
+        if key.direction != "send" and newly_finished:
+            assert isinstance(key.job, int)
+            offloaded[key.job] = newly_finished
+        if not remaining:
+            del pending[key]
+            if key.direction == "send":
+                sent.add(key.request_id)
+            elif key.direction == "load":
+                loaded.add(key.request_id)
+    return sent, loaded, offloaded
+
+
 @dataclass
 class MultiKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     metadata: tuple[KVConnectorWorkerMetadata | None, ...]
+    prefill_owners: dict[PrefillTransfer, set[int]] = field(default_factory=dict)
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, MultiKVConnectorWorkerMetadata)
@@ -68,7 +113,10 @@ class MultiKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
             else:
                 metadata_list.append(metadata1.aggregate(metadata2))
 
-        return MultiKVConnectorWorkerMetadata(metadata=tuple(metadata_list))
+        owners = {key: ranks.copy() for key, ranks in self.prefill_owners.items()}
+        for key, ranks in other.prefill_owners.items():
+            owners.setdefault(key, set()).update(ranks)
+        return MultiKVConnectorWorkerMetadata(tuple(metadata_list), owners)
 
 
 @dataclass
@@ -205,6 +253,31 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # a single connector to load.
         # Propagated from scheduler to worker side via the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
+        child_names = [cfg.kv_connector for cfg in self._ktc_kv_transfer_config]
+        self._split_pcp_completions = (
+            vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            and len(child_names) == 2
+            and set(child_names) == {"MooncakeConnector", "OffloadingConnector"}
+        )
+        if self._split_pcp_completions:
+            self._producer = child_names.index("MooncakeConnector")
+            self._offloader = child_names.index("OffloadingConnector")
+            producer_config = self._ktc_kv_transfer_config[self._producer]
+            if producer_config.get_from_extra_config(
+                "pcp_sender_policy", "rank0"
+            ) != "rank0":
+                raise ValueError(
+                    "Composite PCP Prefill requires the rank0 Mooncake sender"
+                )
+            epoch = vllm_config.kv_transfer_config.engine_id
+            assert epoch is not None
+            self._completion_epoch = epoch
+            self._pcp_ranks = set(
+                range(vllm_config.parallel_config.prefill_context_parallel_size)
+            )
+            self._pending_prefill_owners: dict[PrefillTransfer, set[int]] = {}
+            self._local_offload_jobs: dict[int, PrefillTransfer] = {}
+            self._local_sender_results: set[str] = set()
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
@@ -243,9 +316,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         ret: list[tuple[type[KVConnectorBaseType], VllmConfig]] = []
         for ktc in ktcs:
             temp_config = copy.copy(vllm_config)
-            engine_id = ktc.get("engine_id", vllm_config.kv_transfer_config.engine_id)
             temp_config.kv_transfer_config = KVTransferConfig(
-                **ktc, engine_id=engine_id
+                **{"engine_id": vllm_config.kv_transfer_config.engine_id, **ktc}
             )
             ret.append(
                 (
@@ -286,6 +358,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     # always return False.
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         assert isinstance(connector_metadata, MultiKVConnectorMetadata)
+        if self._split_pcp_completions:
+            self._local_offload_jobs.update(
+                self._prefill_offload_jobs(connector_metadata)
+            )
         if connector_metadata.extra_async_saves:
             self._extra_async_saves.update(connector_metadata.extra_async_saves)
         for c, cm in zip(self._connectors, connector_metadata.metadata):
@@ -376,8 +452,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
         results = KVConnectorTransferResults()
-        for connector in self._connectors:
+        for index, connector in enumerate(self._connectors):
             child_results = connector.get_transfer_results(finished_req_ids)
+            if self._split_pcp_completions:
+                if index == self._producer:
+                    assert not child_results.finished_recving
+                    self._local_sender_results.update(child_results.finished_sending)
+                else:
+                    # Offloading reports load and store completions by job ID
+                    # in its worker metadata.
+                    assert not child_results.finished_sending
+                assert not child_results.failed_recving
+                continue
             results.finished_recving.update(child_results.finished_recving)
             results.failed_recving.update(child_results.failed_recving)
             for req_id in child_results.finished_sending:
@@ -410,6 +496,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             c.handle_preemptions(cm)
 
     def get_finished_count(self) -> int | None:
+        if self._split_pcp_completions:
+            return None
         child_counts = [
             connector.get_finished_count() for connector in self._connectors
         ]
@@ -424,6 +512,24 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return next(iter(counts), None)
 
     def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
+        if self._split_pcp_completions:
+            children = tuple(c.build_connector_worker_meta() for c in self._connectors)
+            rank = get_pcp_group().rank_in_group
+            owners = {
+                PrefillTransfer(
+                    req, self._completion_epoch, self._producer, "send", req
+                ): {rank}
+                for req in self._local_sender_results
+            }
+            self._local_sender_results.clear()
+            offloading = children[self._offloader]
+            if isinstance(offloading, OffloadingWorkerMetadata):
+                for job in offloading.completed_jobs:
+                    if (key := self._local_offload_jobs.pop(job, None)) is not None:
+                        owners[key] = {rank}
+            if owners or any(child is not None for child in children):
+                return MultiKVConnectorWorkerMetadata(children, owners)
+            return None
         metadata_list: list[KVConnectorWorkerMetadata | None] | None = None
         for i, c in enumerate(self._connectors):
             kv_connector_worker_meta = c.build_connector_worker_meta()
@@ -505,10 +611,34 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 c.build_connector_meta(scheduler_output) for c in self._connectors
             )
         )
+        if self._split_pcp_completions:
+            for key in self._prefill_offload_jobs(metadata).values():
+                self._pending_prefill_owners.setdefault(key, self._pcp_ranks.copy())
         if self._extra_async_saves:
             metadata.extra_async_saves = self._extra_async_saves
             self._extra_async_saves = {}
         return metadata
+
+    def _prefill_offload_jobs(
+        self, metadata: MultiKVConnectorMetadata
+    ) -> dict[int, PrefillTransfer]:
+        offloading = metadata.metadata[self._offloader]
+        assert isinstance(offloading, OffloadingConnectorMetadata)
+        jobs = {
+            job: PrefillTransfer(
+                entry.req_id, self._completion_epoch, self._offloader, "store", job
+            )
+            for job, entry in offloading.store_jobs.items()
+        }
+        for job, entry in offloading.load_jobs.items():
+            jobs[job] = PrefillTransfer(
+                entry.req_id,
+                self._completion_epoch,
+                self._offloader,
+                "load_sync" if entry.sync else "load",
+                job,
+            )
+        return jobs
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         multi_connector_worker_meta: MultiKVConnectorWorkerMetadata | None = None
@@ -519,6 +649,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
             multi_connector_worker_meta = connector_output.kv_connector_worker_meta
 
+        if self._split_pcp_completions:
+            self._update_pcp_completion_output(
+                connector_output, multi_connector_worker_meta
+            )
+            return
         try:
             for i, c in enumerate(self._connectors):
                 if multi_connector_worker_meta is not None:
@@ -530,6 +665,31 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         finally:
             # restore kv_connector_worker_meta
             connector_output.kv_connector_worker_meta = multi_connector_worker_meta
+
+    def _update_pcp_completion_output(
+        self, output: KVConnectorOutput, metadata: MultiKVConnectorWorkerMetadata | None,
+    ) -> None:
+        sent, loaded, offloaded = _apply_prefill_owners(
+            self._pending_prefill_owners,
+            metadata.prefill_owners if metadata else {},
+            self._pcp_ranks,
+        )
+        for index, connector in enumerate(self._connectors):
+            child_meta = metadata.metadata[index] if metadata else None
+            if index == self._offloader and isinstance(
+                child_meta, OffloadingWorkerMetadata
+            ):
+                child_meta = replace(child_meta, completed_jobs=offloaded)
+            connector.update_connector_output(
+                replace(
+                    output,
+                    finished_sending=(sent or None) if index == self._producer else None,
+                    finished_recving=(loaded or None) if index == self._offloader else None,
+                    kv_connector_worker_meta=child_meta,
+                )
+            )
+        output.finished_sending = sent or None
+        output.finished_recving = loaded or None
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         """Get the KVConnector handshake metadata from sub-connectors.
@@ -565,10 +725,17 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[bool, dict[str, Any] | None]:
         async_saves = 0
         kv_txfer_params = None
-        for c in self._connectors:
+        for index, c in enumerate(self._connectors):
             async_save, txfer_params = per_connector_fn(c)
             if async_save:
                 async_saves += 1
+                if self._split_pcp_completions:
+                    assert index == self._producer
+                    req = request.request_id
+                    key = PrefillTransfer(
+                        req, self._completion_epoch, index, "send", req
+                    )
+                    self._pending_prefill_owners[key] = {0}
             if txfer_params is not None:
                 if kv_txfer_params is not None:
                     clashes = set(kv_txfer_params) & set(txfer_params)
