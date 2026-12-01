@@ -23,6 +23,7 @@ class Mxfp8LinearLayerConfig:
 
     weight_shape: tuple[int, int]
     bmm_batch_size: int | None = None
+    params_dtype: torch.dtype = torch.bfloat16
 
 
 class Mxfp8LinearKernel(ABC):

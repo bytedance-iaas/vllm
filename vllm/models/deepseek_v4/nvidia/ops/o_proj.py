@@ -75,12 +75,12 @@ def deep_gemm_fp8_o_proj(
             tma_aligned_scales=tma_aligned_scales,
             quantize=use_fp8,
         )
-    z = torch.empty(
-        (o_proj_input.shape[0], n_groups, o_lora_rank),
-        device=o_proj_input.device,
-        dtype=torch.bfloat16,
-    )
     if use_fp8:
+        z = torch.empty(
+            (o_proj_input.shape[0], n_groups, o_lora_rank),
+            device=o_proj_input.device,
+            dtype=torch.bfloat16,
+        )
         weight_scale = (
             wo_a.weight_scale
             if hasattr(wo_a, "weight_scale")
@@ -93,7 +93,14 @@ def deep_gemm_fp8_o_proj(
             z,
             recipe=einsum_recipe,
         )
+    elif (humming_bmm := getattr(wo_a, "_humming_bmm_kernel", None)) is not None:
+        z = humming_bmm.apply_weights(wo_a, o_proj_input)
     else:
+        z = torch.empty(
+            (o_proj_input.shape[0], n_groups, o_lora_rank),
+            device=o_proj_input.device,
+            dtype=torch.bfloat16,
+        )
         grouped_weight = wo_a.weight.view(n_groups, o_lora_rank, -1)
         torch.bmm(
             o_proj_input.transpose(0, 1),
