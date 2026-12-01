@@ -727,6 +727,11 @@ def get_kv_cache_config_from_groups(
                     layer_stride=layer_stride,
                     block_stride=block_stride,
                     offset=byte_offset,
+                    packed_page_payload_bytes=(
+                        spec.unpadded_page_size_bytes
+                        if layout.is_block_outermost and isinstance(spec, AttentionSpec)
+                        else None
+                    ),
                 )
             )
             # Block-outer layers share each block; layer-outer ones own regions.

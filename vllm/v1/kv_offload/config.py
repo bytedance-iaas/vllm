@@ -93,3 +93,7 @@ class OffloadingConfig:
     canonical_layout: bool = False
     # Resolved KVCacheLayout name of the worker KV cache.
     kv_cache_layout: str | None = None
+    # Per-group effective byte ranges in one worker's direct packed block.
+    packed_group_byte_ranges: tuple[
+        tuple[int, tuple[tuple[int, int], ...]], ...
+    ] = ()

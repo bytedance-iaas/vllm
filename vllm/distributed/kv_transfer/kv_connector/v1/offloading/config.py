@@ -58,6 +58,32 @@ def _group_kv_bytes_per_block(group: "KVCacheGroupSpec") -> int:
     return spec.page_size_bytes * len(group.layer_names)
 
 
+def _packed_group_byte_ranges(
+    kv_cache_config: "KVCacheConfig",
+    selected_groups: tuple[tuple[int, "KVCacheGroupSpec"], ...],
+    worker_block_bytes: int,
+) -> tuple[tuple[int, tuple[tuple[int, int], ...]], ...]:
+    layers: dict[str, tuple[int, int]] = {}
+    for tensor in kv_cache_config.kv_cache_tensors:
+        payload = tensor.packed_page_payload_bytes
+        if payload is None or tensor.block_stride != worker_block_bytes:
+            continue
+        for index, layer_name in enumerate(tensor.layers):
+            start = tensor.offset + index * tensor.layer_stride
+            layers[layer_name] = (start, start + payload)
+
+    groups = []
+    for group_id, group in selected_groups:
+        ranges: list[tuple[int, int]] = []
+        for start, end in sorted(layers[name] for name in group.layer_names):
+            if ranges and start == ranges[-1][1]:
+                ranges[-1] = (ranges[-1][0], end)
+            else:
+                ranges.append((start, end))
+        groups.append((group_id, tuple(ranges)))
+    return tuple(groups)
+
+
 def get_sliding_window_size_in_chunks(
     kv_cache_spec: KVCacheSpec, tokens_per_chunk: int
 ) -> int | None:
@@ -281,6 +307,22 @@ def build_offloading_config(
             )
         )
 
+    packed_ranges = ()
+    if any(tier.get("type") == "eic" for tier in extra_config.get("secondary_tiers", [])):
+        if (
+            canonical_layout
+            or replicated_layout
+            or parallel_config.pipeline_parallel_size != 1
+            or parallel_config.nnodes_within_dp != 1
+        ):
+            raise ValueError("EIC requires a single-node direct packed layout")
+        try:
+            packed_ranges = _packed_group_byte_ranges(
+                kv_cache_config, selected_groups, worker_kv_bytes_per_block
+            )
+        except KeyError as error:
+            raise ValueError("Missing effective packed KV range for EIC") from error
+
     kv_events_config = vllm_config.kv_events_config
     cache_dtype = (
         vllm_config.model_config.dtype
@@ -320,4 +362,5 @@ def build_offloading_config(
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
+        packed_group_byte_ranges=packed_ranges,
     )
