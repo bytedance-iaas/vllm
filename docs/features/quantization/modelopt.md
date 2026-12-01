@@ -49,6 +49,11 @@ module prefix and decoder layer indices before constructing quantized layers.
     use `--linear-backend flashinfer_trtllm` to select FlashInfer's TensorRT-LLM
     GEMM backend.
 
+For grouped MXFP8 projections such as DeepSeek's `wo_a`,
+`--linear-backend humming` retains the checkpoint's FP8 weights and per-32
+scales, using FP16 or BF16 activations without input quantization.
+Each group's output width and input width must be multiples of 32.
+
 ## Benchmarking with dummy weights
 
 For performance experiments with random weights, use `--load-format dummy`.

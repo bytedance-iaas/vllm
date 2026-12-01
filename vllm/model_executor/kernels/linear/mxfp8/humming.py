@@ -74,3 +74,94 @@ class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
             compute_config=self.compute_config,
             locks=self.locks,
         )
+
+
+class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
+    """Keep checkpoint MXFP8 weights for grouped, unquantized activations."""
+
+    @classmethod
+    def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+        groups = c.bmm_batch_size
+        if c.params_dtype not in (torch.bfloat16, torch.float16):
+            return False, "Humming MXFP8 BMM requires FP16 or BF16 parameters"
+        n, k = c.weight_shape
+        if groups is None or groups <= 0 or n % groups:
+            return False, "BMM requires equally sized output groups"
+        if (n // groups) % 32 or k % 32:
+            return False, "MXFP8 BMM requires N and K aligned to 32"
+        return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from humming import dtypes
+        from humming.config import GemmType, WeightScaleType
+        from humming.schema import HummingInputSchema, HummingWeightSchema
+        from humming.transform import prepare_and_transform_humming_tensors
+
+        from vllm.model_executor.utils import replace_parameter
+
+        groups = self.config.bmm_batch_size
+        assert groups is not None
+        total_n, k = self.config.weight_shape
+        n = total_n // groups
+        assert layer.weight.shape == (total_n, k)
+        assert layer.weight.element_size() == 1
+        scales = layer.weight_scale.data[:, : k // 32].contiguous()
+        assert scales.shape == (total_n, k // 32)
+        scales = scales.view(torch.float8_e8m0fnu).reshape(groups, n, k // 32)
+        weight = layer.weight.data.contiguous().view(groups, n, k).view(torch.int32)
+        input_dtype = (
+            dtypes.bfloat16 if layer.params_dtype == torch.bfloat16 else dtypes.float16
+        )
+        assert layer.params_dtype in (torch.bfloat16, torch.float16)
+        assert layer.params_dtype == self.config.params_dtype
+        self.layer_config, tensors = prepare_and_transform_humming_tensors(
+            {"weight": weight, "weight_scale": scales},
+            shape_n=n,
+            shape_k=k,
+            num_experts=groups,
+            weight_schema=HummingWeightSchema(
+                b_dtype=dtypes.float8e4m3,
+                bs_dtype=dtypes.float8e8m0,
+                weight_scale_group_size=32,
+                weight_scale_type=WeightScaleType.GROUP,
+            ),
+            input_schema=HummingInputSchema(a_dtype=input_dtype),
+            torch_dtype=layer.params_dtype,
+            device=weight.device,
+        )
+        for name, tensor in tensors.items():
+            replace_parameter(layer, name, tensor)
+        self.compute_config = {"gemm_type": GemmType.GROUPED_CONTIGUOUS.value}
+        self.locks = create_humming_locks(weight.device)
+        self.group_ids = torch.arange(
+            groups + 1, device=weight.device, dtype=torch.int32
+        )
+        layer._humming_bmm_kernel = self
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from humming.forward import humming_forward
+
+        groups = self.config.bmm_batch_size
+        assert groups is not None
+        m, actual_groups, k = x.shape
+        assert actual_groups == groups and k == self.config.weight_shape[1]
+        grouped_input = x.transpose(0, 1).contiguous().reshape(groups * m, k)
+        output = humming_forward(
+            self.layer_config,
+            inputs=grouped_input,
+            weight=layer.weight,
+            weight_scale=layer.weight_scale,
+            locks=self.locks,
+            expert_layout=self.group_ids * m,
+            compute_config=self.compute_config,
+        )
+        n = self.config.weight_shape[0] // groups
+        output = output.view(groups, m, n).transpose(0, 1).contiguous()
+        if bias is not None:
+            output = output + bias.reshape(1, groups, n)
+        return output

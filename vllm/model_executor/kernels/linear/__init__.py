@@ -124,6 +124,7 @@ from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
     FlashInferTrtllmMxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.humming import (
+    HummingMxfp8BmmLinearKernel,
     HummingMxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.marlin import (
@@ -326,6 +327,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type]] = {
         HummingInt8ScaledMMLinearKernel,
         HummingLinearKernel,
         HummingMxfp8LinearKernel,
+        HummingMxfp8BmmLinearKernel,
         HummingMxFp4LinearKernel,
         HummingMxFp6LinearKernel,
         HummingNvFp4LinearKernel,
@@ -956,20 +958,28 @@ def choose_mp_linear_kernel(
 
 
 def init_mxfp8_linear_kernel(
-    *, weight_shape: tuple[int, int], bmm_batch_size: int | None = None
+    *,
+    weight_shape: tuple[int, int],
+    bmm_batch_size: int | None = None,
+    params_dtype: torch.dtype = torch.bfloat16,
 ) -> Mxfp8LinearKernel:
     """Select and instantiate the best MXFP8 linear kernel for the
     current platform and `(N, K)` weight shape."""
     config = Mxfp8LinearLayerConfig(
         weight_shape=weight_shape,
         bmm_batch_size=bmm_batch_size,
+        params_dtype=params_dtype,
     )
 
     platform = current_platform._enum
     possible: list[type[Mxfp8LinearKernel]]
     if bmm_batch_size is not None:
         possible = (
-            [DeepGemmMxfp8BmmLinearKernel, EmulationMxfp8LinearKernel]
+            [
+                DeepGemmMxfp8BmmLinearKernel,
+                HummingMxfp8BmmLinearKernel,
+                EmulationMxfp8LinearKernel,
+            ]
             if current_platform.is_cuda()
             else []
         )
