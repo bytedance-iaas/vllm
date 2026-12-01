@@ -8,6 +8,7 @@ from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
 
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
@@ -71,6 +72,25 @@ async def generate(request: GenerateRequest, raw_request: Request):
         return JSONResponse(content=generator.model_dump())
 
     return StreamingResponse(content=generator, media_type="text/event-stream")
+
+
+class PDLeaseQuery(BaseModel):
+    transfer_id: str | None = Field(default=None, min_length=1, max_length=128)
+    epoch: str | None = Field(default=None, min_length=1, max_length=256)
+    rank: int | None = Field(default=None, ge=0)
+    cancel: bool = False
+
+
+@router.post("/inference/v1/pd_lease_state")
+async def pd_lease_state(query: PDLeaseQuery, raw_request: Request):
+    if query.cancel and (query.epoch is None or query.transfer_id is None):
+        raise HTTPException(400, "Cancelling requires a bound epoch and transfer ID")
+    query_engine = getattr(engine_client(raw_request), "pd_lease_state", None)
+    if query_engine is None:
+        raise HTTPException(501, "This engine does not expose PD lease state")
+    return await query_engine(
+        query.transfer_id, query.epoch if query.cancel else None, query.rank
+    )
 
 
 abort_router = APIRouter()

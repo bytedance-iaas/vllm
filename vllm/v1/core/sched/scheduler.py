@@ -470,6 +470,9 @@ class Scheduler(SchedulerInterface):
         # FIFO of (fence_seq, blocks): blocks become safe to free once
         # processed_step_seq >= fence_seq.
         self.deferred_frees: deque[tuple[int, list[KVCacheBlock]]] = deque()
+        # A PD lease stays visible until staged GPU writes pass their fence,
+        # even when the finished request is no longer in self.requests.
+        self.pd_transfer_free_fences: dict[str, int] = {}
         # Request id -> (fence_seq, num_external_tokens, connector prefix cache
         # queries, hits): async KV loads started once processed_step_seq >=
         # fence_seq.
@@ -3103,6 +3106,9 @@ class Scheduler(SchedulerInterface):
         blocks = self.kv_cache_manager.pop_blocks_for_free(request)
         if blocks:
             self.deferred_frees.append((self.sched_step_seq, blocks))
+            params = request.kv_transfer_params or {}
+            if transfer_id := params.get("transfer_id"):
+                self.pd_transfer_free_fences[transfer_id] = self.sched_step_seq
 
     def _free_cow_retained_blocks(
         self, blocks: list[KVCacheBlock], fence_seq: int
@@ -3129,6 +3135,9 @@ class Scheduler(SchedulerInterface):
             _, blocks = self.deferred_frees.popleft()
             # Free in reverse order so that the tail blocks are evicted first.
             self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
+        for transfer_id, fence in list(self.pd_transfer_free_fences.items()):
+            if fence <= self.processed_step_seq:
+                del self.pd_transfer_free_fences[transfer_id]
 
     def _drain_deferred_loads(self) -> None:
         """Start deferred async loads whose fence step has completed."""

@@ -496,6 +496,53 @@ class EngineCore:
             supported_pooling_tasks,
         )
 
+    def pd_lease_state(
+        self, transfer_id: str | None, cancel_epoch: str | None
+    ) -> dict[str, Any]:
+        """Snapshot one physical rank, optionally fencing a transfer before abort."""
+        transfer_config = self.vllm_config.kv_transfer_config
+        if transfer_config is None:
+            raise ValueError("A KV connector is required for PD lease tracking")
+        epoch = transfer_config.engine_id
+        sched = self.scheduler
+        matched = {
+            req_id
+            for req_id, request in sched.requests.items()
+            if transfer_id is not None
+            and (request.kv_transfer_params or {}).get("transfer_id") == transfer_id
+        }
+        if cancel_epoch is not None and cancel_epoch == epoch:
+            assert transfer_id is not None
+            fences = getattr(self, "_pd_abort_fences", None)
+            if fences is None:
+                fences = self._pd_abort_fences = {}
+            now = time.monotonic()
+            while fences:
+                earliest = next(iter(fences))
+                if fences[earliest] > now:
+                    break
+                del fences[earliest]
+            if transfer_id not in fences:
+                if len(fences) >= 65536:
+                    raise RuntimeError("PD abort fence table is full")
+                # Scope is longer than the scale-out HTTP request deadline.
+                fences[transfer_id] = now + 14400
+            self.abort_requests(list(matched))
+        held = any(req_id in sched.requests for req_id in matched)
+        if transfer_id is not None:
+            held |= transfer_id in sched.pd_transfer_free_fences
+        return {
+            "epoch": epoch,
+            "rank": self.vllm_config.parallel_config.data_parallel_index,
+            "free_pages": sched.kv_cache_manager.block_pool.get_num_free_blocks(),
+            "active_requests": len(sched.requests),
+            "pending_page_fences": len(sched.pd_transfer_free_fences),
+            "held": held,
+            "cancel_fenced": cancel_epoch is not None and cancel_epoch == epoch,
+            "block_groups": self.get_kv_cache_group_metadata(),
+            "spec_tokens": sched.num_spec_tokens + sched.num_lookahead_tokens,
+        }
+
     def get_kv_cache_group_metadata(self) -> list[dict[str, int | str | None]]:
         """Return serializable KV cache metadata for external event consumers
         (e.g., Dynamo). This function has no call sites within vLLM but needs to
@@ -563,7 +610,12 @@ class EngineCore:
             )
 
         self.scheduler.add_request(request)
-        if request.abort_immediately:
+        transfer_id = (request.kv_transfer_params or {}).get("transfer_id")
+        abort_fences = getattr(self, "_pd_abort_fences", {})
+        if request.abort_immediately or (
+            transfer_id is not None
+            and abort_fences.get(transfer_id, 0) > time.monotonic()
+        ):
             # Immediately abort so the connector's request_finished hook runs
             # to free any pre-admission KV-transfer resources.
             self.abort_requests([request.request_id])

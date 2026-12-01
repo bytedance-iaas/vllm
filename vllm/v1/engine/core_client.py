@@ -1311,6 +1311,25 @@ class AsyncMPClient(MPClient):
             ]
         )
 
+    async def pd_lease_state_async(
+        self, transfer_id: str | None, cancel_epoch: str | None, rank: int | None
+    ) -> list[dict[str, Any]]:
+        if rank is None:
+            return await self.call_utility_all_async(
+                "pd_lease_state", transfer_id, cancel_epoch
+            )
+        engine = next(
+            (key for key in self.core_engines if int.from_bytes(key, "little") == rank),
+            None,
+        )
+        if engine is None:
+            raise ValueError(f"Unmanaged PD lease rank {rank}")
+        return [
+            await self._call_utility_async(
+                "pd_lease_state", transfer_id, cancel_epoch, engine=engine
+            )
+        ]
+
     async def call_utility_consensus_async(self, method: str, *args) -> Any:
         results = await self.call_utility_all_async(method, *args)
         if any(result != results[0] for result in results):
