@@ -71,6 +71,37 @@ def test_humming_fp8_input_schema_to_quant_key(group_size, expected_key):
 
 
 @pytest.mark.skipif(not has_humming(), reason="humming is not installed")
+@pytest.mark.parametrize("rows", [1, 33, 127])
+def test_humming_group32_dispatch_keeps_native_packed_scales(rows):
+    from humming.config import ProcessInputProblemConfig
+
+    from vllm.model_executor.layers.quantization.utils.humming.moe import (
+        validate_mxfp8_dispatch_pack,
+    )
+
+    width = 5120
+    config = ProcessInputProblemConfig(
+        input_dtype=torch.bfloat16,
+        hidden_size=width,
+        quant_mode="dynamic_group",
+        quant_dtype="float8e4m3",
+        quant_group_size=32,
+        group_scale_dtype="float8e8m0",
+        layout="normal",
+    )
+    inputs = torch.empty((rows, width), dtype=torch.bfloat16)
+    values = torch.empty(inputs.shape, dtype=config.output_torch_dtype)
+    scales = torch.empty(
+        config.get_group_scale_shape(rows), dtype=config.group_scale_torch_dtype
+    )
+    assert scales.shape == (rows, 40)
+    assert scales.shape[1] * scales.element_size() == 160
+    validate_mxfp8_dispatch_pack(inputs, values, scales)
+    with pytest.raises(ValueError, match="packed int32"):
+        validate_mxfp8_dispatch_pack(inputs, values, scales.view(torch.uint8))
+
+
+@pytest.mark.skipif(not has_humming(), reason="humming is not installed")
 def test_humming_bf16_input_schema_is_unquantized():
     from vllm.model_executor.layers.quantization.utils.humming import (
         input_schema_to_quant_key,

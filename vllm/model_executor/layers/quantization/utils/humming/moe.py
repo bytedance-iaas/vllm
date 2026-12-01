@@ -10,6 +10,7 @@ import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 import vllm.model_executor.layers.quantization.utils.humming.schema as humming_schema
 from vllm import envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
     maybe_make_prepare_finalize,
@@ -23,6 +24,7 @@ from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
     BatchedHummingGroupedExperts,
     HummingGroupedExperts,
     HummingIndexedExperts,
+    get_humming_moe_gemm_type,
 )
 from vllm.model_executor.layers.quantization.utils.humming.schema import (
     humming_is_layer_skipped,
@@ -32,6 +34,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
 )
+from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_humming
 
 if TYPE_CHECKING:
@@ -51,6 +54,44 @@ class HummingMoEQuantConfig(FusedMoEQuantConfig):
     w2_input_scale: torch.Tensor | None = None
     w1_input_scale_2: torch.Tensor | None = None
     w2_input_scale_2: torch.Tensor | None = None
+    pre_dispatch_mxfp8: bool = False
+
+    def quantize_mxfp8_for_dispatch(
+        self, inputs: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from vllm.utils.humming import may_process_input
+
+        assert self.pre_dispatch_mxfp8
+        values, scales, secondary = may_process_input(
+            self.w1_humming_config, inputs=inputs, layout="normal"
+        )
+        assert scales is not None and secondary is None
+        validate_mxfp8_dispatch_pack(inputs, values, scales)
+        logger.info_once(
+            "Humming PCP local MXFP8 dispatch (%d value + %d scale bytes per row).",
+            values.shape[1],
+            scales.shape[1] * scales.element_size(),
+        )
+        return values, scales.contiguous()
+
+
+def validate_mxfp8_dispatch_pack(
+    inputs: torch.Tensor, values: torch.Tensor, scales: torch.Tensor
+) -> None:
+    """Require the row-major pack shared by the collective and grouped GEMM."""
+    if (
+        inputs.ndim != 2
+        or inputs.shape[1] % 128
+        or values.shape != inputs.shape
+        or values.dtype != FP8_DTYPE
+    ):
+        raise ValueError("Unexpected Humming MXFP8 activation layout")
+    # Four UE8M0 group-32 exponents share each int32 scale word.
+    if scales.dtype != torch.int32 or scales.shape != (
+        inputs.shape[0],
+        inputs.shape[1] // 128,
+    ):
+        raise ValueError("Expected native packed int32 Humming MXFP8 scales")
 
 
 def make_humming_moe_quant_config(
@@ -191,7 +232,42 @@ def get_humming_moe_quant_config(
             key = f"{prefix}_{name}"
             value = getattr(layer, f"{sublayer}_{name}", None)
             setattr(config, key, value)
+    config.pre_dispatch_mxfp8 = _use_local_mxfp8_dispatch(layer, config)
     return config
+
+
+def _use_local_mxfp8_dispatch(
+    layer: "RoutedExperts", config: HummingMoEQuantConfig
+) -> bool:
+    if not envs.VLLM_HUMMING_MXFP8_EP_PREQUANTIZE:
+        return False
+    runtime = get_current_vllm_config_or_none()
+    if runtime is None or not runtime.is_dsv41_full_prefill_pcp_mooncake:
+        return False
+    from vllm.utils.humming import InputQuantizationMode, dtypes
+
+    moe_config = layer.moe_config
+    parallel = moe_config.moe_parallel_config
+    w1 = config.w1_humming_config
+    mode = w1.input_quant_mode
+    return (
+        current_platform.is_device_capability_family(120)
+        and parallel.pcp_size > 1
+        and parallel.use_ep
+        and parallel.use_ag_rs_all2all_kernels
+        and not parallel.enable_eplb
+        and moe_config.in_dtype == torch.bfloat16
+        and moe_config.hidden_dim % 128 == 0
+        and w1.a_dtype == dtypes.float8e4m3
+        and w1.as_dtype == dtypes.float8e8m0
+        and w1.input_scale_group_size == 32
+        and mode == InputQuantizationMode.DynamicGroup
+        and not mode.has_secondary_scale
+        and config.w1_hadamard_block_size <= 1
+        and config.w1_input_scale is None
+        and config.w1_input_scale_2 is None
+        and get_humming_moe_gemm_type(moe_config) == "grouped_contiguous"
+    )
 
 
 def select_humming_moe_experts(

@@ -887,6 +887,12 @@ class HummingIndexedExperts(HummingExpertsBase):
 
 
 class HummingGroupedExperts(HummingExpertsBase):
+    def _prequantizes_dispatch_activation(self) -> bool:
+        return (
+            self.quant_config.pre_dispatch_mxfp8
+            or super()._prequantizes_dispatch_activation()
+        )
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
