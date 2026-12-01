@@ -610,6 +610,8 @@ class VllmConfig:
         """The replicated PCP producer profile with fixed DSpark KV."""
         model = self.model_config
         kv = self.kv_transfer_config
+        if kv is not None:
+            kv = kv.get_unique_connector_config("MooncakeConnector")
         spec = self.speculative_config
         parallel = self.parallel_config
         return bool(
@@ -617,7 +619,6 @@ class VllmConfig:
             and model.architecture == "DeepseekV41ForCausalLM"
             and model.enforce_eager
             and kv is not None
-            and kv.kv_connector == "MooncakeConnector"
             and kv.kv_role == "kv_producer"
             and kv.kv_buffer_device == "cuda"
             and kv.get_from_extra_config("mooncake_protocol", "tcp") == "rdma"

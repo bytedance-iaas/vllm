@@ -16,6 +16,33 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 pytestmark = pytest.mark.cpu_test
 
 
+@pytest.mark.parametrize("mooncake_count", [0, 1, 2])
+def test_resolve_unique_mooncake_producer_in_multi_connector(mooncake_count):
+    mooncake = {
+        "kv_connector": "MooncakeConnector",
+        "kv_role": "kv_producer",
+        "kv_buffer_device": "cuda",
+        "kv_connector_extra_config": {"mooncake_protocol": "rdma"},
+    }
+    config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        engine_id="producer-epoch",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+                *[mooncake] * mooncake_count,
+            ]
+        },
+    )
+
+    selected = config.get_unique_connector_config("MooncakeConnector")
+    if mooncake_count == 1:
+        assert selected == KVTransferConfig(engine_id="producer-epoch", **mooncake)
+    else:
+        assert selected is None
+
+
 class _StubLMCacheMPConnector:
     """Stand-in for LMCacheMPConnector used in config-translation tests.
 
