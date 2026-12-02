@@ -295,6 +295,9 @@ if TYPE_CHECKING:
     VLLM_DEEPEP_HIGH_THROUGHPUT_FORCE_INTRA_NODE: bool = False
     VLLM_DEEPEP_LOW_LATENCY_USE_MNNVL: bool = False
     VLLM_DEEPEP_V2_USE_PCIE: bool = False
+    VLLM_TK300_D32_EAGER_WITH_DUMMY: bool = False
+    VLLM_TK300_D32_SERIALIZE_STEPS: bool = False
+    VLLM_TK300_D32_FENCE_OUTPUT_STEP: bool = False
     VLLM_DEEPEP_V2_ALLOW_HYBRID_MODE: bool = True
     VLLM_DEEPEP_V2_PREFER_OVERLAP: bool = False
     VLLM_DEEPEP_V2_ALLOW_MULTIPLE_REDUCTION: bool = False
@@ -2070,6 +2073,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Select the SM120 PCIe Magic adapter for DeepEP v2 Decode.
     "VLLM_DEEPEP_V2_USE_PCIE": lambda: bool(
         int(os.getenv("VLLM_DEEPEP_V2_USE_PCIE", "0"))
+    ),
+    # Diagnostic fallback: agree on eager execution in TK300 D32 steps that
+    # include a dummy rank, without disabling Graph on all-real decode steps.
+    "VLLM_TK300_D32_EAGER_WITH_DUMMY": lambda: (
+        os.getenv("VLLM_TK300_D32_EAGER_WITH_DUMMY", "0") == "1"
+    ),
+    # Diagnostic: finish the previous DSpark step before the next DP rendezvous.
+    "VLLM_TK300_D32_SERIALIZE_STEPS": lambda: (
+        os.getenv("VLLM_TK300_D32_SERIALIZE_STEPS", "0") == "1"
+    ),
+    # Wait for the PD consumer's GPU step before publishing reusable pages.
+    "VLLM_TK300_D32_FENCE_OUTPUT_STEP": lambda: (
+        os.getenv("VLLM_TK300_D32_FENCE_OUTPUT_STEP", "0") == "1"
     ),
     # Set to 0 to disable hybrid mode.
     "VLLM_DEEPEP_V2_ALLOW_HYBRID_MODE": lambda: bool(

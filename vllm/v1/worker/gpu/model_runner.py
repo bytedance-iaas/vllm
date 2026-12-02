@@ -1840,6 +1840,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     scheduler_output, empty_output
                 )
 
+        if (
+            not is_profile
+            and self.dp_size == 32
+            and self.parallel_config.all2all_backend == "deepep_v2"
+            and envs.VLLM_DEEPEP_V2_USE_PCIE
+            and envs.VLLM_TK300_D32_SERIALIZE_STEPS
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # AsyncOutput becomes readable before the DSpark proposal finishes.
+            # Keep the prior GPU step ahead of the next host-side DP rendezvous.
+            self.main_stream.synchronize()
+            logger.info_once("TK300 D32 serializing steps before DP rendezvous.")
+
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
         num_toks = (
@@ -1877,6 +1890,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        eager_dummy = (
+            dummy_run
+            and not is_profile
+            and self.dp_size == 32
+            and self.parallel_config.all2all_backend == "deepep_v2"
+            and envs.VLLM_DEEPEP_V2_USE_PCIE
+            and envs.VLLM_TK300_D32_EAGER_WITH_DUMMY
+        )
+        if eager_dummy:
+            logger.info_once("TK300 D32 dummy step voting for eager execution.")
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1885,7 +1908,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or eager_dummy,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
@@ -2439,6 +2462,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if defer_kv_finalize:
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
+
+        if (
+            self.dp_size == 32
+            and self.parallel_config.all2all_backend == "deepep_v2"
+            and envs.VLLM_DEEPEP_V2_USE_PCIE
+            and envs.VLLM_TK300_D32_FENCE_OUTPUT_STEP
+            and self.vllm_config.kv_transfer_config is not None
+            and self.vllm_config.kv_transfer_config.is_kv_consumer
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # Scheduler retirement may make these pages remote WRITE targets.
+            # Include DSpark and postprocessing before it publishes completion.
+            async_output.fence_gpu_step(self.main_stream)
+            logger.info_once("TK300 D32 fencing output publication at GPU step end.")
 
         return async_output
 
