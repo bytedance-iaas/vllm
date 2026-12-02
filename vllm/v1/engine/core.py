@@ -540,8 +540,49 @@ class EngineCore:
             "held": held,
             "cancel_fenced": cancel_epoch is not None and cancel_epoch == epoch,
             "block_groups": self.get_kv_cache_group_metadata(),
+            "page_group_limits": sched.kv_cache_manager.get_pd_page_group_limits(
+                tuple(matched) if transfer_id is not None else ()
+            ),
+            "page_max_model_len": sched.kv_cache_manager.max_model_len,
+            "owner_page_holds": transfer_config.is_kv_consumer,
+            "transport_pinned_pages": sched.kv_cache_manager.get_pd_transport_pin_count(
+                transfer_id
+            ),
+            "in_flight_tokens": sum(
+                sched.requests[req_id].num_in_flight_tokens
+                for req_id in matched
+                if req_id in sched.requests
+            ),
             "spec_tokens": sched.num_spec_tokens + sched.num_lookahead_tokens,
         }
+
+    def pd_page_hold(
+        self, transfer_id: str, epoch: str, token_horizon: int | None
+    ) -> dict[str, Any]:
+        """Reserve or settle pages on the scheduler thread that owns the pool."""
+        config = self.vllm_config.kv_transfer_config
+        result: dict[str, Any] = {"epoch": config.engine_id if config else None}
+        if config is None or not config.is_kv_consumer or config.engine_id != epoch:
+            return result
+        scheduler = self.scheduler
+        manager = scheduler.kv_cache_manager
+        if token_horizon is not None:
+            result["pages"] = manager.reserve_pd_pages(
+                transfer_id,
+                token_horizon,
+                scheduler.num_spec_tokens + scheduler.num_lookahead_tokens,
+            )
+        else:
+            held_by_request = any(
+                (request.kv_transfer_params or {}).get("transfer_id") == transfer_id
+                for request in scheduler.requests.values()
+            )
+            result["released"] = (
+                not held_by_request
+                and transfer_id not in scheduler.pd_transfer_free_fences
+                and manager.release_pd_pages(transfer_id)
+            )
+        return result
 
     def get_kv_cache_group_metadata(self) -> list[dict[str, int | str | None]]:
         """Return serializable KV cache metadata for external event consumers
@@ -609,12 +650,33 @@ class EngineCore:
                 "Disabling ECTransfer for this request."
             )
 
+        kv_params = request.kv_transfer_params or {}
+        transfer_id = kv_params.get("transfer_id")
+        hold_epoch = kv_params.get("pd_page_hold_epoch")
+        hold_matches = True
+        if hold_epoch is not None:
+            config = self.vllm_config.kv_transfer_config
+            hold_matches = (
+                not request.abort_immediately
+                and config is not None
+                and config.is_kv_consumer
+                and hold_epoch == config.engine_id
+                and isinstance(transfer_id, str)
+                and self.scheduler.kv_cache_manager.bind_pd_pages(
+                    transfer_id,
+                    request.request_id,
+                    request.num_prompt_tokens + request.max_tokens,
+                )
+            )
         self.scheduler.add_request(request)
-        transfer_id = (request.kv_transfer_params or {}).get("transfer_id")
         abort_fences = getattr(self, "_pd_abort_fences", {})
-        if request.abort_immediately or (
-            transfer_id is not None
-            and abort_fences.get(transfer_id, 0) > time.monotonic()
+        if (
+            not hold_matches
+            or request.abort_immediately
+            or (
+                transfer_id is not None
+                and abort_fences.get(transfer_id, 0) > time.monotonic()
+            )
         ):
             # Immediately abort so the connector's request_finished hook runs
             # to free any pre-admission KV-transfer resources.

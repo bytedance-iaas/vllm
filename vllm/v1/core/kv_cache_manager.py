@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
@@ -15,7 +16,11 @@ from vllm.v1.core.kv_cache_coordinator import (
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     CrossAttentionSpec,
@@ -24,6 +29,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     get_kv_cache_spec_kind,
     get_kv_cache_spec_sliding_window,
+    is_full_attention_spec,
 )
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
@@ -128,6 +134,15 @@ class KVCacheBlocks:
         return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
 
 
+@dataclass
+class PDPageHold:
+    token_horizon: int
+    lookahead: int
+    pages: int
+    request_id: str | None = None
+    transport_pins: dict[int, KVCacheBlock] = field(default_factory=dict)
+
+
 class KVCacheManager:
     def __init__(
         self,
@@ -197,6 +212,9 @@ class KVCacheManager:
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
+        self._pd_page_holds: dict[str, PDPageHold] = {}
+        self._pd_request_holds: dict[str, str] = {}
+        self._retired_pd_holds: dict[str, float] = {}
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -528,6 +546,9 @@ class KVCacheManager:
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
 
+        pd_reserved_blocks = (
+            self._pd_pages_unallocated(request.request_id) if self._pd_page_holds else 0
+        )
         if full_sequence_must_fit:
             # First check and fail if the full request sequence won't fit.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
@@ -544,7 +565,10 @@ class KVCacheManager:
                 prefill_end=prefill_end,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
-            if required_blocks > self.block_pool.get_num_free_blocks():
+            if (
+                required_blocks + pd_reserved_blocks
+                > self.block_pool.get_num_free_blocks()
+            ):
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -581,7 +605,14 @@ class KVCacheManager:
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
-        available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
+        available_blocks = (
+            self.block_pool.get_num_free_blocks() - reserved_blocks - pd_reserved_blocks
+        )
+        transfer = self._pd_request_holds.get(request.request_id)
+        if transfer is not None:
+            hold = self._pd_page_holds[transfer]
+            if len(self._pd_held_block_ids(hold)) + num_blocks_to_allocate > hold.pages:
+                return None
         required_blocks = num_blocks_to_allocate + watermark_blocks
         if required_blocks > available_blocks:
             # Cannot allocate new blocks
@@ -611,6 +642,8 @@ class KVCacheManager:
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
         if delay_cache_blocks:
+            if transfer is not None and num_external_computed_tokens > 0:
+                self._pin_pd_destination_blocks(transfer, request.request_id)
             return self.create_kv_cache_blocks(new_blocks)
 
         # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
@@ -728,6 +761,191 @@ class KVCacheManager:
             event.kv_cache_spec_kind = kind
             event.kv_cache_spec_sliding_window = sliding_window
         return events
+
+    def _pd_pages_unallocated(self, request_id: str | None = None) -> int:
+        """Count only the remaining growth of the other owner holds.
+
+        The pool already counts a shared physical page once. Each lease's
+        horizon, however, includes its own reference to that page; once the
+        reference is adopted, neither lease needs a new page for it.
+        """
+        excluded = self._pd_request_holds.get(request_id) if request_id else None
+        return sum(
+            max(hold.pages - len(self._pd_held_block_ids(hold)), 0)
+            for transfer_id, hold in self._pd_page_holds.items()
+            if transfer_id != excluded
+        )
+
+    def _pd_held_block_ids(self, hold: PDPageHold) -> set[int]:
+        held = set(hold.transport_pins)
+        if hold.request_id is not None:
+            held.update(
+                block.block_id
+                for group in self.get_blocks(hold.request_id).blocks
+                for block in group
+                if not block.is_null
+            )
+        return held
+
+    def _pd_page_quote(self, token_horizon: int, lookahead: int) -> int:
+        if not 0 < token_horizon <= self.max_model_len or lookahead < 0:
+            raise ValueError("PD page hold exceeds the model token budget")
+        tokens = min(token_horizon + lookahead, self.max_model_len)
+        pages = 0
+        for group in self.get_pd_page_group_limits():
+            mode = group["mode"]
+            block_size, cap = group["block_size"], group["max_blocks_per_request"]
+            assert isinstance(block_size, int)
+            if mode == "full":
+                pages += cdiv(tokens, block_size)
+            elif mode == "sliding_window":
+                assert isinstance(cap, int)
+                pages += min(cap, cdiv(tokens, block_size))
+            elif mode == "ring":
+                pages += 1
+            else:
+                raise ValueError("Unsupported cache group for a PD page hold")
+        return pages
+
+    def reserve_pd_pages(
+        self, transfer_id: str, token_horizon: int, lookahead: int
+    ) -> int | None:
+        """Reserve context plus growth on the owner before dispatch.
+
+        Called from the same engine-core thread that allocates slots. Never
+        expire an active hold: cancels can still have native writes in flight.
+        """
+        now = time.monotonic()
+        retired = self._retired_pd_holds
+        while retired and retired[first := next(iter(retired))] <= now:
+            del retired[first]
+        if transfer_id in retired:
+            raise ValueError("PD transfer has already settled")
+        existing = self._pd_page_holds.get(transfer_id)
+        if existing is not None:
+            if (existing.token_horizon, existing.lookahead) != (
+                token_horizon,
+                lookahead,
+            ):
+                raise ValueError("PD hold retry changed its token budget")
+            return existing.pages
+        if len(retired) + len(self._pd_page_holds) >= 65_536:
+            return None
+        pages = self._pd_page_quote(token_horizon, lookahead)
+        if self._pd_pages_unallocated() + pages > self.block_pool.get_num_free_blocks():
+            return None
+        self._pd_page_holds[transfer_id] = PDPageHold(token_horizon, lookahead, pages)
+        return pages
+
+    def bind_pd_pages(
+        self, transfer_id: str, request_id: str, token_horizon: int
+    ) -> bool:
+        hold = self._pd_page_holds.get(transfer_id)
+        if hold is None or hold.token_horizon != token_horizon:
+            return False
+        if hold.request_id is not None and hold.request_id != request_id:
+            return False
+        prior = self._pd_request_holds.get(request_id)
+        if prior is not None and prior != transfer_id:
+            return False
+        hold.request_id = request_id
+        self._pd_request_holds[request_id] = transfer_id
+        return True
+
+    def _pin_pd_destination_blocks(self, transfer_id: str, request_id: str) -> None:
+        # A receiver-side timeout can retire the request while RDMA is still
+        # completing on the producer. Do not let the pool reuse those IDs.
+        hold = self._pd_page_holds[transfer_id]
+        new_pins = {
+            block.block_id: block
+            for group in self.get_blocks(request_id).blocks
+            for block in group
+            if not block.is_null and block.block_id not in hold.transport_pins
+        }
+        self.block_pool.touch(tuple(new_pins.values()))
+        hold.transport_pins.update(new_pins)
+
+    def get_pd_transport_pin_count(self, transfer_id: str | None) -> int:
+        if transfer_id is None:
+            return len(
+                {
+                    page
+                    for hold in self._pd_page_holds.values()
+                    for page in hold.transport_pins
+                }
+            )
+        hold = self._pd_page_holds.get(transfer_id)
+        return len(hold.transport_pins) if hold is not None else 0
+
+    def release_pd_pages(self, transfer_id: str) -> bool:
+        """Retire an empty hold; the caller must first verify transport settlement."""
+        hold = self._pd_page_holds.get(transfer_id)
+        if transfer_id in self._retired_pd_holds:
+            return True
+        if hold is None:
+            if len(self._retired_pd_holds) + len(self._pd_page_holds) >= 65_536:
+                return False
+        else:
+            if hold.request_id is not None:
+                if any(
+                    not block.is_null
+                    for group in self.get_blocks(hold.request_id).blocks
+                    for block in group
+                ):
+                    return False
+                del self._pd_request_holds[hold.request_id]
+            self.block_pool.free_blocks(reversed(tuple(hold.transport_pins.values())))
+            del self._pd_page_holds[transfer_id]
+        self._retired_pd_holds[transfer_id] = time.monotonic() + 14_400
+        return True
+
+    def get_pd_page_group_limits(
+        self, request_ids: Sequence[str] = ()
+    ) -> list[dict[str, int | str | None]]:
+        """Report the allocator's page envelope and the selected transfer's pages.
+
+        These are hints, not a reservation. Cached pages in the free queue
+        still cost one physical page if adopted by a request.
+        """
+        groups: list[dict[str, int | str | None]] = []
+        for group_idx, manager in enumerate(self.coordinator.single_type_managers):
+            cap = manager.max_admission_blocks_per_request
+            if isinstance(manager, CircularBufferManager):
+                mode, cap = "ring", 1
+            elif isinstance(manager, SlidingWindowManager) and cap is not None:
+                mode = "sliding_window"
+            elif is_full_attention_spec(manager.kv_cache_spec):
+                mode, cap = "full", None
+            else:
+                mode, cap = "unsupported", None
+            held = {
+                block.block_id
+                for request_id in request_ids
+                for block in manager.req_to_blocks.get(request_id, ())
+                if not block.is_null
+            }
+            shared = (
+                {
+                    block.block_id
+                    for request_id, blocks in manager.req_to_blocks.items()
+                    if request_id not in request_ids
+                    for block in blocks
+                    if block.block_id in held
+                }
+                if held
+                else set()
+            )
+            groups.append(
+                {
+                    "group_idx": group_idx,
+                    "mode": mode,
+                    "block_size": manager.block_size,
+                    "max_blocks_per_request": cap,
+                    "held_by_transfer": len(held),
+                    "shared_by_transfer": len(shared),
+                }
+            )
+        return groups
 
     def get_blocks(self, request_id: str) -> KVCacheBlocks:
         """Get the blocks of a request."""

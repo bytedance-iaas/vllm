@@ -93,6 +93,23 @@ async def pd_lease_state(query: PDLeaseQuery, raw_request: Request):
     )
 
 
+class PDPageHoldQuery(BaseModel):
+    transfer_id: str = Field(min_length=1, max_length=128)
+    epoch: str = Field(min_length=1, max_length=256)
+    rank: int = Field(ge=0)
+    token_horizon: int | None = Field(default=None, gt=0)
+
+
+@router.post(
+    "/inference/v1/pd_page_hold", dependencies=[Depends(validate_json_request)]
+)
+async def pd_page_hold(query: PDPageHoldQuery, raw_request: Request):
+    hold = getattr(engine_client(raw_request), "pd_page_hold", None)
+    if hold is None:
+        raise HTTPException(501, "This engine does not support owner page holds")
+    return await hold(query.rank, query.transfer_id, query.epoch, query.token_horizon)
+
+
 abort_router = APIRouter()
 
 

@@ -1318,17 +1318,27 @@ class AsyncMPClient(MPClient):
             return await self.call_utility_all_async(
                 "pd_lease_state", transfer_id, cancel_epoch
             )
+        return [
+            await self._pd_rank_utility(
+                rank, "pd_lease_state", transfer_id, cancel_epoch
+            )
+        ]
+
+    async def pd_page_hold_async(
+        self, rank: int, transfer_id: str, epoch: str, token_horizon: int | None
+    ) -> dict[str, Any]:
+        return await self._pd_rank_utility(
+            rank, "pd_page_hold", transfer_id, epoch, token_horizon
+        )
+
+    async def _pd_rank_utility(self, rank: int, method: str, *args) -> Any:
         engine = next(
             (key for key in self.core_engines if int.from_bytes(key, "little") == rank),
             None,
         )
         if engine is None:
             raise ValueError(f"Unmanaged PD lease rank {rank}")
-        return [
-            await self._call_utility_async(
-                "pd_lease_state", transfer_id, cancel_epoch, engine=engine
-            )
-        ]
+        return await self._call_utility_async(method, *args, engine=engine)
 
     async def call_utility_consensus_async(self, method: str, *args) -> Any:
         results = await self.call_utility_all_async(method, *args)
