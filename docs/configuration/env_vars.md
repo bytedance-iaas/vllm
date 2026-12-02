@@ -20,7 +20,8 @@ inter-step CPU/GPU overlap and requires a measured latency and stability
 comparison before adoption.
 
 `VLLM_TK300_D32_FENCE_OUTPUT_STEP=1` keeps V2 PD consumer results behind a
-CUDA event recorded after DSpark, postprocessing and KV finalization. This
+CUDA event recorded after DSpark, postprocessing, KV finalization and the
+post-step EPLB writes on the compute stream. This
 prevents scheduler retirement from making request pages reusable while the
 step still touches them. It applies to DP32 with the DeepEP v2 PCIe adapter;
 the default is `0`. Async output copies can still overlap the proposal. Measure

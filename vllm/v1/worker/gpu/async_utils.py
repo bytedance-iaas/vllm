@@ -189,8 +189,14 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.copy_event.record(copy_stream)
 
     def fence_gpu_step(self, compute_stream: torch.cuda.Stream) -> None:
-        """Keep result publication behind the step's final GPU operations."""
-        self.compute_completion_event = torch.cuda.Event(blocking=True)
+        """Keep publication behind GPU work, extending only before return.
+
+        A post-step controller may enqueue more work after the runner records
+        the event. Re-record the same event before exposing this output to its
+        consumer so that those writes are part of the publication boundary.
+        """
+        if self.compute_completion_event is None:
+            self.compute_completion_event = torch.cuda.Event(blocking=True)
         self.compute_completion_event.record(compute_stream)
 
     def get_output(self) -> ModelRunnerOutput:
