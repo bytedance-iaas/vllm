@@ -52,6 +52,7 @@ from vllm.outputs import CompletionOutput
 from vllm.parser import Parser, ParserManager
 from vllm.renderers import BaseRenderer
 from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
+from vllm.sampling_params import SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.detokenizer_utils import (
     convert_prompt_ids_to_tokens,
@@ -59,7 +60,12 @@ from vllm.tokenizers.detokenizer_utils import (
     get_leading_space_marker,
 )
 from vllm.utils.async_utils import make_async
-from vllm.v1.engine.detokenizer import check_stop_strings, uses_fast_detokenizer
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.detokenizer import (
+    IncrementalDetokenizer,
+    check_stop_strings,
+    uses_fast_detokenizer,
+)
 
 logger = init_logger(__name__)
 
@@ -805,25 +811,64 @@ class OnlineDerenderer:
         detok_state = _seed_stream_state(
             tokenizer, prompt_token_ids, skip_special_tokens=skip_special
         )
+        # Tokens-only generation does not apply text stop criteria. Reuse the
+        # engine detokenizer's holdback before sending text to the parser, so
+        # a stop string crossing chunk boundaries is never partially emitted.
+        stop_detokenizer = None
+        if chat_request.stop:
+            sampling = SamplingParams(
+                stop=chat_request.stop,
+                max_tokens=None,
+                min_tokens=chat_request.min_tokens,
+                skip_special_tokens=skip_special,
+                spaces_between_special_tokens=spaces_between,
+                include_stop_str_in_output=chat_request.include_stop_str_in_output,
+            )
+            stop_detokenizer = IncrementalDetokenizer.from_new_request(
+                tokenizer,
+                EngineCoreRequest(
+                    request_id=generate_chunk.request_id,
+                    prompt_token_ids=prompt_token_ids,
+                    mm_features=None,
+                    sampling_params=sampling,
+                    pooling_params=None,
+                    arrival_time=0,
+                    lora_request=None,
+                    cache_salt=None,
+                    data_parallel_rank=None,
+                ),
+            )
+
+        def decode_chunk(
+            ids: list[int], *, finished: bool = False, drop_stop_token: bool = False
+        ) -> str:
+            nonlocal detok_state
+            if stop_detokenizer is not None:
+                stop_detokenizer.update(ids, drop_stop_token)
+                return stop_detokenizer.get_next_output_text(finished, delta=True)
+            if drop_stop_token:
+                ids = ids[:-1]
+            if not ids:
+                return ""
+            text, detok_state = self._detokenize_delta(
+                tokenizer,
+                ids,
+                detok_state,
+                skip_special_tokens=skip_special,
+                spaces_between_special_tokens=spaces_between,
+            )
+            return text
 
         def _replay(token_ids: list[int], chunk_lens: list[int]) -> None:
             """Replay prior chunks through `parse_delta` to rebuild parser
             state, discarding the result. Never `finished` since that only
             applies to the current chunk.
             """
-            nonlocal detok_state
             start = 0
             for chunk_len in chunk_lens:
                 chunk = token_ids[start : start + chunk_len]
                 start += chunk_len
-                text, detok_state = self._detokenize_delta(
-                    tokenizer,
-                    chunk,
-                    detok_state,
-                    skip_special_tokens=skip_special,
-                    spaces_between_special_tokens=spaces_between,
-                )
-                processor.step(text, chunk, None, prompt_token_ids)
+                processor.step(decode_chunk(chunk), chunk, None, prompt_token_ids)
 
         # Replay history to reconstruct parser state. The result is thrown
         # away and only the current chunk's emission goes to the client.
@@ -862,15 +907,11 @@ class OnlineDerenderer:
             )
 
             if delta_tids or choice.finish_reason is not None:
-                text = ""
-                if delta_tids:
-                    text, detok_state = self._detokenize_delta(
-                        tokenizer,
-                        text_tids,
-                        detok_state,
-                        skip_special_tokens=skip_special,
-                        spaces_between_special_tokens=spaces_between,
-                    )
+                text = decode_chunk(
+                    delta_tids,
+                    finished=choice.finish_reason is not None,
+                    drop_stop_token=len(text_tids) < len(delta_tids),
+                )
                 delta_message, finish_reason = processor.step(
                     text, delta_tids, choice.finish_reason, prompt_token_ids
                 )
