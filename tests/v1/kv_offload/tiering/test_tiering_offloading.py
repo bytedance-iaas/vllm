@@ -467,6 +467,38 @@ class TestTieringOffloadingManager:
             self.secondary_tier2.lookup(c, _CTX) is LookupResult.HIT for c in chunks
         )
 
+    @pytest.mark.parametrize("prompt_tokens, cascades", [(2048, False), (16384, True)])
+    def test_prompt_admission_skips_cascade_without_losing_host_hit(
+        self, prompt_tokens, cascades
+    ):
+        class PromptGatedTier(ExampleSecondaryTierManager):
+            def should_cascade(self, req_context):
+                return req_context.prompt_tokens >= 16384
+
+        region = _mock_mmap_region(2)
+        primary = CPUPrimaryTierOffloadingManager(num_chunks=2, mmap_region=region)
+        secondary = PromptGatedTier(
+            offloading_spec=TieringOffloadingSpec(make_offloading_config()),
+            primary_kv_view=region.create_kv_memoryview(),
+            tier_type="example",
+        )
+        manager = TieringOffloadingManager(
+            primary_tier=primary, secondary_tiers=[secondary]
+        )
+        ctx = ReqContext(req_id="gated", prompt_tokens=prompt_tokens)
+        keys = to_keys([42])
+        manager.on_new_request(ctx)
+        try:
+            store = manager.prepare_store(keys, ctx)
+            assert store is not None and list(store.keys_to_store) == keys
+            manager.complete_store(keys, ctx, success=True)
+            assert primary.lookup(keys[0], ctx) is LookupResult.HIT
+            expected = LookupResult.HIT if cascades else LookupResult.MISS
+            assert secondary.lookup(keys[0], ctx) is expected
+        finally:
+            manager.on_request_finished(ctx)
+            manager.shutdown()
+
     def test_ref_cnt_protection_during_cascade(self, manager_setup):
         """Test that ref_cnt protects chunks during cascade."""
         chunks = to_keys(range(3))

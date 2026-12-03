@@ -234,6 +234,8 @@ The optional `eic` tier requires the native EIC SDK 1.7.3 and identical direct p
 
 `ttl_seconds` accepts 1–259200 seconds, subject to storage policy. `read_lanes=0` (default) shares a serial client. `read_lanes=1` or `2` uses independently registered staging for each read lane, one asynchronous writer, and a separate existence client. The pool falls back on saturated read lanes; `max_queued_jobs` bounds pending writes in lane mode. `max_lookup_keys` (default 32768) bounds distinct pending and in-flight existence probes. A nonzero `read_timeout_ms` budgets all EIC reads for a request from its first lookup, including promotion queue residence. A nonzero `write_timeout_ms` budgets a write job from submission. A native call still has to return before registered buffers or primary slots can be released.
 
+`store_min_prompt_tokens` skips secondary writes from shorter prompts before they spend cascade budget or pin CPU slots. This does not disable storage in the primary tier. Use `0` (default) to permit all prompt lengths.
+
 The versioned object stores a checksum over the storage key and payload. An invalid object is a miss and is not copied to the primary cache. Atomic read/write options do not prove multi-object publication or replica durability.
 
 ### Filesystem (FS)

@@ -549,8 +549,10 @@ class TieringOffloadingManager(OffloadingManager):
                     self._update_backpressure(tier, job_metadata, completed_job)
 
     def _should_store_to_tier(
-        self, tier: SecondaryTierManager, num_blocks: int
+        self, tier: SecondaryTierManager, num_blocks: int, req_context: ReqContext
     ) -> bool:
+        if not tier.should_cascade(req_context):
+            return False
         detector = tier.bp_detector
         if detector is None:
             return True
@@ -913,7 +915,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         for tier_idx in request_level_tiers:
             tier = self.secondary_tiers[tier_idx]
-            if not self._should_store_to_tier(tier, len(ready_keys)):
+            if not self._should_store_to_tier(tier, len(ready_keys), req_context):
                 continue
             job_metadata = self.create_store_job(ready_keys, req_context, tier_idx)
             tier.submit_store(job_metadata)
@@ -963,13 +965,13 @@ class TieringOffloadingManager(OffloadingManager):
         self.primary_tier.complete_store(keys, req_context, success)
 
         if success:
-            # Step 2: Cascade to ALL secondary tiers
+            # Step 2: Cascade to eligible secondary tiers
             # For each secondary tier, call primary.prepare_read() to get the
             # LoadStoreSpec AND to increment ref_cnt (protecting chunks from
             # eviction during the async transfer). One prepare_read() call per
             # secondary tier.
             for tier_idx, tier in enumerate(self.secondary_tiers):
-                if not self._should_store_to_tier(tier, len(keys)):
+                if not self._should_store_to_tier(tier, len(keys), req_context):
                     continue
                 job_metadata = self.create_store_job(keys, req_context, tier_idx)
                 tier.submit_store(job_metadata)

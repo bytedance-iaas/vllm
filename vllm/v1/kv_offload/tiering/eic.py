@@ -115,6 +115,7 @@ class EicTierManager(SecondaryTierManager):
         read_timeout_ms: int = 0,
         write_timeout_ms: int = 0,
         max_lookup_keys: int = 32768,
+        store_min_prompt_tokens: int = 0,
     ) -> None:
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
@@ -129,6 +130,8 @@ class EicTierManager(SecondaryTierManager):
             raise ValueError("Invalid EIC TTL or batch size")
         if max_queued_jobs <= 0 or max_lookup_keys <= 0:
             raise ValueError("Invalid EIC queue capacity")
+        if store_min_prompt_tokens < 0:
+            raise ValueError("EIC minimum prompt length must be non-negative")
         if not 0 <= read_lanes <= 2:
             raise ValueError("EIC read_lanes must be 0 (serial), 1 or 2")
         if not all(0 <= ms <= 60_000 for ms in (read_timeout_ms, write_timeout_ms)):
@@ -192,6 +195,7 @@ class EicTierManager(SecondaryTierManager):
         self._data = primary_kv_view.cast("B")
         self._batch_chunks = batch_chunks
         self._max_queued_jobs = max_queued_jobs
+        self._store_min_prompt_tokens = store_min_prompt_tokens
         self._namespace = namespace
         self._ttl_seconds = ttl_seconds
 
@@ -568,6 +572,12 @@ class EicTierManager(SecondaryTierManager):
         if found is None:
             return LookupResult.RETRY
         return LookupResult.HIT if found else LookupResult.MISS
+
+    def should_cascade(self, req_context: ReqContext) -> bool:
+        length = req_context.prompt_tokens
+        return self._store_min_prompt_tokens == 0 or (
+            length is not None and length >= self._store_min_prompt_tokens
+        )
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         self._submit(job_metadata, load=False)

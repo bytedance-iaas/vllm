@@ -223,6 +223,10 @@ class SecondaryTierManager(ABC):
         """
         pass
 
+    def should_cascade(self, req_context: ReqContext) -> bool:
+        """Apply tier admission policy before budgeting or pinning a store."""
+        return True
+
     @abstractmethod
     def submit_store(self, job_metadata: TransferJob) -> None:
         """Submit an async job to store chunks from the primary tier to this
