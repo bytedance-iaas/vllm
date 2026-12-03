@@ -42,6 +42,7 @@ from vllm.v1.kv_offload.tiering.base import (
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.eic_page import EicPageChunks, EicPageLayout
+from vllm.v1.kv_offload.tiering.host_budget import HostByteBudget, HostByteLease
 
 logger = init_logger(__name__)
 
@@ -120,6 +121,8 @@ class EicTierManager(SecondaryTierManager):
         max_lookup_keys: int = 32768,
         store_min_prompt_tokens: int = 0,
         atomic_page_publish: bool = False,
+        host_byte_budget_bytes: int = 0,
+        host_byte_budget_name: str = "",
     ) -> None:
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
@@ -136,6 +139,8 @@ class EicTierManager(SecondaryTierManager):
             raise ValueError("Invalid EIC queue capacity")
         if store_min_prompt_tokens < 0:
             raise ValueError("EIC minimum prompt length must be non-negative")
+        if host_byte_budget_bytes < 0:
+            raise ValueError("EIC host byte budget must be non-negative")
         if not 0 <= read_lanes <= 2:
             raise ValueError("EIC read_lanes must be 0 (serial), 1 or 2")
         if not all(0 <= ms <= 60_000 for ms in (read_timeout_ms, write_timeout_ms)):
@@ -208,6 +213,14 @@ class EicTierManager(SecondaryTierManager):
         ).hexdigest()
         version = "v3" if self._page_layout is not None else "v2"
         self._prefix = f"vllm-eic-{version}:{domain}:{digest}:"
+        self._host_budget = (
+            HostByteBudget(
+                host_byte_budget_name or domain,
+                host_byte_budget_bytes,
+            )
+            if host_byte_budget_bytes
+            else None
+        )
         self._data = primary_kv_view.cast("B")
         self._batch_chunks = batch_chunks
         self._max_queued_jobs = max_queued_jobs
@@ -266,7 +279,11 @@ class EicTierManager(SecondaryTierManager):
                 open_client() if read_lanes else self._write_lane.client
             )
         except BaseException:
-            self._resources.close()
+            try:
+                self._resources.close()
+            finally:
+                if self._host_budget is not None:
+                    self._host_budget.close()
             raise
 
         self._write_executor = ThreadPoolExecutor(
@@ -278,6 +295,7 @@ class EicTierManager(SecondaryTierManager):
             else self._write_executor
         )
         self._pending: dict[int, tuple[TransferJob, Future[JobResult]]] = {}
+        self._budget_leases: dict[int, HostByteLease] = {}
         self._rejected: list[tuple[TransferJob, JobResult]] = []
         self._pending_reads = 0
         self._read_deadlines: dict[str, float] = {}
@@ -823,15 +841,52 @@ class EicTierManager(SecondaryTierManager):
         if at_capacity:
             self._rejected.append((job, JobResult(job_id=job.job_id, success=False)))
             return
+        if self._host_budget is not None:
+            lease = self._host_budget.reserve(self._job_transfer_bytes(job))
+            if lease is None:
+                logger.info(
+                    "EIC host byte budget rejected job %d (%s)",
+                    job.job_id,
+                    "read" if load else "write",
+                )
+                self._rejected.append(
+                    (job, JobResult(job_id=job.job_id, success=False))
+                )
+                return
+            self._budget_leases[job.job_id] = lease
         executor = self._read_executor if load else self._write_executor
         deadline = (
             self._request_read_deadline(job.req_context)
             if load
             else self._deadline(self._write_timeout_ms)
         )
-        future = executor.submit(self._transfer, job, deadline, load=load)
+        try:
+            future = executor.submit(self._transfer, job, deadline, load=load)
+        except BaseException:
+            self._release_budget(job.job_id)
+            raise
         self._pending[job.job_id] = job, future
         self._pending_reads += int(load)
+
+    def _job_transfer_bytes(self, job: TransferJob) -> int:
+        keys = list(job.keys)
+        chunks = [int(chunk) for chunk in job.chunk_ids]
+        if self._page_layout is not None:
+            pages = self._page_layout.partition(keys, chunks)
+            return len(pages) * self._staging_stride
+        return sum(
+            _CHECKSUM_BYTES
+            + sum(
+                end - start
+                for start, end in self._group_ranges[get_offload_group_idx(key)]
+            )
+            for key in keys
+        )
+
+    def _release_budget(self, job_id: int) -> None:
+        lease = self._budget_leases.pop(job_id, None)
+        if lease is not None:
+            lease.release()
 
     def get_finished_jobs(self) -> Iterable[JobResult]:
         results, self._rejected = self._rejected, []
@@ -848,11 +903,14 @@ class EicTierManager(SecondaryTierManager):
             results.append((job, result))
 
         for job, result in results:
-            if job.is_promotion and not result.success:
-                self._lookup.mark_miss(
-                    set(job.keys) - set(result.successful_keys or ())
-                )
-            yield result
+            try:
+                if job.is_promotion and not result.success:
+                    self._lookup.mark_miss(
+                        set(job.keys) - set(result.successful_keys or ())
+                    )
+                yield result
+            finally:
+                self._release_budget(job.job_id)
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._read_deadlines.pop(req_context.req_id, None)
@@ -872,4 +930,6 @@ class EicTierManager(SecondaryTierManager):
         self._read_executor.shutdown(wait=True)
         if self._write_executor is not self._read_executor:
             self._write_executor.shutdown(wait=True)
+        if self._host_budget is not None:
+            self._host_budget.close()
         self._resources.close()

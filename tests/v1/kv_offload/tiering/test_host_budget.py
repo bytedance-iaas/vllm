@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import multiprocessing
+import os
+from multiprocessing.connection import Connection
+
+import pytest
+
+from vllm.v1.kv_offload.tiering.host_budget import HostByteBudget
+
+
+def _reserve_then_exit(root: str, ready: Connection) -> None:
+    budget = HostByteBudget("shared", 100, root)
+    assert budget.reserve(100) is not None
+    ready.send(True)
+    ready.close()
+    os._exit(0)
+
+
+def test_two_budget_instances_saturate_and_release(tmp_path):
+    first = HostByteBudget("shared", 100, tmp_path)
+    second = HostByteBudget("shared", 100, tmp_path)
+
+    lease = first.reserve(60)
+    assert lease is not None
+    assert second.reserve(41) is None
+
+    lease.release()
+    replacement = second.reserve(41)
+    assert replacement is not None
+
+    replacement.release()
+    second.close()
+    first.close()
+
+
+def test_stale_kernel_lease_is_reclaimed(tmp_path):
+    parent, child = multiprocessing.Pipe(duplex=False)
+    process = multiprocessing.Process(
+        target=_reserve_then_exit,
+        args=(str(tmp_path), child),
+    )
+    process.start()
+    child.close()
+    assert parent.recv() is True
+    process.join(timeout=5)
+    assert process.exitcode == 0
+
+    budget = HostByteBudget("shared", 100, tmp_path)
+    lease = budget.reserve(100)
+    assert lease is not None
+    lease.release()
+    budget.close()
+
+
+def test_shared_budget_rejects_a_different_capacity(tmp_path):
+    budget = HostByteBudget("shared", 100, tmp_path)
+    with pytest.raises(ValueError, match="capacity cannot change"):
+        HostByteBudget("shared", 101, tmp_path)
+    budget.close()
