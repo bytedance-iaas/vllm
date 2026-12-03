@@ -10,9 +10,13 @@ import json
 import re
 import threading
 import time
+from _thread import LockType
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from typing import ClassVar
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from queue import SimpleQueue
+from typing import Any, ClassVar
 
 import torch
 
@@ -38,6 +42,28 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 
 logger = init_logger(__name__)
+
+_CHECKSUM_BYTES = hashlib.sha256().digest_size
+_EMPTY_CHECKSUM = bytes(_CHECKSUM_BYTES)
+
+
+def _payload_checksum(key: str, payload: memoryview) -> bytes:
+    digest = hashlib.sha256(key.encode())
+    digest.update(payload)
+    return digest.digest()
+
+
+@dataclass
+class _EicClient:
+    storage: Any
+    lock: LockType = field(default_factory=threading.Lock)
+
+
+@dataclass
+class _EicLane:
+    client: _EicClient
+    staging: torch.Tensor
+    view: memoryview
 
 
 class _EicLookup(AsyncLookupManager):
@@ -81,6 +107,9 @@ class EicTierManager(SecondaryTierManager):
         cuda_id: int = 0,
         deduplicate_replicated_groups: bool = False,
         backpressure_detector: BackpressureDetector | None = None,
+        read_lanes: int = 0,
+        read_timeout_ms: int = 0,
+        write_timeout_ms: int = 0,
     ) -> None:
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
@@ -91,10 +120,14 @@ class EicTierManager(SecondaryTierManager):
             for digest in (model_digest, layout_digest)
         ):
             raise ValueError("EIC requires a bounded domain and model/layout digests")
-        if not 0 < ttl_seconds <= 86400 or not 0 < batch_chunks <= 64:
+        if not 0 < ttl_seconds <= 259200 or not 0 < batch_chunks <= 64:
             raise ValueError("Invalid EIC TTL or batch size")
         if max_queued_jobs <= 0:
             raise ValueError("Invalid EIC queue capacity")
+        if not 0 <= read_lanes <= 2:
+            raise ValueError("EIC read_lanes must be 0 (serial), 1 or 2")
+        if not all(0 <= ms <= 60_000 for ms in (read_timeout_ms, write_timeout_ms)):
+            raise ValueError("Invalid EIC SDK timeout")
         if primary_kv_view.nbytes % self.block_size_bytes:
             raise ValueError("EIC primary region is not aligned to a whole chunk")
 
@@ -107,8 +140,10 @@ class EicTierManager(SecondaryTierManager):
         self._local_ranges = dict(config.packed_group_byte_ranges)
         self._group_ranges = {
             group: tuple(
-                (rank * config.worker_kv_bytes_per_block + begin,
-                 rank * config.worker_kv_bytes_per_block + end)
+                (
+                    rank * config.worker_kv_bytes_per_block + begin,
+                    rank * config.worker_kv_bytes_per_block + end,
+                )
                 for rank in range(config.parallel.world_size)
                 for begin, end in spans
             )
@@ -125,7 +160,7 @@ class EicTierManager(SecondaryTierManager):
                 prior_end = end
             if not spans:
                 raise ValueError("EIC cache group cannot have an empty payload")
-        self._staging_stride = max(
+        self._staging_stride = _CHECKSUM_BYTES + max(
             sum(end - begin for begin, end in spans)
             for spans in self._group_ranges.values()
         )
@@ -148,7 +183,7 @@ class EicTierManager(SecondaryTierManager):
         digest = hashlib.sha256(
             json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
-        self._prefix = f"vllm-eic-v1:{domain}:{digest}:"
+        self._prefix = f"vllm-eic-v2:{domain}:{digest}:"
         self._data = primary_kv_view.cast("B")
         self._batch_chunks = batch_chunks
         self._max_queued_jobs = max_queued_jobs
@@ -160,45 +195,90 @@ class EicTierManager(SecondaryTierManager):
         if sdk.__version__ != "1.7.3":
             raise ValueError("EIC secondary tier requires EIC SDK 1.7.3")
         self._sdk = sdk
-        self._storage = sdk.Client()
+        self._read_timeout_ms = read_timeout_ms
+        self._write_timeout_ms = write_timeout_ms
+        self._read_lane_count = read_lanes
+        self._resources = ExitStack()
+        self._resources.callback(self._data.release)
         option = sdk.InitOption()
-        option.transport_type = sdk.TransportType(2)
+        option.transport_type = sdk.TransportType.TRANSPORT_RDMA
         option.flag_file = flags_file
         option.log_dir = log_dir
         option.log_level = sdk.LogLevel(2)
         endpoint = endpoint.removeprefix("eic://")
-        if self._storage.init(instance, endpoint, option) != int(sdk.StatusCode.SUCCESS):
-            self._storage.deinit()
-            self._data.release()
-            raise RuntimeError("EIC client initialization failed")
-        try:
-            self._staging = torch.empty(
+
+        def open_client() -> _EicClient:
+            storage = sdk.Client()
+            if storage.init(instance, endpoint, option) != int(sdk.StatusCode.SUCCESS):
+                storage.deinit()
+                raise RuntimeError("EIC client initialization failed")
+            self._resources.callback(self._deinit, storage)
+            return _EicClient(storage)
+
+        def open_lane() -> _EicLane:
+            client = open_client()
+            staging = torch.empty(
                 (batch_chunks, self._staging_stride), dtype=torch.uint8, pin_memory=True
             )
-            self._staging_view = memoryview(self._staging.numpy()).cast("B")
+            view = memoryview(staging.numpy()).cast("B")
+            self._resources.callback(view.release)
             registered = sdk.IOBuffers()
-            registered.append(self._staging.data_ptr(), self._staging_view.nbytes, True)
+            registered.append(staging.data_ptr(), view.nbytes, True)
             memory_info = sdk.MemoryInfo()
             memory_info.type = sdk.MemoryType.MEMORY_CUDA
             memory_info.cuda_id = cuda_id
-            if self._storage.register_memory(registered, memory_info) is not True:
+            if client.storage.register_memory(registered, memory_info) is not True:
                 raise RuntimeError("EIC staging registration failed")
+            self._resources.callback(client.storage.unregister_memory, registered)
+            return _EicLane(client, staging, view)
+
+        try:
+            self._write_lane = open_lane()
+            self._read_lanes: SimpleQueue[_EicLane] = SimpleQueue()
+            for _ in range(read_lanes):
+                self._read_lanes.put(open_lane())
+            self._lookup_client = (
+                open_client() if read_lanes else self._write_lane.client
+            )
         except BaseException:
-            self._storage.deinit()
-            self._data.release()
+            self._resources.close()
             raise
 
-        self._sdk_lock = threading.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eic_io")
+        self._write_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="eic_write"
+        )
+        self._read_executor = (
+            ThreadPoolExecutor(max_workers=read_lanes, thread_name_prefix="eic_read")
+            if read_lanes
+            else self._write_executor
+        )
         self._pending: dict[int, tuple[TransferJob, Future[JobResult]]] = {}
         self._rejected: list[tuple[TransferJob, JobResult]] = []
+        self._pending_reads = 0
         self._lookup = _EicLookup(self)
+        logger.info(
+            "EIC Host RDMA: slots=%d stride=%d read_lanes=%d write_lanes=1 "
+            "registered_bytes=%d read_timeout_ms=%d write_timeout_ms=%d",
+            self._data.nbytes // self.block_size_bytes,
+            self.block_size_bytes,
+            read_lanes,
+            (1 + read_lanes) * batch_chunks * self._staging_stride,
+            read_timeout_ms,
+            write_timeout_ms,
+        )
+
+    def _deinit(self, storage: Any) -> None:
+        if storage.deinit() != int(self._sdk.StatusCode.SUCCESS):
+            raise RuntimeError("EIC deinitialization failed")
+
+    def _storage_key(self, key: OffloadKey, replica: bool) -> str:
+        suffix = (":r" if replica else ":f") if self._deduplicate else ""
+        return self._prefix + key.hex() + suffix
 
     def _keys(self, keys: Iterable[OffloadKey], replicas: Iterable[bool]):
         vector = self._sdk.StringVector()
         for key, replica in zip(keys, replicas, strict=True):
-            suffix = (":r" if replica else ":f") if self._deduplicate else ""
-            vector.append(self._prefix + key.hex() + suffix)
+            vector.append(self._storage_key(key, replica))
         return vector
 
     def _outcomes(self, status, outcome, count: int, *, missing_ok: bool) -> list[bool]:
@@ -212,34 +292,67 @@ class EicTierManager(SecondaryTierManager):
             and all(item in (code.SUCCESS, code.KEY_NOT_EXIST) for item in entries)
         )
         if len(entries) != count or (status not in allowed and not missing_batch):
-            raise RuntimeError(f"EIC batch error {status}, outcomes={len(entries)}/{count}")
+            raise RuntimeError(
+                f"EIC batch error {status}, outcomes={len(entries)}/{count}"
+            )
         return [item == code.SUCCESS for item in entries]
 
-    def _exist_batch(self, keys: list[OffloadKey], *, replica: bool) -> list[bool]:
+    @staticmethod
+    def _deadline(timeout_ms: int) -> float | None:
+        return time.monotonic() + timeout_ms / 1000 if timeout_ms else None
+
+    @staticmethod
+    def _remaining_ms(deadline: float | None) -> int | None:
+        if deadline is None:
+            return None
+        remaining = int((deadline - time.monotonic()) * 1000)
+        if remaining <= 0:
+            raise TimeoutError("EIC job exceeded its deadline")
+        return remaining
+
+    def _exist_batch(
+        self,
+        keys: list[OffloadKey],
+        client: _EicClient,
+        deadline: float | None,
+        *,
+        replica: bool,
+    ) -> list[bool]:
         if not keys:
             return []
         option = self._sdk.ExistOption()
         option.ns = self._namespace
-        with self._sdk_lock:
-            status, result = self._storage.mexist(
+        with client.lock:
+            timeout = self._remaining_ms(deadline)
+            if timeout is not None:
+                option.timeout_ms = timeout
+            status, result = client.storage.mexist(
                 self._keys(keys, [replica] * len(keys)), option
             )
         return self._outcomes(status, result, len(keys), missing_ok=True)
 
-    def _read_modes(self, keys: list[OffloadKey]) -> list[bool | None]:
+    def _read_modes(
+        self, keys: list[OffloadKey], client: _EicClient, deadline: float | None
+    ) -> list[bool | None]:
         """True uses the replica object, False the full object, None is absent."""
         if not self._deduplicate:
-            return [False if found else None for found in self._exist_batch(keys, replica=False)]
-        replica = self._exist_batch(keys, replica=True)
+            hits = self._exist_batch(keys, client, deadline, replica=False)
+            return [False if found else None for found in hits]
+        replica = self._exist_batch(keys, client, deadline, replica=True)
         remaining = [key for key, found in zip(keys, replica, strict=True) if not found]
-        full = iter(self._exist_batch(remaining, replica=False))
+        full = iter(self._exist_batch(remaining, client, deadline, replica=False))
         return [True if found else False if next(full) else None for found in replica]
 
     def exists(self, keys: list[OffloadKey]) -> list[bool]:
         found = []
+        deadline = self._deadline(self._read_timeout_ms)
         try:
             for start in range(0, len(keys), self._batch_chunks):
-                modes = self._read_modes(keys[start : start + self._batch_chunks])
+                modes = self._read_modes(
+                    keys[start : start + self._batch_chunks],
+                    self._lookup_client,
+                    deadline,
+                )
                 found.extend(mode is not None for mode in modes)
         except Exception as exc:
             logger.warning("EIC probe failed; falling back to recomputation: %s", exc)
@@ -260,10 +373,16 @@ class EicTierManager(SecondaryTierManager):
         return True
 
     def _copy_batch(
-        self, keys: list[OffloadKey], chunk_ids: list[int], *, load: bool
+        self,
+        lane: _EicLane,
+        keys: list[OffloadKey],
+        chunk_ids: list[int],
+        deadline: float | None,
+        *,
+        load: bool,
     ) -> list[int]:
         if load and self._deduplicate:
-            modes = self._read_modes(keys)
+            modes = self._read_modes(keys, lane.client, deadline)
         elif load:
             modes = [False] * len(keys)
         else:
@@ -272,18 +391,28 @@ class EicTierManager(SecondaryTierManager):
                 for key, chunk in zip(keys, chunk_ids, strict=True)
             ]
         buffers = self._sdk.IOBuffers()
+        view = lane.view
         active = []
-        for i, (key, chunk, replica) in enumerate(zip(keys, chunk_ids, modes, strict=True)):
+        for i, (key, chunk, replica) in enumerate(
+            zip(keys, chunk_ids, modes, strict=True)
+        ):
             if replica is None:
                 continue
             group = get_offload_group_idx(key)
             spans = self._local_ranges[group] if replica else self._group_ranges[group]
             start = i * self._staging_stride
-            nbytes = sum(end - begin for begin, end in spans)
-            buffers.append(self._staging.data_ptr() + start, nbytes, True)
+            nbytes = sum(end - begin for begin, end in spans) + _CHECKSUM_BYTES
+            header_end = start + _CHECKSUM_BYTES
+            buffers.append(lane.staging.data_ptr() + start, nbytes, True)
             active.append((i, key, chunk, replica, spans, nbytes))
-            if not load:
-                self._copy_spans(spans, chunk, start, load=False)
+            if load:
+                # A short or failed read cannot reuse the previous batch's digest.
+                view[start:header_end] = _EMPTY_CHECKSUM
+            else:
+                self._copy_spans(view, spans, chunk, header_end, load=False)
+                view[start:header_end] = _payload_checksum(
+                    self._storage_key(key, replica), view[header_end : start + nbytes]
+                )
 
         counts = [0] * len(keys)
         if not active:
@@ -292,32 +421,59 @@ class EicTierManager(SecondaryTierManager):
             (key for _, key, *_ in active),
             (replica for _, _, _, replica, *_ in active),
         )
-        with self._sdk_lock:
+        with lane.client.lock:
+            timeout = self._remaining_ms(deadline)
             if load:
                 option = self._sdk.GetOption()
                 option.ns = self._namespace
-                status, _, result = self._storage.mget(vector, option, buffers)
+                option.atomic_read = True
+                if timeout is not None:
+                    option.timeout_ms = timeout
+                status, _, result = lane.client.storage.mget(vector, option, buffers)
             else:
                 option = self._sdk.SetOption()
                 option.ns = self._namespace
+                option.atomic_write = True
                 option.ttl_second = self._ttl_seconds
-                status, result = self._storage.mset(vector, buffers, option)
+                if timeout is not None:
+                    option.timeout_ms = timeout
+                status, result = lane.client.storage.mset(vector, buffers, option)
+        if load:
+            # A deadline does not retire the slot until the native call returns.
+            self._remaining_ms(deadline)
         successes = self._outcomes(status, result, len(active), missing_ok=load)
-        for success, (i, _, chunk, replica, spans, nbytes) in zip(
+        for success, (i, key, chunk, replica, spans, nbytes) in zip(
             successes, active, strict=True
         ):
             if not success:
                 continue
-            counts[i] = nbytes
             if load:
                 start = i * self._staging_stride
-                self._copy_spans(
-                    spans, chunk, start, load=True, copies=self._ranks if replica else 1
+                header_end = start + _CHECKSUM_BYTES
+                expected = _payload_checksum(
+                    self._storage_key(key, replica),
+                    view[header_end : start + nbytes],
                 )
+                if view[start:header_end] != expected:
+                    logger.warning(
+                        "EIC payload integrity check failed for group %s",
+                        get_offload_group_idx(key),
+                    )
+                    continue
+                self._copy_spans(
+                    view,
+                    spans,
+                    chunk,
+                    header_end,
+                    load=True,
+                    copies=self._ranks if replica else 1,
+                )
+            counts[i] = nbytes
         return counts
 
     def _copy_spans(
         self,
+        view: memoryview,
         spans: tuple[tuple[int, int], ...],
         chunk: int,
         stage_offset: int,
@@ -334,12 +490,25 @@ class EicTierManager(SecondaryTierManager):
                 primary = slice(primary_offset + start, primary_offset + end)
                 staging = slice(cursor, stage_end)
                 if load:
-                    self._data[primary] = self._staging_view[staging]
+                    self._data[primary] = view[staging]
                 else:
-                    self._staging_view[staging] = self._data[primary]
+                    view[staging] = self._data[primary]
                 cursor = stage_end
 
-    def _transfer(self, job: TransferJob, *, load: bool) -> JobResult:
+    def _transfer(
+        self, job: TransferJob, deadline: float | None, *, load: bool
+    ) -> JobResult:
+        pooled = load and self._read_lane_count > 0
+        lane = self._read_lanes.get_nowait() if pooled else self._write_lane
+        try:
+            return self._transfer_on_lane(job, lane, deadline, load=load)
+        finally:
+            if pooled:
+                self._read_lanes.put(lane)
+
+    def _transfer_on_lane(
+        self, job: TransferJob, lane: _EicLane, deadline: float | None, *, load: bool
+    ) -> JobResult:
         started = time.monotonic()
         successful = []
         bytes_transferred = 0
@@ -354,9 +523,14 @@ class EicTierManager(SecondaryTierManager):
             for start in range(0, len(keys), self._batch_chunks):
                 stop = start + self._batch_chunks
                 batch = keys[start:stop]
-                sizes = self._copy_batch(batch, chunks[start:stop], load=load)
+                self._remaining_ms(deadline)
+                sizes = self._copy_batch(
+                    lane, batch, chunks[start:stop], deadline, load=load
+                )
                 bytes_transferred += sum(sizes)
-                successful.extend(key for key, count in zip(batch, sizes, strict=True) if count)
+                successful.extend(
+                    key for key, count in zip(batch, sizes, strict=True) if count
+                )
         except Exception as exc:
             logger.warning("EIC transfer %s failed: %s", job.job_id, exc)
         return JobResult(
@@ -383,10 +557,25 @@ class EicTierManager(SecondaryTierManager):
         self._submit(job_metadata, load=True)
 
     def _submit(self, job: TransferJob, *, load: bool) -> None:
-        if len(self._pending) >= self._max_queued_jobs:
+        pending_writes = len(self._pending) - self._pending_reads
+        if self._read_lane_count:
+            at_capacity = (
+                self._pending_reads >= self._read_lane_count
+                if load
+                else pending_writes >= self._max_queued_jobs
+            )
+        else:
+            at_capacity = len(self._pending) >= self._max_queued_jobs
+        if at_capacity:
             self._rejected.append((job, JobResult(job_id=job.job_id, success=False)))
             return
-        self._pending[job.job_id] = job, self._executor.submit(self._transfer, job, load=load)
+        executor = self._read_executor if load else self._write_executor
+        deadline = self._deadline(
+            self._read_timeout_ms if load else self._write_timeout_ms
+        )
+        future = executor.submit(self._transfer, job, deadline, load=load)
+        self._pending[job.job_id] = job, future
+        self._pending_reads += int(load)
 
     def get_finished_jobs(self) -> Iterable[JobResult]:
         results, self._rejected = self._rejected, []
@@ -394,6 +583,7 @@ class EicTierManager(SecondaryTierManager):
             if not future.done():
                 continue
             del self._pending[job_id]
+            self._pending_reads -= int(job.is_promotion)
             try:
                 result = future.result()
             except Exception:
@@ -403,7 +593,9 @@ class EicTierManager(SecondaryTierManager):
 
         for job, result in results:
             if job.is_promotion and not result.success:
-                self._lookup.mark_miss(set(job.keys) - set(result.successful_keys or ()))
+                self._lookup.mark_miss(
+                    set(job.keys) - set(result.successful_keys or ())
+                )
             yield result
 
     def on_request_finished(self, req_context: ReqContext) -> None:
@@ -420,8 +612,7 @@ class EicTierManager(SecondaryTierManager):
 
     def shutdown(self) -> None:
         self._lookup.shutdown()
-        self._executor.shutdown(wait=True)
-        if self._storage.deinit() != int(self._sdk.StatusCode.SUCCESS):
-            raise RuntimeError("EIC deinitialization failed")
-        self._staging_view.release()
-        self._data.release()
+        self._read_executor.shutdown(wait=True)
+        if self._write_executor is not self._read_executor:
+            self._write_executor.shutdown(wait=True)
+        self._resources.close()

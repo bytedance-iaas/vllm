@@ -228,6 +228,14 @@ Two consequences worth knowing:
 
 Setting `tier_poll_interval_s` to `0` disables the thread; opted-in tiers then get serviced once per engine step, as they were before it existed.
 
+### EIC (Host RDMA, TK300 fork)
+
+The optional `eic` tier requires the native EIC SDK 1.7.3 and identical direct packed layouts on all participating pools. Supply `endpoint`, `instance`, `namespace`, a task-owned `domain`, the model and layout digests, `flags_file`, and `log_dir`.
+
+`ttl_seconds` accepts 1–259200 seconds, subject to storage policy. `read_lanes=0` (default) shares a serial client. `read_lanes=1` or `2` uses independently registered staging for each read lane, one asynchronous writer, and a separate existence client. The pool falls back on saturated read lanes; `max_queued_jobs` bounds pending writes in lane mode. Nonzero `read_timeout_ms` and `write_timeout_ms` limit the budget for a transfer job, including queue residence. A native call still has to return before registered buffers or primary slots can be released.
+
+The versioned object stores a checksum over the storage key and payload. An invalid object is a miss and is not copied to the primary cache. Atomic read/write options do not prove multi-object publication or replica durability.
+
 ### Filesystem (FS)
 
 The filesystem tier (`type: "fs"`) writes blocks to a filesystem directory.
