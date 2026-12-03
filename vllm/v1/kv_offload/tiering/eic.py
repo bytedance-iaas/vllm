@@ -11,7 +11,7 @@ import re
 import threading
 import time
 from _thread import LockType
-from collections.abc import Iterable
+from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadKey,
     ReqContext,
+    get_offload_block_hash,
     get_offload_group_idx,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -40,11 +41,13 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.eic_page import EicPageChunks, EicPageLayout
 
 logger = init_logger(__name__)
 
 _CHECKSUM_BYTES = hashlib.sha256().digest_size
 _EMPTY_CHECKSUM = bytes(_CHECKSUM_BYTES)
+_COMMIT_BYTES = 2 * _CHECKSUM_BYTES
 
 
 def _payload_checksum(key: str, payload: memoryview) -> bytes:
@@ -116,6 +119,7 @@ class EicTierManager(SecondaryTierManager):
         write_timeout_ms: int = 0,
         max_lookup_keys: int = 32768,
         store_min_prompt_tokens: int = 0,
+        atomic_page_publish: bool = False,
     ) -> None:
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
@@ -168,10 +172,21 @@ class EicTierManager(SecondaryTierManager):
                 prior_end = end
             if not spans:
                 raise ValueError("EIC cache group cannot have an empty payload")
-        self._staging_stride = _CHECKSUM_BYTES + max(
-            sum(end - begin for begin, end in spans)
-            for spans in self._group_ranges.values()
-        )
+        self._page_layout: EicPageLayout | None = None
+        if atomic_page_publish:
+            if (
+                self._deduplicate
+                or config.cache.tokens_per_hash != 128
+                or any(group.tokens_per_block != 128 for group in config.groups)
+            ):
+                raise ValueError("Atomic EIC pages require full-rank 128-token groups")
+            self._page_layout = EicPageLayout(self._group_ranges)
+            self._staging_stride = self._page_layout.payload_bytes + _COMMIT_BYTES
+        else:
+            self._staging_stride = _CHECKSUM_BYTES + max(
+                sum(end - begin for begin, end in spans)
+                for spans in self._group_ranges.values()
+            )
 
         # Native config describes the ordered groups, dtype and layout geometry.
         # Exclude worker-pool names and engine epochs; include the model weight
@@ -191,7 +206,8 @@ class EicTierManager(SecondaryTierManager):
         digest = hashlib.sha256(
             json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
-        self._prefix = f"vllm-eic-v2:{domain}:{digest}:"
+        version = "v3" if self._page_layout is not None else "v2"
+        self._prefix = f"vllm-eic-{version}:{domain}:{digest}:"
         self._data = primary_kv_view.cast("B")
         self._batch_chunks = batch_chunks
         self._max_queued_jobs = max_queued_jobs
@@ -285,11 +301,23 @@ class EicTierManager(SecondaryTierManager):
         suffix = (":r" if replica else ":f") if self._deduplicate else ""
         return self._prefix + key.hex() + suffix
 
-    def _keys(self, keys: Iterable[OffloadKey], replicas: Iterable[bool]):
+    def _key_vector(self, names: Iterable[str]):
         vector = self._sdk.StringVector()
-        for key, replica in zip(keys, replicas, strict=True):
-            vector.append(self._storage_key(key, replica))
+        for name in names:
+            vector.append(name)
         return vector
+
+    def _keys(self, keys: Iterable[OffloadKey], replicas: Iterable[bool]):
+        return self._key_vector(
+            self._storage_key(key, replica)
+            for key, replica in zip(keys, replicas, strict=True)
+        )
+
+    def _commit_key(self, token_hash: bytes) -> str:
+        return f"{self._prefix}commit:{token_hash.hex()}"
+
+    def _page_data_key(self, digest: bytes) -> str:
+        return f"{self._prefix}page:{digest.hex()}"
 
     def _outcomes(self, status, outcome, count: int, *, missing_ok: bool) -> list[bool]:
         code = self._sdk.StatusCode
@@ -328,7 +356,14 @@ class EicTierManager(SecondaryTierManager):
         *,
         replica: bool,
     ) -> list[bool]:
-        if not keys:
+        return self._exist_names(
+            [self._storage_key(key, replica) for key in keys], client, deadline
+        )
+
+    def _exist_names(
+        self, names: list[str], client: _EicClient, deadline: float | None
+    ) -> list[bool]:
+        if not names:
             return []
         option = self._sdk.ExistOption()
         option.ns = self._namespace
@@ -336,10 +371,8 @@ class EicTierManager(SecondaryTierManager):
             timeout = self._remaining_ms(deadline)
             if timeout is not None:
                 option.timeout_ms = timeout
-            status, result = client.storage.mexist(
-                self._keys(keys, [replica] * len(keys)), option
-            )
-        return self._outcomes(status, result, len(keys), missing_ok=True)
+            status, result = client.storage.mexist(self._key_vector(names), option)
+        return self._outcomes(status, result, len(names), missing_ok=True)
 
     def _read_modes(
         self, keys: list[OffloadKey], client: _EicClient, deadline: float | None
@@ -354,6 +387,8 @@ class EicTierManager(SecondaryTierManager):
         return [True if found else False if next(full) else None for found in replica]
 
     def exists(self, keys: list[OffloadKey]) -> list[bool]:
+        if self._page_layout is not None:
+            return self._commits_exist(keys)
         found = []
         deadline = self._deadline(self._read_timeout_ms)
         try:
@@ -368,6 +403,20 @@ class EicTierManager(SecondaryTierManager):
             logger.warning("EIC probe failed; falling back to recomputation: %s", exc)
             found.extend([False] * (len(keys) - len(found)))
         return found
+
+    def _commits_exist(self, keys: list[OffloadKey]) -> list[bool]:
+        names = [self._commit_key(get_offload_block_hash(key)) for key in keys]
+        unique = list(dict.fromkeys(names))
+        results: dict[str, bool] = {}
+        deadline = self._deadline(self._read_timeout_ms)
+        try:
+            for start in range(0, len(unique), self._batch_chunks):
+                batch = unique[start : start + self._batch_chunks]
+                hits = self._exist_names(batch, self._lookup_client, deadline)
+                results.update(zip(batch, hits, strict=True))
+        except Exception as exc:
+            logger.warning("EIC commit probe failed: %s", exc)
+        return [results.get(name, False) for name in names]
 
     def _can_store_replica(self, key: OffloadKey, chunk: int) -> bool:
         if not self._deduplicate or self._ranks < 2:
@@ -481,6 +530,165 @@ class EicTierManager(SecondaryTierManager):
             counts[i] = nbytes
         return counts
 
+    def _transfer_objects(
+        self,
+        lane: _EicLane,
+        rows: list[tuple[str, int, int]],
+        deadline: float | None,
+        *,
+        load: bool,
+    ) -> list[bool]:
+        if not rows:
+            return []
+        vector = self._key_vector(name for name, _, _ in rows)
+        buffers = self._sdk.IOBuffers()
+        base = lane.staging.data_ptr()
+        for _, offset, length in rows:
+            buffers.append(base + offset, length, True)
+        with lane.client.lock:
+            timeout = self._remaining_ms(deadline)
+            if load:
+                options = self._sdk.GetOption()
+                options.ns = self._namespace
+                options.atomic_read = True
+                if timeout is not None:
+                    options.timeout_ms = timeout
+                status, _, outcome = lane.client.storage.mget(vector, options, buffers)
+            else:
+                options = self._sdk.SetOption()
+                options.ns = self._namespace
+                options.atomic_write = True
+                options.ttl_second = self._ttl_seconds
+                if timeout is not None:
+                    options.timeout_ms = timeout
+                status, outcome = lane.client.storage.mset(vector, buffers, options)
+        if load:
+            self._remaining_ms(deadline)
+        return self._outcomes(status, outcome, len(rows), missing_ok=load)
+
+    def _store_page_batch(
+        self,
+        lane: _EicLane,
+        pages: list[tuple[bytes, EicPageChunks]],
+        deadline: float | None,
+    ) -> tuple[list[OffloadKey], int]:
+        layout = self._page_layout
+        assert layout is not None
+        view = lane.view
+        rows: dict[str, tuple[str, int, int]] = {}
+        commits = []
+        for index, (token_hash, chunks) in enumerate(pages):
+            if chunks.keys() != layout.offsets.keys():
+                continue
+            start = index * self._staging_stride
+            payload = start + _COMMIT_BYTES
+            for group, (_, slot) in chunks.items():
+                self._copy_spans(
+                    view,
+                    self._group_ranges[group],
+                    slot,
+                    payload + layout.offsets[group][0],
+                    load=False,
+                )
+            digest = hashlib.sha256(
+                view[payload : payload + layout.payload_bytes]
+            ).digest()
+            commit_key = self._commit_key(token_hash)
+            view[start : start + _CHECKSUM_BYTES] = digest
+            view[start + _CHECKSUM_BYTES : payload] = _payload_checksum(
+                commit_key, view[start : start + _CHECKSUM_BYTES]
+            )
+            data_key = self._page_data_key(digest)
+            rows.setdefault(data_key, (data_key, payload, layout.payload_bytes))
+            commits.append((commit_key, start, chunks, data_key))
+
+        data_acks = self._transfer_objects(
+            lane, list(rows.values()), deadline, load=False
+        )
+        accepted = dict(zip(rows, data_acks, strict=True))
+        ready = [
+            (name, start, chunks)
+            for name, start, chunks, data_key in commits
+            if accepted[data_key]
+        ]
+        markers = [(name, start, _COMMIT_BYTES) for name, start, _ in ready]
+        marker_acks = self._transfer_objects(lane, markers, deadline, load=False)
+        successful = [
+            key
+            for (_, _, chunks), acked in zip(ready, marker_acks, strict=True)
+            if acked
+            for key, _ in chunks.values()
+        ]
+        return successful, sum(data_acks) * layout.payload_bytes + sum(
+            marker_acks
+        ) * _COMMIT_BYTES
+
+    def _load_page_batch(
+        self,
+        lane: _EicLane,
+        pages: list[tuple[bytes, EicPageChunks]],
+        deadline: float | None,
+    ) -> tuple[list[OffloadKey], int]:
+        layout = self._page_layout
+        assert layout is not None
+        view = lane.view
+        markers = []
+        for index, (token_hash, _) in enumerate(pages):
+            start = index * self._staging_stride
+            view[start : start + _COMMIT_BYTES] = bytes(_COMMIT_BYTES)
+            markers.append((self._commit_key(token_hash), start, _COMMIT_BYTES))
+        marker_hits = self._transfer_objects(lane, markers, deadline, load=True)
+        offsets: dict[bytes, int] = {}
+        ready = []
+        for (name, start, _), (_, chunks), hit in zip(
+            markers, pages, marker_hits, strict=True
+        ):
+            if not hit:
+                continue
+            digest_end = start + _CHECKSUM_BYTES
+            payload = start + _COMMIT_BYTES
+            ref = view[start:digest_end]
+            if view[digest_end:payload] != _payload_checksum(name, ref):
+                logger.warning("EIC commit record failed integrity check")
+                continue
+            digest = bytes(ref)
+            offsets.setdefault(digest, payload)
+            ready.append((digest, chunks))
+
+        rows = [
+            (self._page_data_key(digest), offset, layout.payload_bytes)
+            for digest, offset in offsets.items()
+        ]
+        data_hits = self._transfer_objects(lane, rows, deadline, load=True)
+        valid: set[bytes] = set()
+        for (digest, payload), hit in zip(offsets.items(), data_hits, strict=True):
+            if not hit:
+                continue
+            actual = hashlib.sha256(
+                view[payload : payload + layout.payload_bytes]
+            ).digest()
+            if actual == digest:
+                valid.add(digest)
+            else:
+                logger.warning("EIC complete page failed integrity check")
+        successful = []
+        for digest, chunks in ready:
+            if digest not in valid:
+                continue
+            payload = offsets[digest]
+            for group, (key, slot) in chunks.items():
+                self._copy_spans(
+                    view,
+                    self._group_ranges[group],
+                    slot,
+                    payload + layout.offsets[group][0],
+                    load=True,
+                )
+                successful.append(key)
+        return successful, sum(marker_hits) * _COMMIT_BYTES + sum(
+            data_hits
+        ) * layout.payload_bytes
+
     def _copy_spans(
         self,
         view: memoryview,
@@ -530,17 +738,27 @@ class EicTierManager(SecondaryTierManager):
         ):
             raise ValueError("EIC job covers an invalid primary cache slot")
         try:
-            for start in range(0, len(keys), self._batch_chunks):
-                stop = start + self._batch_chunks
-                batch = keys[start:stop]
-                self._remaining_ms(deadline)
-                sizes = self._copy_batch(
-                    lane, batch, chunks[start:stop], deadline, load=load
-                )
-                bytes_transferred += sum(sizes)
-                successful.extend(
-                    key for key, count in zip(batch, sizes, strict=True) if count
-                )
+            if self._page_layout is not None:
+                pages = list(self._page_layout.partition(keys, chunks).items())
+                transfer = self._load_page_batch if load else self._store_page_batch
+                for start in range(0, len(pages), self._batch_chunks):
+                    self._remaining_ms(deadline)
+                    batch_pages = pages[start : start + self._batch_chunks]
+                    accepted, count = transfer(lane, batch_pages, deadline)
+                    successful.extend(accepted)
+                    bytes_transferred += count
+            else:
+                for start in range(0, len(keys), self._batch_chunks):
+                    stop = start + self._batch_chunks
+                    batch = keys[start:stop]
+                    self._remaining_ms(deadline)
+                    sizes = self._copy_batch(
+                        lane, batch, chunks[start:stop], deadline, load=load
+                    )
+                    bytes_transferred += sum(sizes)
+                    successful.extend(
+                        key for key, count in zip(batch, sizes, strict=True) if count
+                    )
         except Exception as exc:
             logger.warning("EIC transfer %s failed: %s", job.job_id, exc)
         return JobResult(
@@ -578,6 +796,13 @@ class EicTierManager(SecondaryTierManager):
         return self._store_min_prompt_tokens == 0 or (
             length is not None and length >= self._store_min_prompt_tokens
         )
+
+    def select_cascade_keys(
+        self, ready_keys: Collection[OffloadKey], is_ready: Callable[[OffloadKey], bool]
+    ) -> Collection[OffloadKey]:
+        if self._page_layout is None:
+            return ready_keys
+        return self._page_layout.cascade_keys(ready_keys, is_ready)
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         self._submit(job_metadata, load=False)

@@ -4,7 +4,7 @@
 
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -226,6 +226,12 @@ class SecondaryTierManager(ABC):
     def should_cascade(self, req_context: ReqContext) -> bool:
         """Apply tier admission policy before budgeting or pinning a store."""
         return True
+
+    def select_cascade_keys(
+        self, ready_keys: Collection[OffloadKey], is_ready: Callable[[OffloadKey], bool]
+    ) -> Collection[OffloadKey]:
+        """Select already-readable primary keys, before they are pinned."""
+        return ready_keys
 
     @abstractmethod
     def submit_store(self, job_metadata: TransferJob) -> None:

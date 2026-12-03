@@ -236,7 +236,7 @@ The optional `eic` tier requires the native EIC SDK 1.7.3 and identical direct p
 
 `store_min_prompt_tokens` skips secondary writes from shorter prompts before they spend cascade budget or pin CPU slots. This does not disable storage in the primary tier. Use `0` (default) to permit all prompt lengths.
 
-The versioned object stores a checksum over the storage key and payload. An invalid object is a miss and is not copied to the primary cache. Atomic read/write options do not prove multi-object publication or replica durability.
+With `atomic_page_publish: true`, the tier requires full-rank packed 128-token groups and a distinct v3 namespace. It stores the entire page as a content-addressed object, then writes a checksummed per-prefix commit record after the data is acknowledged. A missing or invalid record, or an object that no longer matches its digest, is a miss and is not copied to the primary cache. The v2 single-group format remains the default and is not read by v3. Single-replica store acknowledgements do not prove replica durability.
 
 ### Filesystem (FS)
 

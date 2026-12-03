@@ -548,15 +548,26 @@ class TieringOffloadingManager(OffloadingManager):
                     )
                     self._update_backpressure(tier, job_metadata, completed_job)
 
-    def _should_store_to_tier(
-        self, tier: SecondaryTierManager, num_blocks: int, req_context: ReqContext
-    ) -> bool:
+    def _select_cascade_keys(
+        self,
+        tier: SecondaryTierManager,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+    ) -> Collection[OffloadKey]:
         if not tier.should_cascade(req_context):
-            return False
+            return ()
+        selected = tier.select_cascade_keys(
+            keys,
+            lambda key: self.primary_tier.lookup(key, req_context) is LookupResult.HIT,
+        )
         detector = tier.bp_detector
-        if detector is None:
-            return True
-        return detector.should_store(num_blocks)
+        if (
+            selected
+            and detector is not None
+            and not detector.should_store(len(selected))
+        ):
+            return ()
+        return selected
 
     def _update_backpressure(
         self,
@@ -915,9 +926,10 @@ class TieringOffloadingManager(OffloadingManager):
 
         for tier_idx in request_level_tiers:
             tier = self.secondary_tiers[tier_idx]
-            if not self._should_store_to_tier(tier, len(ready_keys), req_context):
+            selected = self._select_cascade_keys(tier, ready_keys, req_context)
+            if not selected:
                 continue
-            job_metadata = self.create_store_job(ready_keys, req_context, tier_idx)
+            job_metadata = self.create_store_job(selected, req_context, tier_idx)
             tier.submit_store(job_metadata)
 
     def _flush_pending_cascades(self) -> None:
@@ -971,9 +983,10 @@ class TieringOffloadingManager(OffloadingManager):
             # eviction during the async transfer). One prepare_read() call per
             # secondary tier.
             for tier_idx, tier in enumerate(self.secondary_tiers):
-                if not self._should_store_to_tier(tier, len(keys), req_context):
+                selected = self._select_cascade_keys(tier, keys, req_context)
+                if not selected:
                     continue
-                job_metadata = self.create_store_job(keys, req_context, tier_idx)
+                job_metadata = self.create_store_job(selected, req_context, tier_idx)
                 tier.submit_store(job_metadata)
 
         # Note: The async transfers are now in flight. Their completion is
