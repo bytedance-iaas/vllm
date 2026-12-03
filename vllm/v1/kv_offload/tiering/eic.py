@@ -300,6 +300,18 @@ class EicTierManager(SecondaryTierManager):
         self._pending_reads = 0
         self._read_deadlines: dict[str, float] = {}
         self._lookup = _EicLookup(self, max_lookup_keys)
+        group_layout = tuple(
+            (
+                group.group_id,
+                group.layer_names,
+                self._local_ranges[group.group_id],
+            )
+            for group in config.groups
+        )
+        logger.info(
+            "EIC packed groups (group_id, layer_names, rank_local_ranges): %s",
+            group_layout,
+        )
         logger.info(
             "EIC Host RDMA: slots=%d stride=%d read_lanes=%d write_lanes=1 "
             "registered_bytes=%d read_timeout_ms=%d write_timeout_ms=%d",
