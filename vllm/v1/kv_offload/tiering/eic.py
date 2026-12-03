@@ -67,9 +67,13 @@ class _EicLane:
 
 
 class _EicLookup(AsyncLookupManager):
-    def __init__(self, tier: EicTierManager):
+    def __init__(self, tier: EicTierManager, max_outstanding_keys: int):
         self._tier = tier
-        super().__init__(tier_type=tier.tier_type)
+        super().__init__(
+            tier_type=tier.tier_type,
+            max_outstanding_keys=max_outstanding_keys,
+            context_independent=True,
+        )
 
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
@@ -110,6 +114,7 @@ class EicTierManager(SecondaryTierManager):
         read_lanes: int = 0,
         read_timeout_ms: int = 0,
         write_timeout_ms: int = 0,
+        max_lookup_keys: int = 32768,
     ) -> None:
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
@@ -122,7 +127,7 @@ class EicTierManager(SecondaryTierManager):
             raise ValueError("EIC requires a bounded domain and model/layout digests")
         if not 0 < ttl_seconds <= 259200 or not 0 < batch_chunks <= 64:
             raise ValueError("Invalid EIC TTL or batch size")
-        if max_queued_jobs <= 0:
+        if max_queued_jobs <= 0 or max_lookup_keys <= 0:
             raise ValueError("Invalid EIC queue capacity")
         if not 0 <= read_lanes <= 2:
             raise ValueError("EIC read_lanes must be 0 (serial), 1 or 2")
@@ -255,7 +260,8 @@ class EicTierManager(SecondaryTierManager):
         self._pending: dict[int, tuple[TransferJob, Future[JobResult]]] = {}
         self._rejected: list[tuple[TransferJob, JobResult]] = []
         self._pending_reads = 0
-        self._lookup = _EicLookup(self)
+        self._read_deadlines: dict[str, float] = {}
+        self._lookup = _EicLookup(self, max_lookup_keys)
         logger.info(
             "EIC Host RDMA: slots=%d stride=%d read_lanes=%d write_lanes=1 "
             "registered_bytes=%d read_timeout_ms=%d write_timeout_ms=%d",
@@ -544,7 +550,20 @@ class EicTierManager(SecondaryTierManager):
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         return RequestOffloadingContext()
 
+    def _request_read_deadline(self, req_context: ReqContext) -> float | None:
+        if not self._read_timeout_ms:
+            return None
+        req_id = req_context.req_id
+        deadline = self._read_deadlines.get(req_id)
+        if deadline is None:
+            deadline = time.monotonic() + self._read_timeout_ms / 1000
+            self._read_deadlines[req_id] = deadline
+        return deadline
+
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+        deadline = self._request_read_deadline(req_context)
+        if deadline is not None and time.monotonic() >= deadline:
+            return LookupResult.MISS
         found = self._lookup.lookup(key, req_context)
         if found is None:
             return LookupResult.RETRY
@@ -570,8 +589,10 @@ class EicTierManager(SecondaryTierManager):
             self._rejected.append((job, JobResult(job_id=job.job_id, success=False)))
             return
         executor = self._read_executor if load else self._write_executor
-        deadline = self._deadline(
-            self._read_timeout_ms if load else self._write_timeout_ms
+        deadline = (
+            self._request_read_deadline(job.req_context)
+            if load
+            else self._deadline(self._write_timeout_ms)
         )
         future = executor.submit(self._transfer, job, deadline, load=load)
         self._pending[job.job_id] = job, future
@@ -599,6 +620,7 @@ class EicTierManager(SecondaryTierManager):
             yield result
 
     def on_request_finished(self, req_context: ReqContext) -> None:
+        self._read_deadlines.pop(req_context.req_id, None)
         self._lookup.cleanup(req_context.req_id)
 
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
