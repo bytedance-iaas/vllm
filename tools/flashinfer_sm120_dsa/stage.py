@@ -6,7 +6,6 @@
 import argparse
 import hashlib
 import importlib.metadata
-import importlib.util
 import json
 import os
 import shutil
@@ -21,15 +20,15 @@ def main() -> None:
     args = parser.parse_args()
     source = Path(__file__).resolve().parent
     manifest = json.loads((source / "sources.json").read_text())
-    version = importlib.metadata.version("flashinfer-python")
+    distribution = importlib.metadata.distribution("flashinfer-python")
+    version = distribution.version
     if version != manifest["flashinfer_version"]:
         raise RuntimeError(
             f"Expected FlashInfer {manifest['flashinfer_version']}, found {version}"
         )
-    spec = importlib.util.find_spec("flashinfer")
-    if spec is None or spec.origin is None or not spec.submodule_search_locations:
+    installed = Path(distribution.locate_file("flashinfer")).resolve()
+    if not (installed / "__init__.py").is_file():
         raise RuntimeError("Install the complete flashinfer-python package first")
-    installed = Path(spec.origin).parent
     if args.output.exists():
         raise FileExistsError(f"Choose a new output directory: {args.output}")
     for relative, digest in manifest["files"].items():

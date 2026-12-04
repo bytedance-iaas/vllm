@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Custom Sparse Attention Indexer layers."""
 
+import importlib
+import inspect
+from functools import cache
+
 import torch
 import torch.distributed as dist
 
@@ -64,6 +68,18 @@ logger = init_logger(__name__)
 
 # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
 MXFP4_BLOCK_SIZE = 32
+
+
+@cache
+def _has_flashinfer_candidate_indexer() -> bool:
+    try:
+        native = importlib.import_module("flashinfer.experimental.sm120_dsa_indexer")
+    except ImportError:
+        return False
+    entry = getattr(native, "dsa_indexer_det_topk_paged", None)
+    return entry is not None and (
+        "candidate_scratch" in inspect.signature(entry).parameters
+    )
 
 
 def _assert_cutedsl_dcp_merge_supported(
@@ -1116,15 +1132,18 @@ class SparseAttnIndexer(CustomOp):
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
-        config = vllm_config.model_config.hf_text_config
+        config = getattr(vllm_config.model_config, "hf_text_config", None)
         # The publisher writes distinct visible blocks and the complete short
-        # prefix. Resolve this contract outside forward/graph execution.
+        # prefix. Check its contract and the extension before forward execution.
         self.publisher_covers_topk = (
             candidate_blocks is not None
             and getattr(config, "candidate_source_layer_id", -1) >= 0
             and candidate_blocks.shape[1] == getattr(config, "candidate_topk_blocks", 0)
             and candidate_block_size == getattr(config, "candidate_block_size", 0)
             and topk_tokens == getattr(config, "index_topk", 0)
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and _has_flashinfer_candidate_indexer()
         )
         self._parallel_config = parallel_config
         self.dcp_world_size = parallel_config.decode_context_parallel_size

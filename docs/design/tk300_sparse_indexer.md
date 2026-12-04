@@ -41,8 +41,9 @@ First use compiles the native JIT, so warm it before collecting measurements.
 The automatic fast path requires FP8 decode, TP/DCP/PCP size one, the model's
 candidate-publisher contract, persistent/auto top-k, supported head/page/block
 sizes, and at most 16,384 candidate keys. Mixed prefill, FP4, unsupported layouts
-and publisher calls use the original path. Installing the native overlay is
-required before serving supported consumer shapes.
+and publisher calls use the original path. Without the adapted native extension,
+the worker keeps using the original indexer. Availability is resolved during
+model construction; stage the overlay before starting workers to enable it.
 
 ## Measured behavior
 
@@ -59,3 +60,8 @@ CUDA Graph replay and consumer attention. All 32 Decode ranks showed the native
 sequence in the service profile. This is a fixed-concurrency comparison against
 the mean of A1/A2; it does not measure an SLO capacity limit. Equal-context speedup
 and the live fallback-row fraction were not measured separately.
+
+The configuration and extension-availability checks added during commit review
+do not change the measured scoring kernels or launch sequence. They received
+CPU construction and package-staging validation; their final source version
+has not received another serving measurement.
