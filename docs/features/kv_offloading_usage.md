@@ -253,7 +253,12 @@ configured cap before pinning Host L2 slots.
 
 `store_min_prompt_tokens` skips secondary writes from shorter prompts before they spend cascade budget or pin CPU slots. This does not disable storage in the primary tier. Use `0` (default) to permit all prompt lengths.
 
-With `atomic_page_publish: true`, the tier requires full-rank packed 128-token groups and a distinct v3 namespace. It stores the entire page as a content-addressed object, then writes a checksummed per-prefix commit record after the data is acknowledged. A missing or invalid record, or an object that no longer matches its digest, is a miss and is not copied to the primary cache. The v2 single-group format remains the default and is not read by v3. Single-replica store acknowledgements do not prove replica durability.
+With `atomic_page_publish: true`, the tier requires packed 128-token groups.
+Full-rank pages use v3 and pages with certified replica groups use v4. The
+tier stores a content-addressed object, then writes a checksummed per-prefix
+commit record after the data is acknowledged. It treats missing records,
+invalid records, and payload digest failures as misses. The v2 single-group
+format remains the default. Storage identities isolate all three formats.
 
 ### Filesystem (FS)
 

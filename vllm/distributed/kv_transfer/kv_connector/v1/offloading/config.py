@@ -132,6 +132,8 @@ def get_sliding_window_size_in_chunks(
 def build_offloading_config(
     vllm_config: "VllmConfig",
     kv_cache_config: "KVCacheConfig",
+    *,
+    dsv41_full_prefill_pcp: bool = False,
 ) -> OffloadingConfig:
     """Translate vLLM configuration into the native offloading boundary."""
     kv_transfer_config = vllm_config.kv_transfer_config
@@ -351,7 +353,7 @@ def build_offloading_config(
         except KeyError as error:
             raise ValueError("Missing effective packed KV range for EIC") from error
         if (
-            vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            dsv41_full_prefill_pcp
             and worker_kv_bytes_per_block == 230400
             and blocks_per_chunk == 1
             and tokens_per_hash == 128

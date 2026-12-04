@@ -226,13 +226,29 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         super().__init__(
             vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config
         )
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+            OffloadingConnector,
+        )
 
         self._connectors: list[KVConnectorBase_V1] = []
         self._ktc_kv_transfer_config = []
         for connector_cls, temp_config in self._get_connector_classes_and_configs(
             vllm_config
         ):
-            self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
+            if connector_cls is OffloadingConnector:
+                # The child KV config only describes offloading. Certify the
+                # packed PCP8 cache against the parent Mooncake topology.
+                connector = OffloadingConnector(
+                    temp_config,
+                    role,
+                    kv_cache_config,
+                    dsv41_full_prefill_pcp=(
+                        vllm_config.is_dsv41_full_prefill_pcp_mooncake
+                    ),
+                )
+            else:
+                connector = connector_cls(temp_config, role, kv_cache_config)
+            self._connectors.append(connector)
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
         assert vllm_config.kv_transfer_config is not None
@@ -263,9 +279,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._producer = child_names.index("MooncakeConnector")
             self._offloader = child_names.index("OffloadingConnector")
             producer_config = self._ktc_kv_transfer_config[self._producer]
-            if producer_config.get_from_extra_config(
-                "pcp_sender_policy", "rank0"
-            ) != "rank0":
+            if (
+                producer_config.get_from_extra_config("pcp_sender_policy", "rank0")
+                != "rank0"
+            ):
                 raise ValueError(
                     "Composite PCP Prefill requires the rank0 Mooncake sender"
                 )
@@ -667,7 +684,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             connector_output.kv_connector_worker_meta = multi_connector_worker_meta
 
     def _update_pcp_completion_output(
-        self, output: KVConnectorOutput, metadata: MultiKVConnectorWorkerMetadata | None,
+        self,
+        output: KVConnectorOutput,
+        metadata: MultiKVConnectorWorkerMetadata | None,
     ) -> None:
         sent, loaded, offloaded = _apply_prefill_owners(
             self._pending_prefill_owners,
@@ -683,8 +702,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             connector.update_connector_output(
                 replace(
                     output,
-                    finished_sending=(sent or None) if index == self._producer else None,
-                    finished_recving=(loaded or None) if index == self._offloader else None,
+                    finished_sending=(sent or None)
+                    if index == self._producer
+                    else None,
+                    finished_recving=(loaded or None)
+                    if index == self._offloader
+                    else None,
                     kv_connector_worker_meta=child_meta,
                 )
             )

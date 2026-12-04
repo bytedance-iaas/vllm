@@ -81,10 +81,16 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         vllm_config: VllmConfig,
         role: KVConnectorRole,
         kv_cache_config: KVCacheConfig,
+        *,
+        dsv41_full_prefill_pcp: bool = False,
     ):
         super().__init__(vllm_config, role, kv_cache_config)
 
-        offloading_config = build_offloading_config(vllm_config, kv_cache_config)
+        offloading_config = build_offloading_config(
+            vllm_config,
+            kv_cache_config,
+            dsv41_full_prefill_pcp=dsv41_full_prefill_pcp,
+        )
         self._canonical_layout = offloading_config.canonical_layout
         spec = OffloadingSpecFactory.create_spec(offloading_config)
 
