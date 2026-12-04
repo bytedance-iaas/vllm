@@ -2681,11 +2681,16 @@ class Scheduler(SchedulerInterface):
                 ec_connector_stats=ec_connector_stats,
             )
         ) is not None:
-            # Return stats to only one of the front-ends.
-            if (eco := next(iter(engine_core_outputs.values()), None)) is None:
-                # We must return the stats even if there are no request
-                # outputs this step.
-                engine_core_outputs[0] = eco = EngineCoreOutputs()
+            # Keep KV connector snapshots on one FIFO frontend channel. A
+            # request frontend can otherwise publish an older active-job gauge
+            # after frontend 0 has published its idle-step value.
+            if stats.kv_connector_stats is not None:
+                stats_client = 0
+            else:
+                stats_client = next(iter(engine_core_outputs), 0)
+            eco = engine_core_outputs.get(stats_client)
+            if eco is None:
+                engine_core_outputs[stats_client] = eco = EngineCoreOutputs()
             eco.scheduler_stats = stats
 
         return engine_core_outputs
