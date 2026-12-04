@@ -650,6 +650,17 @@ class ECMooncakeWorker:
             else:
                 encoder_cache[spec.mm_hash] = tensor
                 self._completed_loads.add(spec.mm_hash)
+                if not spec.local:
+                    logger.debug(
+                        "EC transfer installed: shard=%d/%d id=%s hash=%s "
+                        "shape=%s dtype=%s",
+                        self._shard_rank,
+                        self._shard_count,
+                        spec.transfer_id,
+                        spec.mm_hash,
+                        tuple(tensor.shape),
+                        tensor.dtype,
+                    )
 
     def _push_batch(self, pushes: list[ProducerPushRecord]) -> None:
         started_at = time.monotonic()
