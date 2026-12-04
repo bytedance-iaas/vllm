@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import threading
 import time
@@ -15,6 +16,7 @@ from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from itertools import batched
 from queue import SimpleQueue
 from typing import Any, ClassVar
 
@@ -49,6 +51,10 @@ logger = init_logger(__name__)
 _CHECKSUM_BYTES = hashlib.sha256().digest_size
 _EMPTY_CHECKSUM = bytes(_CHECKSUM_BYTES)
 _COMMIT_BYTES = 2 * _CHECKSUM_BYTES
+_READ_BYTES_PER_SECOND = 900_000_000
+_H2D_BYTES_PER_SECOND = 40_000_000_000
+_READ_SETUP_SECONDS = 0.10
+_BOUNDED_REPLAY_TOKENS = 134
 
 
 def _payload_checksum(key: str, payload: memoryview) -> bytes:
@@ -70,19 +76,26 @@ class _EicLane:
     view: memoryview
 
 
+@dataclass(frozen=True)
+class _EicReadWindow:
+    started: float
+    deadline: float
+
+
 class _EicLookup(AsyncLookupManager):
     def __init__(self, tier: EicTierManager, max_outstanding_keys: int):
         self._tier = tier
         super().__init__(
             tier_type=tier.tier_type,
             max_outstanding_keys=max_outstanding_keys,
-            context_independent=True,
+            context_independent=not tier._read_recompute_tokens_per_second,
         )
 
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
     ) -> Iterable[bool]:
-        return self._tier.exists(keys)
+        window = req_context.get_state(_EicReadWindow)
+        return self._tier.exists(keys, window.deadline if window is not None else None)
 
 
 class EicTierManager(SecondaryTierManager):
@@ -112,15 +125,19 @@ class EicTierManager(SecondaryTierManager):
         ttl_seconds: int,
         batch_chunks: int = 8,
         max_queued_jobs: int = 64,
+        max_store_pages_per_job: int = 0,
         cuda_id: int = 0,
         deduplicate_replicated_groups: bool = False,
         backpressure_detector: BackpressureDetector | None = None,
         read_lanes: int = 0,
         read_timeout_ms: int = 0,
+        read_recompute_tokens_per_second: int = 0,
+        read_min_prompt_tokens: int = 0,
         write_timeout_ms: int = 0,
         max_lookup_keys: int = 32768,
         store_min_prompt_tokens: int = 0,
         atomic_page_publish: bool = False,
+        canonical_replicated_pages: bool = False,
         host_byte_budget_bytes: int = 0,
         host_byte_budget_name: str = "",
     ) -> None:
@@ -137,14 +154,28 @@ class EicTierManager(SecondaryTierManager):
             raise ValueError("Invalid EIC TTL or batch size")
         if max_queued_jobs <= 0 or max_lookup_keys <= 0:
             raise ValueError("Invalid EIC queue capacity")
-        if store_min_prompt_tokens < 0:
-            raise ValueError("EIC minimum prompt length must be non-negative")
+        if not 0 <= max_store_pages_per_job <= 64 or (
+            max_store_pages_per_job and not atomic_page_publish
+        ):
+            raise ValueError(
+                "EIC store page caps require atomic pages and at most 64 pages"
+            )
+        if min(store_min_prompt_tokens, read_min_prompt_tokens) < 0:
+            raise ValueError("EIC minimum prompt lengths must be non-negative")
         if host_byte_budget_bytes < 0:
             raise ValueError("EIC host byte budget must be non-negative")
         if not 0 <= read_lanes <= 2:
             raise ValueError("EIC read_lanes must be 0 (serial), 1 or 2")
         if not all(0 <= ms <= 60_000 for ms in (read_timeout_ms, write_timeout_ms)):
             raise ValueError("Invalid EIC SDK timeout")
+        if read_recompute_tokens_per_second < 0 or (
+            read_recompute_tokens_per_second and not atomic_page_publish
+        ):
+            raise ValueError(
+                "Adaptive EIC reads require atomic pages and a positive rate"
+            )
+        if canonical_replicated_pages and not atomic_page_publish:
+            raise ValueError("Canonical EIC replication requires atomic pages")
         if primary_kv_view.nbytes % self.block_size_bytes:
             raise ValueError("EIC primary region is not aligned to a whole chunk")
 
@@ -153,15 +184,21 @@ class EicTierManager(SecondaryTierManager):
         config = offloading_spec.config
         self._deduplicate = deduplicate_replicated_groups
         self._ranks = config.parallel.world_size
+        self._host_rank_count = 1 if config.packed_pcp_single_copy_host else self._ranks
         self._bytes_per_rank = config.worker_kv_bytes_per_block
         self._local_ranges = dict(config.packed_group_byte_ranges)
+        self._canonical_groups = frozenset(
+            config.packed_pcp_replicated_groups if canonical_replicated_pages else ()
+        )
+        if canonical_replicated_pages and not self._canonical_groups:
+            logger.warning("No certified EIC replica groups; using full-rank EIC pages")
         self._group_ranges = {
             group: tuple(
                 (
                     rank * config.worker_kv_bytes_per_block + begin,
                     rank * config.worker_kv_bytes_per_block + end,
                 )
-                for rank in range(config.parallel.world_size)
+                for rank in range(self._host_rank_count)
                 for begin, end in spans
             )
             for group, spans in config.packed_group_byte_ranges
@@ -169,6 +206,17 @@ class EicTierManager(SecondaryTierManager):
         active_groups = {group.group_id for group in offloading_spec.config.groups}
         if self._group_ranges.keys() != active_groups:
             raise ValueError("EIC ranges must cover each offloaded cache group")
+        if (
+            config.packed_pcp_single_copy_host
+            and active_groups != self._canonical_groups
+        ):
+            raise ValueError("Every single-copy Host L2 group must be certified")
+        self._page_ranges = {
+            group: self._local_ranges[group]
+            if group in self._canonical_groups
+            else spans
+            for group, spans in self._group_ranges.items()
+        }
         for spans in self._group_ranges.values():
             prior_end = 0
             for begin, end in spans:
@@ -185,7 +233,7 @@ class EicTierManager(SecondaryTierManager):
                 or any(group.tokens_per_block != 128 for group in config.groups)
             ):
                 raise ValueError("Atomic EIC pages require full-rank 128-token groups")
-            self._page_layout = EicPageLayout(self._group_ranges)
+            self._page_layout = EicPageLayout(self._page_ranges)
             self._staging_stride = self._page_layout.payload_bytes + _COMMIT_BYTES
         else:
             self._staging_stride = _CHECKSUM_BYTES + max(
@@ -208,10 +256,19 @@ class EicTierManager(SecondaryTierManager):
         }
         if self._deduplicate:
             identity["replica_dedup"] = True
+        if self._canonical_groups:
+            assert self._page_layout is not None
+            identity.update(
+                canonical_replica_groups=sorted(self._canonical_groups),
+                chunk_bytes=self._page_layout.payload_bytes,
+                group_ranges=self._page_ranges,
+            )
         digest = hashlib.sha256(
             json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
         version = "v3" if self._page_layout is not None else "v2"
+        if self._canonical_groups:
+            version = "v4"
         self._prefix = f"vllm-eic-{version}:{domain}:{digest}:"
         self._host_budget = (
             HostByteBudget(
@@ -224,6 +281,7 @@ class EicTierManager(SecondaryTierManager):
         self._data = primary_kv_view.cast("B")
         self._batch_chunks = batch_chunks
         self._max_queued_jobs = max_queued_jobs
+        self._max_store_pages_per_job = max_store_pages_per_job
         self._store_min_prompt_tokens = store_min_prompt_tokens
         self._namespace = namespace
         self._ttl_seconds = ttl_seconds
@@ -234,6 +292,8 @@ class EicTierManager(SecondaryTierManager):
             raise ValueError("EIC secondary tier requires EIC SDK 1.7.3")
         self._sdk = sdk
         self._read_timeout_ms = read_timeout_ms
+        self._read_recompute_tokens_per_second = read_recompute_tokens_per_second
+        self._read_min_prompt_tokens = read_min_prompt_tokens
         self._write_timeout_ms = write_timeout_ms
         self._read_lane_count = read_lanes
         self._resources = ExitStack()
@@ -416,11 +476,14 @@ class EicTierManager(SecondaryTierManager):
         full = iter(self._exist_batch(remaining, client, deadline, replica=False))
         return [True if found else False if next(full) else None for found in replica]
 
-    def exists(self, keys: list[OffloadKey]) -> list[bool]:
+    def exists(
+        self, keys: list[OffloadKey], deadline: float | None = None
+    ) -> list[bool]:
+        if deadline is None:
+            deadline = self._deadline(self._read_timeout_ms)
         if self._page_layout is not None:
-            return self._commits_exist(keys)
+            return self._commits_exist(keys, deadline)
         found = []
-        deadline = self._deadline(self._read_timeout_ms)
         try:
             for start in range(0, len(keys), self._batch_chunks):
                 modes = self._read_modes(
@@ -434,11 +497,12 @@ class EicTierManager(SecondaryTierManager):
             found.extend([False] * (len(keys) - len(found)))
         return found
 
-    def _commits_exist(self, keys: list[OffloadKey]) -> list[bool]:
+    def _commits_exist(
+        self, keys: list[OffloadKey], deadline: float | None
+    ) -> list[bool]:
         names = [self._commit_key(get_offload_block_hash(key)) for key in keys]
         unique = list(dict.fromkeys(names))
         results: dict[str, bool] = {}
-        deadline = self._deadline(self._read_timeout_ms)
         try:
             for start in range(0, len(unique), self._batch_chunks):
                 batch = unique[start : start + self._batch_chunks]
@@ -615,7 +679,7 @@ class EicTierManager(SecondaryTierManager):
             for group, (_, slot) in chunks.items():
                 self._copy_spans(
                     view,
-                    self._group_ranges[group],
+                    self._page_ranges[group],
                     slot,
                     payload + layout.offsets[group][0],
                     load=False,
@@ -709,10 +773,13 @@ class EicTierManager(SecondaryTierManager):
             for group, (key, slot) in chunks.items():
                 self._copy_spans(
                     view,
-                    self._group_ranges[group],
+                    self._page_ranges[group],
                     slot,
                     payload + layout.offsets[group][0],
                     load=True,
+                    copies=(
+                        self._host_rank_count if group in self._canonical_groups else 1
+                    ),
                 )
                 successful.append(key)
         return successful, sum(marker_hits) * _COMMIT_BYTES + sum(
@@ -802,7 +869,40 @@ class EicTierManager(SecondaryTierManager):
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         return RequestOffloadingContext()
 
+    def _read_budget_seconds(
+        self, n_pages: int, reusable_tokens: int, transfer_bytes: int
+    ) -> float:
+        rate = self._read_recompute_tokens_per_second
+        io = _READ_SETUP_SECONDS + transfer_bytes / _READ_BYTES_PER_SECOND
+        native_h2d = (
+            n_pages * self._bytes_per_rank * self._ranks / _H2D_BYTES_PER_SECOND
+        )
+        rebuild = (
+            native_h2d if self._canonical_groups and self._host_rank_count > 1 else 0
+        )
+        economic = (
+            (0.8 * reusable_tokens - _BOUNDED_REPLAY_TOKENS) / rate
+            - native_h2d
+            - rebuild
+        )
+        rounded = math.ceil(io * 25) / 20
+        hard_limit = self._read_timeout_ms / 1000 if self._read_timeout_ms else 60.0
+        bounded = min(rounded, economic, hard_limit)
+        return bounded if bounded >= io else 0.0
+
     def _request_read_deadline(self, req_context: ReqContext) -> float | None:
+        length = req_context.prompt_tokens
+        if self._read_recompute_tokens_per_second and length is not None:
+            window = req_context.get_state(_EicReadWindow)
+            if window is None:
+                pages = max(0, length - 1) // 128
+                budget = self._read_budget_seconds(
+                    pages, 128 * pages, pages * self._staging_stride
+                )
+                started = time.monotonic()
+                window = _EicReadWindow(started, started + budget)
+                req_context.set_state(window)
+            return window.deadline
         if not self._read_timeout_ms:
             return None
         req_id = req_context.req_id
@@ -813,6 +913,9 @@ class EicTierManager(SecondaryTierManager):
         return deadline
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+        length = req_context.prompt_tokens
+        if length is not None and length < self._read_min_prompt_tokens:
+            return LookupResult.MISS
         deadline = self._request_read_deadline(req_context)
         if deadline is not None and time.monotonic() >= deadline:
             return LookupResult.MISS
@@ -834,6 +937,19 @@ class EicTierManager(SecondaryTierManager):
             return ready_keys
         return self._page_layout.cascade_keys(ready_keys, is_ready)
 
+    def cascade_batches(
+        self, keys: Collection[OffloadKey]
+    ) -> Iterable[Collection[OffloadKey]]:
+        if not self._max_store_pages_per_job:
+            return super().cascade_batches(keys)
+        by_page: dict[bytes, list[OffloadKey]] = {}
+        for key in keys:
+            by_page.setdefault(get_offload_block_hash(key), []).append(key)
+        return (
+            [key for page in pages for key in page]
+            for pages in batched(by_page.values(), self._max_store_pages_per_job)
+        )
+
     def submit_store(self, job_metadata: TransferJob) -> None:
         self._submit(job_metadata, load=False)
 
@@ -853,8 +969,35 @@ class EicTierManager(SecondaryTierManager):
         if at_capacity:
             self._rejected.append((job, JobResult(job_id=job.job_id, success=False)))
             return
+        track_bytes = self._host_budget is not None or (
+            load and self._read_recompute_tokens_per_second
+        )
+        transfer_bytes = self._job_transfer_bytes(job) if track_bytes else 0
+        deadline = (
+            self._request_read_deadline(job.req_context)
+            if load
+            else self._deadline(self._write_timeout_ms)
+        )
+        if load and (window := job.req_context.get_state(_EicReadWindow)) is not None:
+            pages = transfer_bytes // self._staging_stride
+            # Native promotion supplies only the missing contiguous spans.
+            # Budget their actual recomputation cost, not the whole prompt.
+            budget = self._read_budget_seconds(pages, 128 * pages, transfer_bytes)
+            deadline = min(window.deadline, window.started + budget)
+            if deadline - time.monotonic() < transfer_bytes / _READ_BYTES_PER_SECOND:
+                logger.info(
+                    "EIC request %s promotion %d skipped: "
+                    "restore cost exceeds remaining read budget",
+                    job.req_context.req_id,
+                    job.job_id,
+                )
+                self._rejected.append(
+                    (job, JobResult(job_id=job.job_id, success=False))
+                )
+                return
+            job.req_context.set_state(_EicReadWindow(window.started, deadline))
         if self._host_budget is not None:
-            lease = self._host_budget.reserve(self._job_transfer_bytes(job))
+            lease = self._host_budget.reserve(transfer_bytes)
             if lease is None:
                 logger.info(
                     "EIC host byte budget rejected job %d (%s)",
@@ -867,11 +1010,6 @@ class EicTierManager(SecondaryTierManager):
                 return
             self._budget_leases[job.job_id] = lease
         executor = self._read_executor if load else self._write_executor
-        deadline = (
-            self._request_read_deadline(job.req_context)
-            if load
-            else self._deadline(self._write_timeout_ms)
-        )
         try:
             future = executor.submit(self._transfer, job, deadline, load=load)
         except BaseException:

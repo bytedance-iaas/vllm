@@ -94,6 +94,8 @@ class OffloadingConfig:
     # Resolved KVCacheLayout name of the worker KV cache.
     kv_cache_layout: str | None = None
     # Per-group effective byte ranges in one worker's direct packed block.
-    packed_group_byte_ranges: tuple[
-        tuple[int, tuple[tuple[int, int], ...]], ...
-    ] = ()
+    packed_group_byte_ranges: tuple[tuple[int, tuple[tuple[int, int], ...]], ...] = ()
+    # EIC can pack these certified PCP replicas once. An independent switch
+    # also permits a shared Host L2 slot when every retained group is certified.
+    packed_pcp_replicated_groups: tuple[int, ...] = ()
+    packed_pcp_single_copy_host: bool = False

@@ -927,10 +927,11 @@ class TieringOffloadingManager(OffloadingManager):
         for tier_idx in request_level_tiers:
             tier = self.secondary_tiers[tier_idx]
             selected = self._select_cascade_keys(tier, ready_keys, req_context)
-            if not selected:
-                continue
-            job_metadata = self.create_store_job(selected, req_context, tier_idx)
-            tier.submit_store(job_metadata)
+            if selected:
+                for batch in tier.cascade_batches(selected):
+                    tier.submit_store(
+                        self.create_store_job(batch, req_context, tier_idx)
+                    )
 
     def _flush_pending_cascades(self) -> None:
         """Retry request-level cascades parked on an in-flight primary write.
@@ -980,14 +981,14 @@ class TieringOffloadingManager(OffloadingManager):
             # Step 2: Cascade to eligible secondary tiers
             # For each secondary tier, call primary.prepare_read() to get the
             # LoadStoreSpec AND to increment ref_cnt (protecting chunks from
-            # eviction during the async transfer). One prepare_read() call per
-            # secondary tier.
+            # eviction during the async transfer). One prepare_read() per job.
             for tier_idx, tier in enumerate(self.secondary_tiers):
                 selected = self._select_cascade_keys(tier, keys, req_context)
-                if not selected:
-                    continue
-                job_metadata = self.create_store_job(selected, req_context, tier_idx)
-                tier.submit_store(job_metadata)
+                if selected:
+                    for batch in tier.cascade_batches(selected):
+                        tier.submit_store(
+                            self.create_store_job(batch, req_context, tier_idx)
+                        )
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().

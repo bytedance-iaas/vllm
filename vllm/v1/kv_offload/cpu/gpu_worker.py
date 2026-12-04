@@ -297,6 +297,7 @@ class SingleDirectionOffloadingHandler:
         gpu_to_cpu: bool,
         canonical_layout: bool = False,
         host_memory_is_pinned: bool = True,
+        skip_store_copies: bool = False,
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -313,6 +314,8 @@ class SingleDirectionOffloadingHandler:
                 described by the refs' mappings.
             host_memory_is_pinned: whether the CPU tensors are pinned, so GPU
                 kernels may dereference them directly.
+            skip_store_copies: record the completion event without copying when
+                another rank owns the shared packed Host L2 slot.
 
         """
         assert len(gpu_tensors) == len(cpu_tensors)
@@ -348,6 +351,7 @@ class SingleDirectionOffloadingHandler:
             cpu_tensors if gpu_to_cpu else gpu_tensors
         )
         self.gpu_to_cpu: bool = gpu_to_cpu
+        self._skip_store_copies = gpu_to_cpu and skip_store_copies
         self.layer_refs_per_group = layer_refs_per_group
         self._swap_blocks_batch = _select_swap_blocks_fn(
             layer_refs_per_group, gpu_to_cpu, host_memory_is_pinned
@@ -421,6 +425,8 @@ class SingleDirectionOffloadingHandler:
         layout: one whole-page copy per (block, ref).
 
         Returns (op_idx past the filled descriptors, bytes added)."""
+        if self._skip_store_copies:
+            return op_idx, 0
         num_bytes = 0
         for data_ref in self.layer_refs_per_group[g_idx]:
             t_idx = data_ref.tensor_idx
@@ -805,6 +811,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         num_cpu_chunks: int,
         mmap_region: SharedOffloadRegion | None = None,
         canonical_layout: bool = False,
+        skip_store_copies: bool = False,
     ):
         assert not canonical_layout or mmap_region is not None
         # The caller owns mmap_region until this constructor returns. After a
@@ -868,6 +875,7 @@ class CPUOffloadingWorker(OffloadingWorker):
             layer_refs_per_group=kv_caches.group_data_refs,
             canonical_layout=canonical_layout,
             host_memory_is_pinned=host_memory_is_pinned,
+            skip_store_copies=skip_store_copies,
         )
         self._store_handler = make_handler(gpu_to_cpu=True)
         self._load_handler = make_handler(gpu_to_cpu=False)

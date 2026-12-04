@@ -308,6 +308,12 @@ class SecondaryTierManager(ABC):
         """
         return False
 
+    def cascade_batches(
+        self, keys: Collection[OffloadKey]
+    ) -> Iterable[Collection[OffloadKey]]:
+        """Partition cascade keys before the manager pins their Host slots."""
+        return (keys,)
+
     def take_events(self) -> Iterable[OffloadingEvent]:
         """Take KV events for storage state owned by this tier."""
         return ()

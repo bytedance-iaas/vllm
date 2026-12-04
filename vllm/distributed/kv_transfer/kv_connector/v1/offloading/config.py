@@ -35,6 +35,25 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
 
 
+# Full-Prefill PCP8 certifies these source-layer spans. SWA and the DSpark
+# ring are reconstructed or handed off by the existing runtime paths.
+_DSV41_PCP_SOURCE_LAYERS = {
+    f"language_model.model.layers.{layer}.attn{suffix}"
+    for layer in (2, 8, 14, 20)
+    for suffix in ("", ".indexer.k_cache")
+}
+_DSV41_PCP_PAYLOAD_RANGES = (
+    (0, 37376),
+    (37440, 74816),
+    (74880, 112256),
+    (112320, 120768),
+    (120960, 129408),
+    (129600, 138048),
+    (138240, 212992),
+    (213120, 230016),
+)
+
+
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:
     if kv_cache_config.hisparse_host_num_blocks is None:
         return kv_cache_config.prefix_cacheable_group_ids
@@ -308,7 +327,16 @@ def build_offloading_config(
         )
 
     packed_ranges = ()
-    if any(tier.get("type") == "eic" for tier in extra_config.get("secondary_tiers", [])):
+    packed_pcp_replicated_groups = ()
+    packed_pcp_single_copy_host = extra_config.get("packed_pcp_single_copy_host", False)
+    if not isinstance(packed_pcp_single_copy_host, bool):
+        raise ValueError("packed_pcp_single_copy_host must be boolean")
+    eic_tiers = [
+        tier
+        for tier in extra_config.get("secondary_tiers", [])
+        if tier.get("type") == "eic"
+    ]
+    if eic_tiers:
         if (
             canonical_layout
             or replicated_layout
@@ -322,6 +350,28 @@ def build_offloading_config(
             )
         except KeyError as error:
             raise ValueError("Missing effective packed KV range for EIC") from error
+        if (
+            vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            and worker_kv_bytes_per_block == 230400
+            and blocks_per_chunk == 1
+            and tokens_per_hash == 128
+        ):
+            packed_pcp_replicated_groups = tuple(
+                group.group_id
+                for group, (group_idx, spans) in zip(groups, packed_ranges, strict=True)
+                if group.group_id == group_idx
+                and group.tokens_per_block == 128
+                and set(group.layer_names) == _DSV41_PCP_SOURCE_LAYERS
+                and spans == _DSV41_PCP_PAYLOAD_RANGES
+            )
+    if packed_pcp_single_copy_host and (
+        not packed_pcp_replicated_groups
+        or len(packed_pcp_replicated_groups) != len(groups)
+        or len(eic_tiers) != 1
+        or len(extra_config["secondary_tiers"]) != 1
+        or not eic_tiers[0].get("canonical_replicated_pages")
+    ):
+        raise ValueError("Single-copy PCP Host L2 requires the certified EIC layout")
 
     kv_events_config = vllm_config.kv_events_config
     cache_dtype = (
@@ -363,4 +413,6 @@ def build_offloading_config(
         canonical_layout=canonical_layout,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
         packed_group_byte_ranges=packed_ranges,
+        packed_pcp_replicated_groups=packed_pcp_replicated_groups,
+        packed_pcp_single_copy_host=packed_pcp_single_copy_host,
     )

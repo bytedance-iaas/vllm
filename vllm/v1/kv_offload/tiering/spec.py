@@ -536,6 +536,10 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 num_cpu_chunks=self.num_chunks,
                 mmap_region=worker_mmap,
                 canonical_layout=self.config.canonical_layout,
+                skip_store_copies=(
+                    self.config.packed_pcp_single_copy_host
+                    and self.config.parallel.rank != 0
+                ),
             )
         except Exception:
             worker_mmap.cleanup()
