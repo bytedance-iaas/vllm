@@ -4,6 +4,11 @@ vLLM uses JIT-generated kernels from Triton, CuTeDSL, TileLang, and other backen
 
 Use it when adding a warmable JIT kernel or migrating an existing warmup path.
 
+`--enforce-eager` still disables `torch.compile` and CUDA graphs. To run
+compile-only kernel warmup with eager execution, pass
+`--kernel-config '{"enable_jit_warmup":true}'`. Without an override, eager
+execution only runs JIT warmup when fault tolerance is enabled.
+
 ## In This Guide
 
 - [1. Quickstart](#1-quickstart): for contributors adding or migrating a warmable kernel.
