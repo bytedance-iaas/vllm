@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 import os
+from collections import defaultdict
 from dataclasses import replace
 from typing import Any
 
@@ -22,14 +24,18 @@ from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
+from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backends.mla.sparse_swa import (
+    DeepseekSparseSWAMetadata,
+    DeepseekSparseSWAMetadataBuilder,
+)
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
-from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
+from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool, _load_ptr
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -160,6 +166,111 @@ def _gather_replay_batch_kernel(
             )
 
 
+@triton.jit(do_not_specialize=["num_tokens"])
+def _fill_swa_siblings_kernel(
+    sibling_ptrs_ptr,
+    query_start_loc_ptr,
+    seq_lens_ptr,
+    token_to_req_indices_ptr,
+    replay_start_ptr,
+    num_tokens,
+    WINDOW: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    WINDOW_BLOCK: tl.constexpr,
+    CAPACITY: tl.constexpr,
+):
+    tok = tl.program_id(0)
+    ptrs = sibling_ptrs_ptr + tl.program_id(1) * 6
+    lens_ptr = _load_ptr(ptrs + 1, tl.int32)
+    if tok == num_tokens:
+        # build() clears the entire unused lens tail for later metadata reuse.
+        for start in range(num_tokens, CAPACITY, 256):
+            rows = start + tl.arange(0, 256)
+            tl.store(lens_ptr + rows, 0, mask=rows < CAPACITY)
+        return
+    valid = tl.load(_load_ptr(ptrs + 5, tl.int64) + tok) >= 0
+    tl.store(_load_ptr(ptrs + 2, tl.int8) + tok, valid.to(tl.int8))
+    cols = tl.arange(0, WINDOW_BLOCK)
+    indices_ptr = _load_ptr(ptrs, tl.int32) + tok * WINDOW
+    if not valid:
+        tl.store(lens_ptr + tok, 0)
+        tl.store(indices_ptr + cols, -1, mask=cols < WINDOW)
+        return
+    req = tl.load(token_to_req_indices_ptr + tok)
+    query_start = tl.load(query_start_loc_ptr + req)
+    query_len = tl.load(query_start_loc_ptr + req + 1) - query_start
+    pos = tl.load(seq_lens_ptr + req) - query_len + tok - query_start
+    start = tl.maximum(pos - (WINDOW - 1), 0)
+    start = tl.maximum(start, tl.load(replay_start_ptr + req))
+    swa_len = pos + 1 - start
+    tl.store(lens_ptr + tok, swa_len)
+    block_table_ptr = _load_ptr(ptrs + 3, tl.int32) + req * tl.load(ptrs + 4)
+    window_pos = start + cols
+    blocks = tl.load(
+        block_table_ptr + window_pos // BLOCK_SIZE,
+        mask=cols < swa_len,
+        other=0,
+    )
+    slots = tl.where(cols < swa_len, blocks * BLOCK_SIZE + window_pos % BLOCK_SIZE, -1)
+    tl.store(indices_ptr + cols, slots, mask=cols < WINDOW)
+
+
+def _fill_decode_swa_siblings(
+    metadata: DeepseekSparseSWAMetadata,
+    siblings: list[tuple[Any, torch.Tensor, torch.Tensor]],
+    ptr_tables: dict[tuple[int, ...], torch.Tensor],
+) -> list[DeepseekSparseSWAMetadata]:
+    """Fill same-spec causal target groups, preserving their physical pages."""
+    assert siblings and metadata.num_prefill_tokens == metadata.num_prefills == 0
+    builder = siblings[0][0]
+    num_tokens = metadata.num_decode_tokens
+    assert metadata.decode_swa_width == builder.window_size
+    assert metadata.decode_swa_indices is not None
+    assert metadata.decode_swa_indices.shape[-1] == builder.window_size
+    key = tuple(
+        value
+        for b, block_table, slot_mapping in siblings
+        for value in (
+            b.decode_swa_indices.data_ptr(),
+            b.decode_swa_lens.data_ptr(),
+            b.is_valid_token.data_ptr(),
+            block_table.data_ptr(),
+            block_table.stride(0),
+            slot_mapping.data_ptr(),
+        )
+    )
+    if (ptrs := ptr_tables.get(key)) is None:
+        if len(ptr_tables) >= 16:
+            ptr_tables.clear()
+        ptrs = async_tensor_h2d(list(key), builder.device, torch.int64).view(-1, 6)
+        ptr_tables[key] = ptrs
+    _fill_swa_siblings_kernel[(num_tokens + 1, len(siblings))](
+        ptrs,
+        metadata.query_start_loc,
+        metadata.seq_lens,
+        metadata.token_to_req_indices,
+        metadata.replay_start,
+        num_tokens,
+        WINDOW=builder.window_size,
+        BLOCK_SIZE=builder.block_size,
+        WINDOW_BLOCK=triton.next_power_of_2(builder.window_size),
+        CAPACITY=builder.decode_swa_lens.numel(),
+    )
+    filled = []
+    for b, block_table, slot_mapping in siblings:
+        sibling = copy.copy(metadata)
+        sibling.block_table = block_table
+        sibling.slot_mapping = slot_mapping
+        sibling.is_valid_token = b.is_valid_token[:num_tokens]
+        sibling.decode_swa_indices = b.decode_swa_indices[:num_tokens]
+        sibling.decode_swa_lens = b.decode_swa_lens[:num_tokens]
+        sibling.flashinfer_sparse_index_cache = {}
+        for layer_type, plan in b.build_tile_scheduler(num_tokens).items():
+            setattr(sibling, f"tile_sched_{layer_type}", plan)
+        filled.append(sibling)
+    return filled
+
+
 class ReplayAttnMetadata(ModelSpecificAttnMetadata):
     """Hands the batch's replay starts to the sliding-window builders."""
 
@@ -223,6 +334,8 @@ class DeepseekV41ModelState(DefaultModelState):
         # The replay window and the indices of the prefix-cacheable groups, from
         # the KV cache config on first use; None until then.
         self._replay: tuple[int, torch.Tensor] | None = None
+        self._swa_siblings: list[list[int]] = []
+        self._swa_sibling_ptrs: dict[tuple[int, ...], torch.Tensor] = {}
 
         self._mixed_replay_graph_enabled = (
             os.environ.get("VLLM_DSV41_MIXED_REPLAY_GRAPH", "0") == "1"
@@ -396,6 +509,48 @@ class DeepseekV41ModelState(DefaultModelState):
                     device=self.device,
                 )
             self._warm_up_replay_kernels(input_batch, slot_mappings)
+            from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
+                DeepseekSparseSWAFlashInferMetadataBuilder,
+            )
+
+            sibling_builder_types = (
+                DeepseekSparseSWAMetadataBuilder,
+                DeepseekSparseSWAFlashInferMetadataBuilder,
+            )
+            by_spec: dict[Any, list[int]] = defaultdict(list)
+            builder: Any
+            for i, groups in enumerate(attn_groups):
+                if len(groups) != 1 or groups[0].kv_cache_spec.is_draft:
+                    continue
+                builder = groups[0].get_metadata_builder()
+                if type(builder) in sibling_builder_types:
+                    key = (
+                        type(builder),
+                        groups[0].kv_cache_spec,
+                        builder.window_size,
+                        builder.block_size,
+                        builder.decode_threshold,
+                        builder.decode_swa_indices.shape,
+                        tuple(sorted(builder._layer_types)),
+                    )
+                    by_spec[key].append(i)
+            self._swa_siblings = [ids for ids in by_spec.values() if len(ids) > 1]
+            logger.info("SWA sibling fusion target groups: %s", self._swa_siblings)
+            for first, *_ in self._swa_siblings:
+                builder = attn_groups[first][0].get_metadata_builder()
+                _fill_swa_siblings_kernel.warmup(
+                    torch.zeros(1, 6, dtype=torch.int64, device=self.device),
+                    input_batch.query_start_loc,
+                    input_batch.seq_lens,
+                    builder.token_to_req_indices,
+                    self._replay_start,
+                    1,
+                    WINDOW=builder.window_size,
+                    BLOCK_SIZE=builder.block_size,
+                    WINDOW_BLOCK=triton.next_power_of_2(builder.window_size),
+                    CAPACITY=builder.decode_swa_lens.numel(),
+                    grid=(1, 1),
+                )
         if (
             self.pcp_size > 1
             and self.decoder_replay_layers is not None
@@ -447,17 +602,58 @@ class DeepseekV41ModelState(DefaultModelState):
                 )
             assert model_specific_attn_metadata is None
             model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
+        max_query_len = input_batch.max_query_len
+        if max_query_len is None:
+            max_query_len = int(input_batch.num_scheduled_tokens.max())
+        # This target model state's base build uses causal=True. Draft groups,
+        # captures, PCP, and every prefilling request retain their own build.
+        siblings = []
+        if (
+            not for_capture
+            and self.pcp_size == 1
+            and input_batch.num_reqs > 0
+            and input_batch.num_tokens > 0
+            and not input_batch.is_prefilling_np[: input_batch.num_reqs].any()
+        ):
+            for ids in self._swa_siblings:
+                builders: list[Any] = [
+                    attn_groups[i][0].get_metadata_builder(ubatch_idx) for i in ids
+                ]
+                if all(max_query_len <= b.decode_threshold for b in builders):
+                    siblings.append(ids)
+        skipped = {i for ids in siblings for i in ids[1:]}
         attn_metadata = self._build_attn_metadata(
             input_batch,
             cudagraph_mode,
             block_tables,
             slot_mappings,
-            attn_groups,
+            [[] if i in skipped else groups for i, groups in enumerate(attn_groups)],
             kv_cache_config,
             for_capture=for_capture,
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
+        for first, *rest in siblings:
+            leader = attn_metadata[attn_groups[first][0].layer_names[0]]
+            leader_builder: Any = attn_groups[first][0].get_metadata_builder(ubatch_idx)
+            assert leader.decode_swa_indices.data_ptr() == (
+                leader_builder.decode_swa_indices.data_ptr()
+            ), "SWA sibling fusion requires the causal target buffer"
+            filled = _fill_decode_swa_siblings(
+                leader,
+                [
+                    (
+                        attn_groups[i][0].get_metadata_builder(ubatch_idx),
+                        block_tables[i],
+                        slot_mappings[i],
+                    )
+                    for i in rest
+                ],
+                self._swa_sibling_ptrs,
+            )
+            for i, metadata in zip(rest, filled):
+                for layer_name in attn_groups[i][0].layer_names:
+                    attn_metadata[layer_name] = metadata
         if self.decoder_replay_layers is not None:
             assert replay_start is not None
             self._prepare_replay_batch(

@@ -1892,6 +1892,7 @@ def init_distributed_environment(
                     parallel_config._coord_store_port,
                     is_master=False,
                     wait_for_workers=False,
+                    timeout=timeout or default_pg_timeout,
                 )
                 if rank == 0:
                     # Workers can only connect once the port is published.

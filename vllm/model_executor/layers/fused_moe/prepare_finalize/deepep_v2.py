@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
+from typing import Any, cast
 
 import deep_ep
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.distributed.device_communicators.deepep_v2_pcie import DeepEPV2PCIeBuffer
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
@@ -142,18 +142,43 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # arange(num_local_experts) + rank_expert_offset. Rank-constant, so it
         # is built once per device instead of once per layer per step.
         self._global_expert_ids_cache: torch.Tensor | None = None
-        self._tk300_dispatch_packer: Callable | None = None
+        self._tk300_dispatch_process_input: Callable | None = None
 
-    def enable_tk300_dispatch_packing(self, packer: Callable) -> None:
-        # The packed path is scoped to the 512 slots of the DEP32 Magic decode.
+    def enable_tk300_dispatch_packing(self, process_input: Callable) -> None:
+        """Move indexed Humming's row-local W13 quantization before dispatch."""
+        from vllm.distributed.device_communicators.deepep_v2_pcie import (
+            DeepEPV2PCIeBuffer,
+        )
+
+        owner = cast(Any, process_input).__self__
+        config = owner.humming_configs["w13"]
         if (
-            self.use_cudagraph
-            and self.dp_size == 32
-            and self.num_experts == 512
-            and self.sp_size == 1
-            and isinstance(self.buffer, DeepEPV2PCIeBuffer)
+            not self.use_cudagraph
+            or not isinstance(self.buffer, DeepEPV2PCIeBuffer)
+            or (config.shape_n, config.shape_k) != (4608, 5120)
+            or config.pad_shape_n != 0
+            or config.pad_shape_k != 0
+            or config.a_dtype.dtype_str != "float8e4m3"
+            or config.as_dtype is None
+            or config.as_dtype.dtype_str != "float8e8m0"
+            or config.input_quant_mode.value != "dynamic_group"
+            or config.input_scale_group_size != 32
+            or config.input_quant_mode.has_secondary_scale
+            or owner.quant_config.w1_hadamard_block_size not in (None, 0, 1)
         ):
-            self._tk300_dispatch_packer = packer
+            raise ValueError(
+                "TK300 dispatch packing requires indexed group32 MXFP8; "
+                f"graph={self.use_cudagraph}, buffer={type(self.buffer).__name__}, "
+                f"W13={config}, hadamard={owner.quant_config.w1_hadamard_block_size}"
+            )
+        self._tk300_dispatch_process_input = process_input
+        logger.info_once(
+            "TK300 W13 MXFP8 dispatch enabled: rank=%d topk=%d "
+            "E4M3[5120] + UE8M0x4[40], Humming source quantization, "
+            "receiver requantization skipped.",
+            self.buffer.rank,
+            self.num_topk,
+        )
 
     def num_dispatchers(self) -> int:
         return self.num_dispatchers_
@@ -406,40 +431,33 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             a1 = a1 * topk_weights.to(a1.dtype)
 
-        if (
-            self._tk300_dispatch_packer is not None
-            and defer_input_quant
-            and not dbo_enabled()
-            and a1.dtype == torch.bfloat16
-            and a1.dim() == 2
-            and a1.size(-1) == 5120
-        ):
-            packed, scale, secondary = self._tk300_dispatch_packer(
+        if self._tk300_dispatch_process_input is not None:
+            if not defer_input_quant:
+                raise ValueError(
+                    "Humming dispatch packing requires deferred quantization"
+                )
+            a1q, a1q_scale, secondary_scale = self._tk300_dispatch_process_input(
                 "w13", inputs=a1, quanted_input=None
             )
+            # Humming already emits row-major UE8M0x4 int32 packs. Preserve
+            # them through the receiver; W13 consumes these without requant.
             if (
-                packed.dtype == torch.float8_e4m3fn
-                and scale is not None
-                and scale.dim() == 2
-                and (
-                    (scale.itemsize == 1 and scale.shape == (a1.size(0), 160))
-                    or (scale.dtype == torch.int32 and scale.shape == (a1.size(0), 40))
-                )
-                and secondary is None
+                a1q.dtype != torch.float8_e4m3fn
+                or a1q.shape != a1.shape
+                or not a1q.is_contiguous()
+                or a1q_scale is None
+                or a1q_scale.dtype != torch.int32
+                or a1q_scale.shape != (a1.size(0), a1.size(1) // 128)
+                or not a1q_scale.is_contiguous()
+                or a1q.device != a1.device
+                or a1q_scale.device != a1.device
+                or secondary_scale is not None
             ):
-                logger.info_once("TK300_PACKED_HUMMING_DISPATCH_ACTIVE")
-                return self._do_dispatch(
-                    tokens=packed,
-                    token_scales=scale.contiguous(),
-                    rank_topk_ids=topk_ids,
-                    rank_topk_weights=topk_weights,
-                    num_experts=num_experts,
-                    a1_scale=None,
-                    quant_config=quant_config,
-                    defer_input_quant=True,
+                raise ValueError(
+                    "Unexpected Humming MXFP8 dispatch payload or scale layout"
                 )
-
-        if _quantize_before_dispatch(quant_config, defer_input_quant):
+            a1_post_scale = None
+        elif _quantize_before_dispatch(quant_config, defer_input_quant):
             # Scales must be row-major [num_tokens, ...] here so each token's
             # scales can be shuffled with it; any swizzling the expert kernel
             # wants is applied post-dispatch in `_receiver`.
