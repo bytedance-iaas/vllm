@@ -97,6 +97,7 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
         from humming.schema import HummingInputSchema, HummingWeightSchema
         from humming.transform import prepare_and_transform_humming_tensors
 
+        from vllm.config import get_current_vllm_config_or_none
         from vllm.model_executor.utils import replace_parameter
 
         groups = self.config.bmm_batch_size
@@ -136,6 +137,20 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
         self.group_ids = torch.arange(
             groups + 1, device=weight.device, dtype=torch.int32
         )
+        vllm_config = get_current_vllm_config_or_none()
+        max_rows = 512
+        if vllm_config is not None:
+            capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes
+            max_rows = max(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                max(capture_sizes or [0]),
+            )
+        self.max_cached_rows = max_rows
+        # Immutable device views avoid a multiply on every graph replay.
+        rows = torch.arange(max_rows + 1, dtype=torch.int32)
+        groups_cpu = torch.arange(groups + 1, dtype=torch.int32)
+        self.group_offsets = (rows[:, None] * groups_cpu).to(weight.device)
+        self.use_interleaved_output = False
         layer._humming_bmm_kernel = self
 
     def apply_weights(
@@ -151,17 +166,34 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
         m, actual_groups, k = x.shape
         assert actual_groups == groups and k == self.config.weight_shape[1]
         grouped_input = x.transpose(0, 1).contiguous().reshape(groups * m, k)
+        if torch.compiler.is_compiling() or isinstance(m, torch.SymInt):
+            expert_layout = self.group_ids * m
+        else:
+            expert_layout = (
+                self.group_offsets[m]
+                if m <= self.max_cached_rows
+                else self.group_ids * m
+            )
+        compute_config = self.compute_config
+        if self.use_interleaved_output:
+            compute_config = {
+                **compute_config,
+                "use_grouped_interleaved_output": True,
+            }
         output = humming_forward(
             self.layer_config,
             inputs=grouped_input,
             weight=layer.weight,
             weight_scale=layer.weight_scale,
             locks=self.locks,
-            expert_layout=self.group_ids * m,
-            compute_config=self.compute_config,
+            expert_layout=expert_layout,
+            compute_config=compute_config,
         )
         n = self.config.weight_shape[0] // groups
-        output = output.view(groups, m, n).transpose(0, 1).contiguous()
+        if self.use_interleaved_output:
+            output = output.view(m, groups, n)
+        else:
+            output = output.view(groups, m, n).transpose(0, 1).contiguous()
         if bias is not None:
             output = output + bias.reshape(1, groups, n)
         return output
