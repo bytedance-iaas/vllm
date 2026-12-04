@@ -65,7 +65,7 @@ The 2026-12-02 DEP32 follow-up used 55 frozen long-context inputs, natural
 EOS, N=4B, and two P/D cache-warm rounds at >=95% token hit rate:
 
 | Concurrency | BF16 / LSA4 tok/s/GPU | MXFP8 / LSA8 tok/s/GPU | Throughput change | TPOT change |
-|---|---:|---:|---:|---:|
+| --- | ---: | ---: | ---: | ---: |
 | B64 | 183.19 | 187.63 | +2.42% | -2.15% |
 | B128 | 283.73 | 290.40 | +2.35% | -2.58% |
 

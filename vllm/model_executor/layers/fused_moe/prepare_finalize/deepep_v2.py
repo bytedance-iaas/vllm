@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
+from typing import Any, cast
 
 import deep_ep
 import torch
@@ -149,7 +150,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             DeepEPV2PCIeBuffer,
         )
 
-        owner = process_input.__self__
+        owner = cast(Any, process_input).__self__
         config = owner.humming_configs["w13"]
         if (
             not self.use_cudagraph
