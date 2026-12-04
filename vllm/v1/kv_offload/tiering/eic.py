@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -182,6 +183,9 @@ class EicTierManager(SecondaryTierManager):
         if offloading_spec.blocks_per_chunk != 1:
             raise ValueError("EIC direct layout requires one GPU block per chunk")
         config = offloading_spec.config
+        self._engine_id = config.engine_id
+        self._write_receipts = os.getenv("EIC_WRITE_RECEIPTS") == "1"
+        self._writes_suspended = False
         self._deduplicate = deduplicate_replicated_groups
         self._ranks = config.parallel.world_size
         self._host_rank_count = 1 if config.packed_pcp_single_copy_host else self._ranks
@@ -354,7 +358,9 @@ class EicTierManager(SecondaryTierManager):
             if read_lanes
             else self._write_executor
         )
-        self._pending: dict[int, tuple[TransferJob, Future[JobResult]]] = {}
+        self._pending: dict[
+            int, tuple[TransferJob, Future[JobResult], float | None]
+        ] = {}
         self._budget_leases: dict[int, HostByteLease] = {}
         self._rejected: list[tuple[TransferJob, JobResult]] = []
         self._pending_reads = 0
@@ -591,9 +597,8 @@ class EicTierManager(SecondaryTierManager):
                 if timeout is not None:
                     option.timeout_ms = timeout
                 status, result = lane.client.storage.mset(vector, buffers, option)
-        if load:
-            # A deadline does not retire the slot until the native call returns.
-            self._remaining_ms(deadline)
+        # The synchronous call owns its buffers until it returns, even if late.
+        self._remaining_ms(deadline)
         successes = self._outcomes(status, result, len(active), missing_ok=load)
         for success, (i, key, chunk, replica, spans, nbytes) in zip(
             successes, active, strict=True
@@ -656,8 +661,7 @@ class EicTierManager(SecondaryTierManager):
                 if timeout is not None:
                     options.timeout_ms = timeout
                 status, outcome = lane.client.storage.mset(vector, buffers, options)
-        if load:
-            self._remaining_ms(deadline)
+        self._remaining_ms(deadline)
         return self._outcomes(status, outcome, len(rows), missing_ok=load)
 
     def _store_page_batch(
@@ -665,6 +669,8 @@ class EicTierManager(SecondaryTierManager):
         lane: _EicLane,
         pages: list[tuple[bytes, EicPageChunks]],
         deadline: float | None,
+        *,
+        job_id: int,
     ) -> tuple[list[OffloadKey], int]:
         layout = self._page_layout
         assert layout is not None
@@ -696,6 +702,14 @@ class EicTierManager(SecondaryTierManager):
             rows.setdefault(data_key, (data_key, payload, layout.payload_bytes))
             commits.append((commit_key, start, chunks, data_key))
 
+        if self._write_receipts:
+            logger.info(
+                "EIC write epoch=%s job=%d stage=data_submit objects=%d at=%.6f",
+                self._engine_id,
+                job_id,
+                len(rows),
+                time.monotonic(),
+            )
         data_acks = self._transfer_objects(
             lane, list(rows.values()), deadline, load=False
         )
@@ -706,7 +720,25 @@ class EicTierManager(SecondaryTierManager):
             if accepted[data_key]
         ]
         markers = [(name, start, _COMMIT_BYTES) for name, start, _ in ready]
+        if self._write_receipts:
+            logger.info(
+                "EIC write epoch=%s job=%d stage=data_ack_commit_submit "
+                "acked=%d objects=%d at=%.6f",
+                self._engine_id,
+                job_id,
+                sum(data_acks),
+                len(markers),
+                time.monotonic(),
+            )
         marker_acks = self._transfer_objects(lane, markers, deadline, load=False)
+        if self._write_receipts:
+            logger.info(
+                "EIC write epoch=%s job=%d stage=commit_ack acked=%d at=%.6f",
+                self._engine_id,
+                job_id,
+                sum(marker_acks),
+                time.monotonic(),
+            )
         successful = [
             key
             for (_, _, chunks), acked in zip(ready, marker_acks, strict=True)
@@ -837,11 +869,17 @@ class EicTierManager(SecondaryTierManager):
         try:
             if self._page_layout is not None:
                 pages = list(self._page_layout.partition(keys, chunks).items())
-                transfer = self._load_page_batch if load else self._store_page_batch
                 for start in range(0, len(pages), self._batch_chunks):
                     self._remaining_ms(deadline)
                     batch_pages = pages[start : start + self._batch_chunks]
-                    accepted, count = transfer(lane, batch_pages, deadline)
+                    if load:
+                        accepted, count = self._load_page_batch(
+                            lane, batch_pages, deadline
+                        )
+                    else:
+                        accepted, count = self._store_page_batch(
+                            lane, batch_pages, deadline, job_id=job.job_id
+                        )
                     successful.extend(accepted)
                     bytes_transferred += count
             else:
@@ -926,8 +964,9 @@ class EicTierManager(SecondaryTierManager):
 
     def should_cascade(self, req_context: ReqContext) -> bool:
         length = req_context.prompt_tokens
-        return self._store_min_prompt_tokens == 0 or (
-            length is not None and length >= self._store_min_prompt_tokens
+        return not self._writes_suspended and (
+            self._store_min_prompt_tokens == 0
+            or (length is not None and length >= self._store_min_prompt_tokens)
         )
 
     def select_cascade_keys(
@@ -966,7 +1005,7 @@ class EicTierManager(SecondaryTierManager):
             )
         else:
             at_capacity = len(self._pending) >= self._max_queued_jobs
-        if at_capacity:
+        if at_capacity or (not load and self._writes_suspended):
             self._rejected.append((job, JobResult(job_id=job.job_id, success=False)))
             return
         track_bytes = self._host_budget is not None or (
@@ -1015,8 +1054,20 @@ class EicTierManager(SecondaryTierManager):
         except BaseException:
             self._release_budget(job.job_id)
             raise
-        self._pending[job.job_id] = job, future
+        self._pending[job.job_id] = job, future, deadline
         self._pending_reads += int(load)
+        if not load and self._write_receipts:
+            logger.info(
+                "EIC write epoch=%s job=%d stage=enqueued chunks=%d bytes=%d "
+                "slots=%s deadline=%s at=%.6f",
+                self._engine_id,
+                job.job_id,
+                len(job.chunk_ids),
+                transfer_bytes,
+                tuple(int(chunk) for chunk in job.chunk_ids),
+                deadline,
+                time.monotonic(),
+            )
 
     def _job_transfer_bytes(self, job: TransferJob) -> int:
         keys = list(job.keys)
@@ -1040,16 +1091,36 @@ class EicTierManager(SecondaryTierManager):
 
     def get_finished_jobs(self) -> Iterable[JobResult]:
         results, self._rejected = self._rejected, []
-        for job_id, (job, future) in list(self._pending.items()):
+        for job_id, (job, future, deadline) in list(self._pending.items()):
             if not future.done():
-                continue
+                if (
+                    job.is_promotion
+                    or deadline is None
+                    or time.monotonic() < deadline
+                ):
+                    continue
+                # Only queued work can be cancelled safely. An active call
+                # keeps its reservation and primary slots until it returns.
+                if not future.cancel() and not future.done():
+                    if not self._writes_suspended:
+                        self._writes_suspended = True
+                        logger.error(
+                            "EIC write epoch=%s job=%d still running past "
+                            "deadline; suspending writes and retaining pinned slots",
+                            self._engine_id,
+                            job_id,
+                        )
+                    continue
             del self._pending[job_id]
             self._pending_reads -= int(job.is_promotion)
-            try:
-                result = future.result()
-            except Exception:
-                logger.exception("Unexpected EIC failure on job %s", job_id)
+            if future.cancelled():
                 result = JobResult(job_id=job_id, success=False)
+            else:
+                try:
+                    result = future.result()
+                except Exception:
+                    logger.exception("Unexpected EIC failure on job %s", job_id)
+                    result = JobResult(job_id=job_id, success=False)
             results.append((job, result))
 
         for job, result in results:
@@ -1061,6 +1132,16 @@ class EicTierManager(SecondaryTierManager):
                 yield result
             finally:
                 self._release_budget(job.job_id)
+            if not job.is_promotion and self._write_receipts:
+                logger.info(
+                    "EIC write epoch=%s job=%d stage=reaped success=%s "
+                    "ack_bytes=%d at=%.6f",
+                    self._engine_id,
+                    job.job_id,
+                    result.success,
+                    result.transfer_bytes,
+                    time.monotonic(),
+                )
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._read_deadlines.pop(req_context.req_id, None)
@@ -1073,7 +1154,7 @@ class EicTierManager(SecondaryTierManager):
         return bool(self._pending or self._rejected)
 
     def drain_jobs(self) -> None:
-        wait([future for _, future in self._pending.values()])
+        wait([future for _, future, _ in self._pending.values()])
 
     def shutdown(self) -> None:
         self._lookup.shutdown()
