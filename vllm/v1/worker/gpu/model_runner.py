@@ -566,6 +566,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Not cached: elastic EP rewrites parallel_config in place on reconfigure.
         return self.parallel_config.data_parallel_rank
 
+    def _is_single_host_dep16_consumer(self) -> bool:
+        kv_transfer = self.vllm_config.kv_transfer_config
+        return (
+            self.dp_size == self.parallel_config.data_parallel_size_local == 16
+            and kv_transfer is not None
+            and kv_transfer.is_kv_consumer
+        )
+
     def get_model(self) -> nn.Module:
         return self.model
 
@@ -1842,7 +1850,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if (
             not is_profile
-            and self.dp_size == 32
+            and (self.dp_size == 32 or self._is_single_host_dep16_consumer())
             and self.parallel_config.all2all_backend == "deepep_v2"
             and envs.VLLM_DEEPEP_V2_USE_PCIE
             and envs.VLLM_TK300_D32_SERIALIZE_STEPS
@@ -1851,7 +1859,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # AsyncOutput becomes readable before the DSpark proposal finishes.
             # Keep the prior GPU step ahead of the next host-side DP rendezvous.
             self.main_stream.synchronize()
-            logger.info_once("TK300 D32 serializing steps before DP rendezvous.")
+            topology = "D32" if self.dp_size == 32 else "DEP16"
+            logger.info_once(
+                "TK300 %s serializing steps before DP rendezvous.", topology
+            )
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
@@ -2464,7 +2475,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         model_runner_output.ec_connector_output = ec_connector_output
 
         if (
-            self.dp_size == 32
+            (self.dp_size == 32 or self._is_single_host_dep16_consumer())
             and self.parallel_config.all2all_backend == "deepep_v2"
             and envs.VLLM_DEEPEP_V2_USE_PCIE
             and envs.VLLM_TK300_D32_FENCE_OUTPUT_STEP
@@ -2475,7 +2486,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Scheduler retirement may make these pages remote WRITE targets.
             # Include DSpark and postprocessing before it publishes completion.
             async_output.fence_gpu_step(self.main_stream)
-            logger.info_once("TK300 D32 fencing output publication at GPU step end.")
+            topology = "D32" if self.dp_size == 32 else "DEP16"
+            logger.info_once(
+                "TK300 %s fencing output publication at GPU step end.", topology
+            )
 
         return async_output
 
