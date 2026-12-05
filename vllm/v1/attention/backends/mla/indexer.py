@@ -485,6 +485,11 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     max_local_total_seq_lens: int = 0
 
     pcp_deinterleave_idx: torch.Tensor | None = None
+    # Single-request ragged metadata for FlashInfer's fused SM120 prefill
+    # indexer. Multi-request chunks keep using the existing DeepGEMM + top-k
+    # path until their query segments can be represented without extra copies.
+    flashinfer_cu_seqlens_q: torch.Tensor | None = None
+    flashinfer_q_causal_offsets: torch.Tensor | None = None
 
 
 class BuildPrefillChunkMetadataKernel(
@@ -1979,6 +1984,20 @@ def build_prefill_chunk_metadata(
 
     pcp_deinterleave_idx = pcp_plan.deinterleave_idx if pcp_plan is not None else None
 
+    flashinfer_cu_seqlens_q = None
+    flashinfer_q_causal_offsets = None
+    if num_reqs == 1 and dcp_world_size == 1:
+        flashinfer_cu_seqlens_q = torch.tensor(
+            [0, output_query_len], dtype=torch.int32, device=device
+        )
+        # FlashInfer defines visibility as
+        # floor((q_causal_offset + row + 1) / compress_ratio). The existing
+        # row-bound kernel uses the same expression with start_pos + qs_start.
+        flashinfer_q_causal_offsets = uncompressed_seq_lens[
+            start_idx : start_idx + 1
+        ].to(torch.int64)
+        flashinfer_q_causal_offsets.sub_(total_query_len - qs_start)
+
     token_start = query_start_loc_cpu[start_idx].item()
     if query_slice is not None:
         token_end = token_start + qs_stop
@@ -2003,6 +2022,8 @@ def build_prefill_chunk_metadata(
         local_cu_seq_lens=local_cu_seq_lens,
         local_total_seq_lens=local_total_seq_lens,
         max_local_total_seq_lens=max_local_total_seq_lens,
+        flashinfer_cu_seqlens_q=flashinfer_cu_seqlens_q,
+        flashinfer_q_causal_offsets=flashinfer_q_causal_offsets,
     )
 
 

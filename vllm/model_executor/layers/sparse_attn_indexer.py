@@ -161,6 +161,48 @@ def dcp_gather_kv_rows(
     )
 
 
+def _flashinfer_fused_prefill_topk(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    k_scale: torch.Tensor,
+    weights: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    q_causal_offsets: torch.Tensor,
+    topk_indices: torch.Tensor,
+    topk_tokens: int,
+    max_seqlen_k: int,
+    compress_ratio: int,
+    candidate_blocks: torch.Tensor | None,
+    candidate_block_size: int,
+    candidate_write: bool,
+) -> None:
+    """Run FlashInfer's fused SM120 ragged scorer and exact top-k."""
+    from flashinfer.dsa_indexer import dsa_indexer_det_topk
+
+    flashinfer_block_size = candidate_block_size if candidate_blocks is not None else 8
+    selected, scores = dsa_indexer_det_topk(
+        q,
+        k,
+        weights,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        backend="sm120",
+        k_scale=k_scale,
+        top_k=topk_tokens,
+        q_causal_offsets=q_causal_offsets,
+        ratio=compress_ratio,
+        max_seqlen_k=max_seqlen_k,
+        indices=topk_indices,
+        return_scores=False,
+        candidate_blocks=(None if candidate_write else candidate_blocks),
+        candidate_block_size=flashinfer_block_size,
+        candidate_out=(candidate_blocks if candidate_write else None),
+    )
+    assert selected.data_ptr() == topk_indices.data_ptr()
+    assert scores is None
+
+
 @triton.jit
 def _fused_indexer_q_rope_quant_kernel(
     positions,
@@ -463,6 +505,7 @@ def sparse_attn_indexer(
     candidate_block_size: int = 0,
     candidate_write: bool = False,
     topk_backend: str = "auto",
+    compress_ratio: int = 1,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
@@ -706,7 +749,41 @@ def sparse_attn_indexer(
                     k_scale_cast = k_scale.view(
                         torch.int32 if mqa_logits_use_mx_scales() else torch.float32
                     ).squeeze(-1)
-                if current_platform.is_xpu():
+                flashinfer_fused = (
+                    topk_backend == "flashinfer"
+                    and not use_fp4_cache
+                    and dcp_world_size == 1
+                    and chunk.num_reqs == 1
+                    and chunk.flashinfer_cu_seqlens_q is not None
+                    and chunk.flashinfer_q_causal_offsets is not None
+                )
+                if flashinfer_fused:
+                    chunk_candidates = (
+                        candidate_blocks[chunk.token_start : chunk.token_end]
+                        if candidate_blocks is not None
+                        else None
+                    )
+                    _flashinfer_fused_prefill_topk(
+                        q_slice_cast,
+                        k_quant_cast,
+                        k_scale_cast,
+                        weights[row_start:row_end],
+                        chunk.flashinfer_cu_seqlens_q,
+                        chunk.cu_seq_lens,
+                        chunk.flashinfer_q_causal_offsets,
+                        topk_indices,
+                        topk_tokens,
+                        chunk.max_seqlen_k,
+                        compress_ratio,
+                        chunk_candidates,
+                        candidate_block_size,
+                        candidate_write,
+                    )
+                    logits = q_slice.new_empty(
+                        (q_slice.shape[0], 0), dtype=torch.float32
+                    )
+                    row_ends = cu_seqlen_ke - cu_seqlen_ks
+                elif current_platform.is_xpu():
                     if q_scale_slice is not None:
                         raise RuntimeError("XPU fp8_mqa_logits does not support FP4 Q")
                     logits = torch.ops.vllm.xpu_fp8_mqa_logits(
@@ -735,8 +812,8 @@ def sparse_attn_indexer(
                         ),
                         row_ends,
                     )
-                num_rows = logits.shape[0]
-                if candidate_blocks is not None:
+                num_rows = q_slice.shape[0]
+                if candidate_blocks is not None and not flashinfer_fused:
                     # Two-level selection (v4.1): the candidate source
                     # publishes its top blocks; later indexers mask their
                     # scores to them. Both before the row top-k.
@@ -761,16 +838,21 @@ def sparse_attn_indexer(
                             candidate_block_size,
                             in_range_only=True,
                         )
-                ops.top_k_per_row_prefill(
-                    logits,
-                    torch.zeros_like(row_ends) if row_starts is None else row_starts,
-                    row_ends,
-                    topk_indices,
-                    num_rows,
-                    logits.stride(0),
-                    logits.stride(1),
-                    topk_tokens,
-                )
+                if not flashinfer_fused:
+                    ops.top_k_per_row_prefill(
+                        logits,
+                        (
+                            torch.zeros_like(row_ends)
+                            if row_starts is None
+                            else row_starts
+                        ),
+                        row_ends,
+                        topk_indices,
+                        num_rows,
+                        logits.stride(0),
+                        logits.stride(1),
+                        topk_tokens,
+                    )
 
             if deinterleave_idx is None:
                 # Under the PCP path the top-k already ran over the whole
@@ -987,6 +1069,7 @@ def sparse_attn_indexer_fake(
     candidate_block_size: int = 0,
     candidate_write: bool = False,
     topk_backend: str = "auto",
+    compress_ratio: int = 1,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1151,6 +1234,7 @@ class SparseAttnIndexer(CustomOp):
             candidate_block_size=self.candidate_block_size,
             candidate_write=self.candidate_write,
             topk_backend=self.topk_backend,
+            compress_ratio=self.compress_ratio,
         )
 
     def forward_xpu(
