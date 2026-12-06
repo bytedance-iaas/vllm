@@ -1725,8 +1725,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     ]
                 )
             )
-            and np.all(
-                sampler.sampling_states.temperature.np[batch.idx_mapping_np] == 0
+            and bool(
+                np.all(
+                    sampler.sampling_states.temperature.np[batch.idx_mapping_np] == 0
+                )
             )
             and not np.any(logprobs.uses_prompt_logprobs[batch.idx_mapping_np])
             and not any(req_id in logprobs.token_id_scores for req_id in batch.req_ids)
