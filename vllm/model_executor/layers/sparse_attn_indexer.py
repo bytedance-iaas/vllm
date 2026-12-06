@@ -755,7 +755,13 @@ def sparse_attn_indexer(
                     and dcp_world_size == 1
                     and row_start == chunk.token_start
                     and row_end == chunk.token_end
-                    and (not candidate_write or candidate_block_size in (8, 16))
+                    # Ragged fused publication does not preserve the source
+                    # block set at cutoff ties. Its consumers can still use
+                    # the blocks produced by the existing exact source path.
+                    and (
+                        not candidate_write
+                        or (chunk.num_reqs == 1 and candidate_block_size in (8, 16))
+                    )
                     and chunk.flashinfer_cu_seqlens_q is not None
                     and chunk.flashinfer_q_causal_offsets is not None
                 )
