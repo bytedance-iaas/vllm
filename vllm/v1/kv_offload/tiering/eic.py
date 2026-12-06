@@ -18,7 +18,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from itertools import batched
-from queue import SimpleQueue
+from queue import Empty, SimpleQueue
 from typing import Any, ClassVar
 
 import torch
@@ -377,6 +377,14 @@ class EicTierManager(SecondaryTierManager):
             ThreadPoolExecutor(max_workers=read_lanes, thread_name_prefix="eic_read")
             if read_lanes
             else self._write_executor
+        )
+        self._read_admission_lock = threading.Lock()
+        self._read_borrow_executor = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="eic_read_borrow")
+            if read_lanes == 2
+            and self._page_layout is not None
+            and os.getenv("EIC_V4_BORROW_READ_LANE") == "1"
+            else None
         )
         self._pending: dict[
             int, tuple[TransferJob, Future[JobResult], float | None]
@@ -908,12 +916,86 @@ class EicTierManager(SecondaryTierManager):
         self, job: TransferJob, deadline: float | None, *, load: bool
     ) -> JobResult:
         pooled = load and self._read_lane_count > 0
-        lane = self._read_lanes.get_nowait() if pooled else self._write_lane
+        if pooled and self._read_borrow_executor is not None:
+            started = time.monotonic_ns()
+            try:
+                remaining = self._remaining_ms(deadline)
+                lane = self._read_lanes.get(
+                    timeout=None if remaining is None else remaining / 1_000
+                )
+            except (Empty, TimeoutError):
+                return JobResult(job_id=job.job_id, success=False)
+            if self._read_receipts:
+                logger.info(
+                    "EIC v4 read lane acquired job=%d wait_ns=%d",
+                    job.job_id,
+                    time.monotonic_ns() - started,
+                )
+        else:
+            lane = self._read_lanes.get_nowait() if pooled else self._write_lane
         try:
             return self._transfer_on_lane(job, lane, deadline, load=load)
         finally:
             if pooled:
                 self._read_lanes.put(lane)
+
+    def _borrow_read_lane(self) -> _EicLane | None:
+        if self._read_borrow_executor is None:
+            return None
+        with self._read_admission_lock:
+            # A second admitted job takes priority even before its worker runs.
+            if self._pending_reads != 1:
+                return None
+            try:
+                return self._read_lanes.get_nowait()
+            except Empty:
+                return None
+
+    def _load_page_batches(
+        self,
+        job: TransferJob,
+        lane: _EicLane,
+        pages: list[tuple[bytes, EicPageChunks]],
+        deadline: float | None,
+    ) -> Iterable[tuple[list[OffloadKey], int]]:
+        observed = job if self._read_receipts else None
+        batches = iter(batched(pages, self._batch_chunks))
+        current = next(batches, None)
+        while current is not None:
+            self._remaining_ms(deadline)
+            following = next(batches, None)
+            spare = self._borrow_read_lane() if following is not None else None
+            if spare is None:
+                yield self._load_page_batch(
+                    lane, list(current), deadline, observed_job=observed
+                )
+                current = following
+                continue
+
+            assert self._read_borrow_executor is not None and following is not None
+            try:
+                borrowed = self._read_borrow_executor.submit(
+                    self._load_page_batch,
+                    spare,
+                    list(following),
+                    deadline,
+                    observed_job=observed,
+                )
+                if self._read_receipts:
+                    logger.info("EIC v4 read lane borrowed job=%d", job.job_id)
+                try:
+                    primary = self._load_page_batch(
+                        lane, list(current), deadline, observed_job=observed
+                    )
+                finally:
+                    # The outer job must remain live until both SDK calls and
+                    # both SHA/copy paths exit, including when primary raises.
+                    wait((borrowed,))
+                yield primary
+                yield borrowed.result()
+            finally:
+                self._read_lanes.put(spare)
+            current = next(batches, None)
 
     def _transfer_on_lane(
         self, job: TransferJob, lane: _EicLane, deadline: float | None, *, load: bool
@@ -934,22 +1016,20 @@ class EicTierManager(SecondaryTierManager):
             pages = list(self._page_layout.partition(keys, chunks).items())
         try:
             if pages is not None:
-                for start in range(0, len(pages), self._batch_chunks):
-                    self._remaining_ms(deadline)
-                    batch_pages = pages[start : start + self._batch_chunks]
-                    if load:
-                        accepted, count = self._load_page_batch(
-                            lane,
-                            batch_pages,
-                            deadline,
-                            observed_job=job if self._read_receipts else None,
-                        )
-                    else:
+                if load:
+                    for accepted, count in self._load_page_batches(
+                        job, lane, pages, deadline
+                    ):
+                        successful.extend(accepted)
+                        bytes_transferred += count
+                else:
+                    for page_batch in batched(pages, self._batch_chunks):
+                        self._remaining_ms(deadline)
                         accepted, count = self._store_page_batch(
-                            lane, batch_pages, deadline, job_id=job.job_id
+                            lane, list(page_batch), deadline, job_id=job.job_id
                         )
-                    successful.extend(accepted)
-                    bytes_transferred += count
+                        successful.extend(accepted)
+                        bytes_transferred += count
             else:
                 for start in range(0, len(keys), self._batch_chunks):
                     stop = start + self._batch_chunks
@@ -1189,13 +1269,15 @@ class EicTierManager(SecondaryTierManager):
                 return
             self._budget_leases[job.job_id] = lease
         executor = self._read_executor if load else self._write_executor
-        try:
-            future = executor.submit(self._transfer, job, deadline, load=load)
-        except BaseException:
-            self._release_budget(job.job_id)
-            raise
+        with self._read_admission_lock:
+            self._pending_reads += int(load)
+            try:
+                future = executor.submit(self._transfer, job, deadline, load=load)
+            except BaseException:
+                self._pending_reads -= int(load)
+                self._release_budget(job.job_id)
+                raise
         self._pending[job.job_id] = job, future, deadline
-        self._pending_reads += int(load)
         if state is not None:
             state.active_job = job.job_id
         if not load and self._write_receipts:
@@ -1373,6 +1455,8 @@ class EicTierManager(SecondaryTierManager):
         self._read_executor.shutdown(wait=True)
         if self._write_executor is not self._read_executor:
             self._write_executor.shutdown(wait=True)
+        if self._read_borrow_executor is not None:
+            self._read_borrow_executor.shutdown(wait=True)
         if self._host_budget is not None:
             self._host_budget.close()
         self._resources.close()
