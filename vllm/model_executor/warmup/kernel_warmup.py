@@ -161,6 +161,41 @@ def _autotune_kimi_k3_kda_qkvg(model: torch.nn.Module) -> None:
         module.autotune_kda_qkvg(model)
 
 
+def _warmup_flashinfer_prefill_indexer(worker: "Worker") -> None:
+    if (
+        worker.vllm_config.kernel_config.sparse_indexer_topk_backend != "flashinfer"
+        or not current_platform.is_device_capability_family(120)
+    ):
+        return
+
+    from flashinfer.dsa_indexer import dsa_indexer_det_topk
+
+    config = worker.vllm_config.model_config.hf_text_config
+    device = worker.device
+    # Ratio and candidate mode are runtime arguments of the same SM120 module.
+    # A small ragged call compiles and loads it before the first live request.
+    fp8 = dict(dtype=torch.float8_e4m3fn, device=device)
+    i32 = dict(dtype=torch.int32, device=device)
+    start = time.perf_counter()
+    dsa_indexer_det_topk(
+        torch.zeros((4, config.index_n_heads, config.index_head_dim), **fp8),
+        torch.zeros((16, config.index_head_dim), **fp8),
+        torch.ones((4, config.index_n_heads), dtype=torch.float32, device=device),
+        torch.tensor([0, 1, 4], **i32),
+        torch.tensor([0, 8, 16], **i32),
+        backend="sm120",
+        k_scale=torch.ones(16, dtype=torch.float32, device=device),
+        q_causal_offsets=torch.tensor([7, 5], dtype=torch.int64, device=device),
+        max_seqlen_k=8,
+        top_k=config.index_topk,
+        return_scores=False,
+    )
+    torch.cuda.synchronize(device)
+    logger.info(
+        "FlashInfer SM120 prefill Indexer ready in %.2fs.", time.perf_counter() - start
+    )
+
+
 def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     from vllm.model_executor.warmup.minimax_m3_msa_warmup import (
         minimax_m3_msa_warmup,
@@ -206,6 +241,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         kimi_k3_triton_warmup(worker)
         watermark_sample_warmup(worker)
         qwen4_exp_qsa_triton_warmup(worker)
+        _warmup_flashinfer_prefill_indexer(worker)
 
     if enable_jit_warmup and current_platform.is_device_capability_family(100):
         _warmup_bf16x3_router_gemm(
