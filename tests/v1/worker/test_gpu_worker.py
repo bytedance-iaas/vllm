@@ -185,6 +185,69 @@ def test_scoped_max_split_keeps_freed_large_blocks_releasable():
     assert reserved_while_small_is_live(scoped) - baseline < large
 
 
+def test_kernel_warmup_releases_allocator_cache_before_v2_warmup(monkeypatch):
+    """Autotune cache must be returned before later warmup allocates memory."""
+
+    class V2WarmupReached(Exception):
+        pass
+
+    events = []
+    runner = SimpleNamespace(
+        get_model=lambda: object(),
+        lora_config=None,
+        maybe_remove_all_loras=lambda _config: events.append("remove_loras"),
+    )
+    worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(mode=gpu_worker.CompilationMode.NONE),
+            kernel_config=SimpleNamespace(enable_jit_warmup=True),
+        ),
+        model_runner=runner,
+        use_v2_model_runner=True,
+        execute_model=lambda: None,
+        sample_tokens=lambda: None,
+    )
+
+    monkeypatch.setattr(
+        gpu_worker, "kernel_warmup", lambda _worker: events.append("kernel_warmup")
+    )
+    monkeypatch.setattr(gpu_worker.gc, "collect", lambda: events.append("gc"))
+    monkeypatch.setattr(
+        gpu_worker.torch.accelerator,
+        "synchronize",
+        lambda: events.append("synchronize"),
+    )
+    free_memory = iter((1 << 30, 2 << 30))
+    monkeypatch.setattr(
+        gpu_worker.torch.accelerator,
+        "get_memory_info",
+        lambda: (next(free_memory), 8 << 30),
+    )
+    monkeypatch.setattr(
+        gpu_worker.torch.accelerator,
+        "empty_cache",
+        lambda: events.append("empty_cache"),
+    )
+
+    def stop_at_v2_warmup(*_args):
+        events.append("v2_warmup")
+        raise V2WarmupReached
+
+    monkeypatch.setattr(gpu_worker, "warmup_kernels", stop_at_v2_warmup)
+
+    with pytest.raises(V2WarmupReached):
+        gpu_worker.Worker._compile_or_warm_up_model(worker)
+
+    assert events == [
+        "remove_loras",
+        "kernel_warmup",
+        "gc",
+        "synchronize",
+        "empty_cache",
+        "v2_warmup",
+    ]
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike()
     or not torch.accelerator.is_available()
