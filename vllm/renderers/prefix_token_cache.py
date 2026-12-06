@@ -57,6 +57,16 @@ VERIFY_FIRST = 8
 SUPERSEDE_FRACTION = 0.9  # see `encode`: a hit entry reused this much is dropped
 
 
+class PrefixCacheText(str):
+    """Rendered chat text carrying a cache scope to the tokenizer executor."""
+
+    def __new__(cls, text: str, cache: "PrefixTokenCache", scope: CacheScope):
+        result = super().__new__(cls, text)
+        result.cache = cache
+        result.scope = scope
+        return result
+
+
 def _is_identity(normalizer: dict | None) -> bool:
     """Whether a tokenizer.json normalizer leaves every text unchanged."""
     if normalizer is None:

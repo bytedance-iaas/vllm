@@ -13,6 +13,7 @@ from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.renderers.prefix_token_cache import (
     LOG_PREFIX_TOKEN_CACHE_TIMING,
     PREFIX_TOKEN_CACHE_ENABLED,
+    PrefixCacheText,
     PrefixTokenCache,
     prefix_token_cache_principal,
 )
@@ -150,43 +151,57 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                 reasoning_effort=effort,
                 image_order=image_order,
             )
-            if kwargs.get("tokenize", True):
-                tokenizer_kwargs = {
-                    key: kwargs[key]
-                    for key in ("truncation", "max_length")
-                    if key in kwargs
-                }
-                templated = perf_counter() if LOG_PREFIX_TOKEN_CACHE_TIMING else 0.0
-                principal = prefix_token_cache_principal.get()
-                use_cache = (
-                    cache is not None
-                    and principal is not None
-                    and not tokenizer_kwargs
-                    and not kwargs.get("chat_template")
-                    and not tools
-                    and cache.applies(prompt)
-                    and _cacheable_text(conversation, cache)
-                )
-                if use_cache:
-                    assert cache is not None and principal is not None
-                    scope = (principal, thinking, bool(drop_thinking), effort)
-                    ids = cache.encode(prompt, scope)
-                else:
-                    ids = self.encode(
-                        prompt, add_special_tokens=False, **tokenizer_kwargs
-                    )
+            tokenize = kwargs.get("tokenize", True)
+            tokenizer_kwargs = {
+                key: kwargs[key]
+                for key in ("truncation", "max_length")
+                if key in kwargs
+            }
+            templated = perf_counter() if LOG_PREFIX_TOKEN_CACHE_TIMING else 0.0
+            principal = prefix_token_cache_principal.get()
+            use_cache = (
+                cache is not None
+                and principal is not None
+                and not tokenizer_kwargs
+                and not kwargs.get("chat_template")
+                and not tools
+                and cache.applies(prompt)
+                and _cacheable_text(conversation, cache)
+            )
+            if not tokenize:
                 if LOG_PREFIX_TOKEN_CACHE_TIMING:
                     logger.info(
-                        "DSV41 render chars=%d tokens=%d cache_path=%s "
-                        "template_ms=%.3f tokenize_ms=%.3f",
+                        "DSV41 template chars=%d template_ms=%.3f",
                         len(prompt),
-                        len(ids),
-                        use_cache,
-                        (templated - started) * 1_000,
-                        (perf_counter() - templated) * 1_000,
+                        (perf_counter() - started) * 1_000,
                     )
-                return ids
-            return prompt
+                if use_cache:
+                    assert cache is not None and principal is not None
+                    return PrefixCacheText(
+                        prompt,
+                        cache,
+                        (principal, thinking, bool(drop_thinking), effort),
+                    )
+                return prompt
+
+            if use_cache:
+                assert cache is not None and principal is not None
+                ids = cache.encode(
+                    prompt, (principal, thinking, bool(drop_thinking), effort)
+                )
+            else:
+                ids = self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
+            if LOG_PREFIX_TOKEN_CACHE_TIMING:
+                logger.info(
+                    "DSV41 render chars=%d tokens=%d cache_path=%s "
+                    "template_ms=%.3f tokenize_ms=%.3f",
+                    len(prompt),
+                    len(ids),
+                    use_cache,
+                    (templated - started) * 1_000,
+                    (perf_counter() - templated) * 1_000,
+                )
+            return ids
 
         def num_special_tokens_to_add(self) -> int:
             return len(self.encode(""))
