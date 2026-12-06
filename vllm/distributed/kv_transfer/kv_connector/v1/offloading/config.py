@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Translate vLLM KV cache metadata for native offloading backends."""
 
+import math
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv, round_up
@@ -51,6 +52,14 @@ _DSV41_PCP_PAYLOAD_RANGES = (
     (129600, 138048),
     (138240, 212992),
     (213120, 230016),
+)
+# SM120 inline NVFP4 compressed KV with the FP8 Indexer. Each source
+# page is aligned to 512 B; contiguous spans are coalesced by the mapper.
+_DSV41_PCP_INLINE_NVFP4_PAYLOAD_RANGES = (
+    (0, 63744),
+    (64000, 72448),
+    (72704, 81152),
+    (81408, 135168),
 )
 
 
@@ -360,17 +369,29 @@ def build_offloading_config(
                     and any(tier.get("protocol_version") == "v5" for tier in eic_tiers)
                 )
             )
-            and worker_kv_bytes_per_block == 230400
             and blocks_per_chunk == 1
             and tokens_per_hash == 128
         ):
+            is_inline_nvfp4 = (
+                extra_config.get("dsv41_sm120_inline_nvfp4_layout") is True
+                and vllm_config.cache_config.cache_dtype == "nvfp4_ds_mla"
+                and worker_kv_bytes_per_block >= 135168
+                and worker_kv_bytes_per_block % math.lcm(528, 288) == 0
+            )
+            expected_spans = (
+                _DSV41_PCP_INLINE_NVFP4_PAYLOAD_RANGES
+                if is_inline_nvfp4
+                else _DSV41_PCP_PAYLOAD_RANGES
+                if worker_kv_bytes_per_block == 230400
+                else ()
+            )
             packed_pcp_replicated_groups = tuple(
                 group.group_id
                 for group, (group_idx, spans) in zip(groups, packed_ranges, strict=True)
                 if group.group_id == group_idx
                 and group.tokens_per_block == 128
                 and set(group.layer_names) == _DSV41_PCP_SOURCE_LAYERS
-                and spans == _DSV41_PCP_PAYLOAD_RANGES
+                and spans == expected_spans
             )
     if packed_pcp_single_copy_host and (
         not packed_pcp_replicated_groups
