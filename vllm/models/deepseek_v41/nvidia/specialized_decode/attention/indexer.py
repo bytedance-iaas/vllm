@@ -50,6 +50,7 @@ from vllm.utils.deep_gemm import (
     get_paged_mqa_logits_metadata,
     get_paged_sparse_mqa_logits_metadata,
     mqa_logits_mx_inputs,
+    remap_paged_mqa_block_tables,
     split_paged_mqa_kv_cache,
 )
 from vllm.v1.attention.backends.mla.indexer import (
@@ -213,7 +214,18 @@ def _decode_rows(
     kv_cache = kv_cache_as_quant_view(
         op.k_cache.kv_cache, op.head_dim, op.use_fp4_cache
     )
+    block_table = decode.block_table[start:end]
     if decode.kernel_page_size is not None:
+        block_table = remap_paged_mqa_block_tables(
+            block_table,
+            kv_cache,
+            decode.kernel_page_size,
+            out=(
+                None
+                if decode.kernel_block_table is None
+                else decode.kernel_block_table[start:end]
+            ),
+        )
         kv_cache = split_paged_mqa_kv_cache(kv_cache, decode.kernel_page_size)
     seq_lens = decode.seq_lens[start:end]
     indices = decode.indices[start:end]
@@ -236,7 +248,7 @@ def _decode_rows(
             kv_cache,
             decode_weights,
             seq_lens,
-            decode.block_table[start:end],
+            block_table,
             schedule,
             max_model_len=op.max_model_len,
             indices=indices,
