@@ -1714,7 +1714,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and not sampler.return_sampling_mask
             and sampler.trace_replay_state is None
             and sampler.get_logprobs_dims(batch.idx_mapping_np) is None
-            and not np.any(sampler.needs_logits_processing[batch.idx_mapping_np])
+            # Stateless masks, including the producer's mandatory EOS mask,
+            # only change the discarded logits. Stateful thinking and random
+            # sampling still take the normal path.
+            and not np.any(
+                sampler.thinking_budget_state.use_thinking_budget[batch.idx_mapping_np]
+            )
+            and np.all(
+                sampler.sampling_states.temperature.np[batch.idx_mapping_np] == 0
+            )
             and not np.any(logprobs.uses_prompt_logprobs[batch.idx_mapping_np])
             and not any(req_id in logprobs.token_id_scores for req_id in batch.req_ids)
         )
