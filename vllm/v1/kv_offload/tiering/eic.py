@@ -859,6 +859,7 @@ class EicTierManager(SecondaryTierManager):
         started = time.monotonic()
         successful = []
         bytes_transferred = 0
+        write_ack_unknown = False
         keys = list(job.keys)
         chunks = [int(chunk) for chunk in job.chunk_ids]
         if len(keys) != len(chunks) or any(
@@ -896,12 +897,24 @@ class EicTierManager(SecondaryTierManager):
                     )
         except Exception as exc:
             logger.warning("EIC transfer %s failed: %s", job.job_id, exc)
+            if not load:
+                # An exception can hide ACKs from the last SDK call.
+                write_ack_unknown = True
+                if self._write_receipts:
+                    logger.info(
+                        "EIC write epoch=%s job=%d stage=transfer_failed "
+                        "error=%s at=%.6f",
+                        self._engine_id,
+                        job.job_id,
+                        type(exc).__name__,
+                        time.monotonic(),
+                    )
         return JobResult(
             job_id=job.job_id,
             success=len(successful) == len(keys),
             successful_keys=tuple(successful) if load else None,
             transfer_time=time.monotonic() - started,
-            transfer_bytes=bytes_transferred,
+            transfer_bytes=None if write_ack_unknown else bytes_transferred,
         )
 
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
@@ -997,6 +1010,16 @@ class EicTierManager(SecondaryTierManager):
 
     def _submit(self, job: TransferJob, *, load: bool) -> None:
         pending_writes = len(self._pending) - self._pending_reads
+        if not load and self._write_receipts:
+            logger.info(
+                "EIC write epoch=%s job=%d stage=attempt pending_writes=%d "
+                "max_queued_jobs=%d at=%.6f",
+                self._engine_id,
+                job.job_id,
+                pending_writes,
+                self._max_queued_jobs,
+                time.monotonic(),
+            )
         if self._read_lane_count:
             at_capacity = (
                 self._pending_reads >= self._read_lane_count
@@ -1006,7 +1029,12 @@ class EicTierManager(SecondaryTierManager):
         else:
             at_capacity = len(self._pending) >= self._max_queued_jobs
         if at_capacity or (not load and self._writes_suspended):
-            self._rejected.append((job, JobResult(job_id=job.job_id, success=False)))
+            reason = (
+                "write_suspended"
+                if not load and self._writes_suspended
+                else "queue_full"
+            )
+            self._reject_job(job, reason)
             return
         track_bytes = self._host_budget is not None or (
             load and self._read_recompute_tokens_per_second
@@ -1030,9 +1058,7 @@ class EicTierManager(SecondaryTierManager):
                     job.req_context.req_id,
                     job.job_id,
                 )
-                self._rejected.append(
-                    (job, JobResult(job_id=job.job_id, success=False))
-                )
+                self._reject_job(job, "read_deadline")
                 return
             job.req_context.set_state(_EicReadWindow(window.started, deadline))
         if self._host_budget is not None:
@@ -1043,9 +1069,7 @@ class EicTierManager(SecondaryTierManager):
                     job.job_id,
                     "read" if load else "write",
                 )
-                self._rejected.append(
-                    (job, JobResult(job_id=job.job_id, success=False))
-                )
+                self._reject_job(job, "host_byte_budget")
                 return
             self._budget_leases[job.job_id] = lease
         executor = self._read_executor if load else self._write_executor
@@ -1066,6 +1090,17 @@ class EicTierManager(SecondaryTierManager):
                 transfer_bytes,
                 tuple(int(chunk) for chunk in job.chunk_ids),
                 deadline,
+                time.monotonic(),
+            )
+
+    def _reject_job(self, job: TransferJob, reason: str) -> None:
+        self._rejected.append((job, JobResult(job_id=job.job_id, success=False)))
+        if not job.is_promotion and self._write_receipts:
+            logger.info(
+                "EIC write epoch=%s job=%d stage=rejected reason=%s at=%.6f",
+                self._engine_id,
+                job.job_id,
+                reason,
                 time.monotonic(),
             )
 
@@ -1115,6 +1150,14 @@ class EicTierManager(SecondaryTierManager):
             self._pending_reads -= int(job.is_promotion)
             if future.cancelled():
                 result = JobResult(job_id=job_id, success=False)
+                if not job.is_promotion and self._write_receipts:
+                    logger.info(
+                        "EIC write epoch=%s job=%d stage=cancelled "
+                        "reason=queue_deadline at=%.6f",
+                        self._engine_id,
+                        job_id,
+                        time.monotonic(),
+                    )
             else:
                 try:
                     result = future.result()
@@ -1132,16 +1175,17 @@ class EicTierManager(SecondaryTierManager):
                 yield result
             finally:
                 self._release_budget(job.job_id)
-            if not job.is_promotion and self._write_receipts:
-                logger.info(
-                    "EIC write epoch=%s job=%d stage=reaped success=%s "
-                    "ack_bytes=%d at=%.6f",
-                    self._engine_id,
-                    job.job_id,
-                    result.success,
-                    result.transfer_bytes,
-                    time.monotonic(),
-                )
+                if not job.is_promotion and self._write_receipts:
+                    ack_bytes = result.transfer_bytes
+                    logger.info(
+                        "EIC write epoch=%s job=%d stage=reaped success=%s "
+                        "ack_bytes=%s at=%.6f",
+                        self._engine_id,
+                        job.job_id,
+                        result.success,
+                        ack_bytes if ack_bytes is not None else "unknown",
+                        time.monotonic(),
+                    )
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._read_deadlines.pop(req_context.req_id, None)
