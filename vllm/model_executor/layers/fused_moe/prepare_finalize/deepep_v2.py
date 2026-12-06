@@ -358,7 +358,10 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 # recv_topk_idx still holds LOCAL ids; experts globalize it.
                 expert_tokens_meta.rank_expert_offset = self.rank_expert_offset
 
-        if _quantize_before_dispatch(quant_config, defer_input_quant):
+        if getattr(quant_config, "pre_dispatch_mxfp8", False):
+            assert expert_x_scale is not None and expert_x_scale.dtype == torch.int32
+            expert_x_scale = expert_x_scale.contiguous()
+        elif _quantize_before_dispatch(quant_config, defer_input_quant):
             if quant_config.quant_dtype == "mxfp8" and expert_x_scale is not None:
                 expert_x_scale = _unpack_mxfp8_scale(
                     expert_x_scale,
@@ -405,6 +408,19 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 "apply_router_weight_on_input is only implemented for topk=1"
             )
             a1 = a1 * topk_weights.to(a1.dtype)
+
+        if getattr(quant_config, "pre_dispatch_mxfp8", False):
+            values, scale = quant_config.quantize_mxfp8_for_dispatch(a1)
+            return self._do_dispatch(
+                values,
+                scale,
+                topk_ids,
+                topk_weights,
+                num_experts,
+                None,
+                quant_config,
+                defer_input_quant=False,
+            )
 
         if (
             self._tk300_dispatch_packer is not None

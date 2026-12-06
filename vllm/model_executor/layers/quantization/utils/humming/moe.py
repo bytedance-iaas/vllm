@@ -254,7 +254,7 @@ def _use_local_mxfp8_dispatch(
         current_platform.is_device_capability_family(120)
         and parallel.pcp_size > 1
         and parallel.use_ep
-        and parallel.use_ag_rs_all2all_kernels
+        and (parallel.use_ag_rs_all2all_kernels or parallel.use_deepep_v2_kernels)
         and not parallel.enable_eplb
         and moe_config.in_dtype == torch.bfloat16
         and moe_config.hidden_dim % 128 == 0
