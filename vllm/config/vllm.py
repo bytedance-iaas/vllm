@@ -633,13 +633,7 @@ class VllmConfig:
             and parallel.decode_context_parallel_size == 1
             and parallel.data_parallel_size == 1
             and parallel.enable_expert_parallel
-            and (
-                parallel.all2all_backend == "allgather_reducescatter"
-                or (
-                    parallel.all2all_backend == "deepep_v2"
-                    and not envs.VLLM_DEEPEP_V2_USE_PCIE
-                )
-            )
+            and parallel.all2all_backend == "allgather_reducescatter"
             and self.cache_config.swa_bounded_replay
             and not self.scheduler_config.async_scheduling
             and self.use_v2_model_runner

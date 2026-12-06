@@ -284,46 +284,20 @@ def maybe_make_prepare_finalize(
     elif moe.use_deepep_v2_kernels:
         assert moe.dp_size == all2all_manager.dp_world_size
 
-        vllm_config = get_current_vllm_config()
-        max_tokens = moe.max_num_tokens
-        pcp_dispatch_rows = None
-        local_mxfp8 = getattr(quant_config, "pre_dispatch_mxfp8", False)
-        if vllm_config.is_dsv41_full_prefill_pcp_mooncake:
-            from vllm.v1.worker.gpu.pcp_manager import pcp_rank_token_upper_bound
-
-            spec = vllm_config.speculative_config
-            assert spec is not None
-            max_tokens = pcp_rank_token_upper_bound(
-                max_tokens,
-                vllm_config.scheduler_config.max_num_seqs,
-                moe.pcp_size,
-                vllm_config.parallel_config.decode_context_parallel_size,
-                1 + spec.num_speculative_tokens,
-            )
-            # An eight-rank flat BF16 combine window at the full PCP step
-            # exceeds the Prefill KV reserve. Reuse one window in row order.
-            pcp_dispatch_rows = min(max_tokens, 1024)
-            max_tokens = pcp_dispatch_rows
-        use_fp8_dispatch = local_mxfp8 or (
+        use_fp8_dispatch = (
             quant_config is not None
             and quant_config.quant_dtype == current_platform.fp8_dtype()
             and quant_config.is_block_quantized
         )
         all_to_all_args = dict(
-            num_max_tokens_per_rank=max_tokens,
+            num_max_tokens_per_rank=moe.max_num_tokens,
             hidden=moe.hidden_dim,
             num_topk=moe.experts_per_token,
             num_experts=moe.num_experts,
             use_fp8_dispatch=use_fp8_dispatch,
         )
         handle = all2all_manager.get_handle(all_to_all_args)
-        if pcp_dispatch_rows is not None:
-            logger.info_once(
-                "PCP GIN symmetric buffer: rows=%d, window=%d bytes, topk=%d",
-                pcp_dispatch_rows,
-                handle.num_bytes,
-                moe.experts_per_token,
-            )
+        vllm_config = get_current_vllm_config()
         use_cudagraph = not vllm_config.model_config.enforce_eager
 
         prepare_finalize = DeepEPV2PrepareAndFinalize(
@@ -336,7 +310,6 @@ def maybe_make_prepare_finalize(
             use_fp8_dispatch=use_fp8_dispatch,
             use_cudagraph=use_cudagraph,
             sp_size=moe.moe_parallel_config.sp_size,
-            pcp_dispatch_rows=pcp_dispatch_rows,
         )
 
     elif moe.use_moonep_kernels:
