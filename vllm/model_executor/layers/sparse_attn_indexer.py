@@ -753,7 +753,9 @@ def sparse_attn_indexer(
                     topk_backend == "flashinfer"
                     and not use_fp4_cache
                     and dcp_world_size == 1
-                    and chunk.num_reqs == 1
+                    and row_start == chunk.token_start
+                    and row_end == chunk.token_end
+                    and (not candidate_write or candidate_block_size in (8, 16))
                     and chunk.flashinfer_cu_seqlens_q is not None
                     and chunk.flashinfer_q_causal_offsets is not None
                 )

@@ -1997,6 +1997,18 @@ def build_prefill_chunk_metadata(
             start_idx : start_idx + 1
         ].to(torch.int64)
         flashinfer_q_causal_offsets.sub_(total_query_len - qs_start)
+    elif (
+        num_reqs > 1
+        and dcp_world_size == 1
+        and qs_start == 0
+        and qs_stop == total_query_len
+    ):
+        # The request chunker emits whole requests when it can fit more than
+        # one. Keep the original per-request query starts and causal lengths.
+        flashinfer_cu_seqlens_q = query_start_loc.to(torch.int32)
+        flashinfer_q_causal_offsets = uncompressed_seq_lens[start_idx:end_idx].to(
+            torch.int64
+        ) - torch.diff(query_start_loc)
 
     token_start = query_start_loc_cpu[start_idx].item()
     if query_slice is not None:
