@@ -40,6 +40,83 @@ def get_paged_mqa_page_sizes() -> tuple[int, ...]:
     return (64,) if current_platform.is_device_capability_family(120) else (32, 64)
 
 
+def get_paged_mqa_kernel_page_size(storage_page_size: int) -> int:
+    """Select the largest paged-MQA kernel page that tiles a storage page."""
+    page_sizes = get_paged_mqa_page_sizes()
+    compatible = [size for size in page_sizes if storage_page_size % size == 0]
+    if not compatible:
+        raise ValueError(
+            f"Paged MQA storage page {storage_page_size} cannot be split into "
+            f"kernel pages {page_sizes}."
+        )
+    return max(compatible)
+
+
+def expand_paged_mqa_block_tables(
+    block_tables: torch.Tensor,
+    storage_page_size: int,
+    kernel_page_size: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Map storage-page ids to smaller, contiguous kernel-page ids."""
+    if storage_page_size % kernel_page_size:
+        raise ValueError(
+            f"Storage page {storage_page_size} is not divisible by kernel page "
+            f"{kernel_page_size}."
+        )
+    split = storage_page_size // kernel_page_size
+    if split == 1:
+        if out is None:
+            return block_tables
+        out.copy_(block_tables)
+        return out
+
+    rows, columns = block_tables.shape
+    shape = (rows, columns * split)
+    if out is None:
+        out = torch.empty(shape, dtype=block_tables.dtype, device=block_tables.device)
+    else:
+        if out.shape != shape:
+            raise ValueError(f"Expanded block-table output must have shape {shape}.")
+        if out.dtype != block_tables.dtype or out.device != block_tables.device:
+            raise ValueError(
+                "Expanded block-table output must match input dtype/device."
+            )
+    pages = out.view(rows, columns, split)
+    for offset in range(split):
+        pages[..., offset].copy_(block_tables)
+        pages[..., offset].mul_(split)
+        if offset:
+            pages[..., offset].add_(offset)
+    return out
+
+
+def split_paged_mqa_kv_cache(
+    kv_cache: torch.Tensor, kernel_page_size: int
+) -> torch.Tensor:
+    """Return a zero-copy view of packed storage pages as kernel pages."""
+    storage_page_size = kv_cache.shape[1]
+    if storage_page_size % kernel_page_size:
+        raise ValueError(
+            f"Storage page {storage_page_size} is not divisible by kernel page "
+            f"{kernel_page_size}."
+        )
+    split = storage_page_size // kernel_page_size
+    if split == 1:
+        return kv_cache
+    if kv_cache.stride(0) != storage_page_size * kv_cache.stride(1):
+        raise ValueError(
+            "Paged MQA storage pages have padding and cannot be split zero-copy: "
+            f"page stride {kv_cache.stride(0)}, packed stride "
+            f"{storage_page_size * kv_cache.stride(1)}."
+        )
+    return torch.as_strided(
+        kv_cache,
+        size=(kv_cache.shape[0] * split, kernel_page_size, *kv_cache.shape[2:]),
+        stride=(kernel_page_size * kv_cache.stride(1), *kv_cache.stride()[1:]),
+    )
+
+
 def should_auto_disable_deep_gemm(model_type: str | None) -> bool:
     """Check if DeepGemm should be auto-disabled for this model on Blackwell.
 
@@ -1094,7 +1171,10 @@ __all__ = [
     "fp8_m_grouped_gemm_nt_masked",
     "fp8_fp4_mqa_logits",
     "fp8_fp4_paged_mqa_logits",
+    "expand_paged_mqa_block_tables",
+    "get_paged_mqa_kernel_page_size",
     "get_paged_mqa_logits_metadata",
+    "split_paged_mqa_kv_cache",
     "mqa_logits_mx_inputs",
     "mqa_logits_use_mx_scales",
     "native_next_n_supported",

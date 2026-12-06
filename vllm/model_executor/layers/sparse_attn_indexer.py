@@ -44,6 +44,7 @@ from vllm.utils.deep_gemm import (
     has_deep_gemm,
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
+    split_paged_mqa_kv_cache,
 )
 from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import (
@@ -875,6 +876,10 @@ def sparse_attn_indexer(
         decode_metadata = attn_metadata_narrowed.decode
         assert decode_metadata is not None
         kv_cache = kv_cache_as_quant_view(kv_cache, head_dim, use_fp4_cache)
+        if decode_metadata.kernel_page_size is not None:
+            kv_cache = split_paged_mqa_kv_cache(
+                kv_cache, decode_metadata.kernel_page_size
+            )
         decode_lens = decode_metadata.decode_lens
         # requires_padding can be computed False for ragged warmup/mixed
         # batches (seen on SM120 TP=2: 8 tokens over 6 seqs -> uniform
