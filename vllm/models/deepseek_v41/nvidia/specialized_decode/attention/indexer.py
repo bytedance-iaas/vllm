@@ -50,6 +50,7 @@ from vllm.utils.deep_gemm import (
     get_paged_mqa_logits_metadata,
     get_paged_sparse_mqa_logits_metadata,
     mqa_logits_mx_inputs,
+    split_paged_mqa_kv_cache,
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepSeekV32IndexerDecodeMetadata,
@@ -212,6 +213,8 @@ def _decode_rows(
     kv_cache = kv_cache_as_quant_view(
         op.k_cache.kv_cache, op.head_dim, op.use_fp4_cache
     )
+    if decode.kernel_page_size is not None:
+        kv_cache = split_paged_mqa_kv_cache(kv_cache, decode.kernel_page_size)
     seq_lens = decode.seq_lens[start:end]
     indices = decode.indices[start:end]
     schedule = decode.schedule_metadata

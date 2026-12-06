@@ -27,6 +27,8 @@ from vllm.platforms import current_platform
 from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import (
+    expand_paged_mqa_block_tables,
+    get_paged_mqa_kernel_page_size,
     get_paged_mqa_logits_metadata,
     get_paged_mqa_page_sizes,
     has_deep_gemm,
@@ -755,6 +757,7 @@ class DeepSeekV32IndexerDecodeMetadata:
     decode_is_uniform: bool = True
     write_max_decode_len: int = 0
     indices: torch.Tensor | None = None
+    kernel_page_size: int | None = None
 
 
 @dataclass
@@ -1073,6 +1076,15 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             and not self.use_pcp
             and self.kv_cache_spec.num_states not in get_paged_mqa_page_sizes()
         )
+        storage_page_size = self.kv_cache_spec.num_states
+        self.indexer_kernel_page_size = (
+            get_paged_mqa_kernel_page_size(storage_page_size)
+            if self.indexer_uses_fp4
+            and current_platform.is_device_capability_family(120)
+            and not self.use_ragged_for_paged_rows
+            else storage_page_size
+        )
+        self.indexer_page_split = storage_page_size // self.indexer_kernel_page_size
 
         next_n = self.num_speculative_tokens + 1
         self.decode_threshold = next_n
@@ -1147,6 +1159,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             dtype=torch.int32,
             device=self.device,
         )
+        self.kernel_block_table_buffer = torch.zeros(
+            (
+                scheduler_config.max_num_batched_tokens,
+                block_table_width * self.indexer_page_split,
+            ),
+            dtype=torch.int32,
+            device=self.device,
+        )
 
         # See: DeepGMM/csrc/apis/attention.hpp. Sized for one slot per SM;
         # build() narrows it to whatever the kernel actually schedules.
@@ -1217,6 +1237,18 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         out = self.decode_seq_lens_buffer[:num_decodes]
         out.copy_(local_seq_lens)
         return out
+
+    def _kernel_block_table(self, block_table: torch.Tensor) -> torch.Tensor:
+        if self.indexer_page_split == 1:
+            return block_table
+        rows, columns = block_table.shape
+        out = self.kernel_block_table_buffer[:rows, : columns * self.indexer_page_split]
+        return expand_paged_mqa_block_tables(
+            block_table,
+            self.kv_cache_spec.num_states,
+            self.indexer_kernel_page_size,
+            out=out,
+        )
 
     def _prepare_decode_tensors(
         self,
@@ -1809,12 +1841,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             if seq_lens.dim() == 1:
                 seq_lens = seq_lens.unsqueeze(-1)
 
+            block_table = self._kernel_block_table(block_table)
+
             # DeepGEMM is required for the paged MQA logits on CUDA devices
             schedule_metadata = self.scheduler_metadata_buffer
             if current_platform.is_cuda() and has_deep_gemm():
                 metadata = get_paged_mqa_logits_metadata(
                     seq_lens,
-                    self.kv_cache_spec.num_states,
+                    self.indexer_kernel_page_size,
                     self.num_sms,
                     indices=decode_indices,
                 )
@@ -1828,6 +1862,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 requires_padding=requires_padding,
                 schedule_metadata=schedule_metadata,
                 indices=decode_indices,
+                kernel_page_size=self.indexer_kernel_page_size,
                 global_seq_lens=global_seq_lens_for_decode,
                 per_req_decode_lens=self.per_req_decode_lens_buffer[:num_decodes],
                 decode_is_uniform=write_is_uniform,
@@ -1866,7 +1901,16 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # One query token per request, so the per-token decode block table is
         # the request block table (at the indexer kernel's page size). build()
         # may copy it into a builder buffer, so re-derive it for this batch.
-        decode.block_table.copy_(metadata.block_table[: metadata.num_decode_tokens])
+        block_table = metadata.block_table[: metadata.num_decode_tokens]
+        if self.indexer_page_split == 1:
+            decode.block_table.copy_(block_table)
+        else:
+            expand_paged_mqa_block_tables(
+                block_table,
+                self.kv_cache_spec.num_states,
+                self.indexer_kernel_page_size,
+                out=decode.block_table,
+            )
         if decode.indices is not None:
             decode.indices.copy_(self.arange_buffer[: metadata.num_decode_tokens])
         if decode.per_req_decode_lens is not None:
@@ -1896,7 +1940,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         if current_platform.is_cuda() and has_deep_gemm():
             schedule_metadata = get_paged_mqa_logits_metadata(
                 decode.seq_lens,
-                self.kv_cache_spec.num_states,
+                self.indexer_kernel_page_size,
                 self.num_sms,
                 indices=decode.indices,
             )
