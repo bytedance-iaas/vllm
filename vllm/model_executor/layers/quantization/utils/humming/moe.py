@@ -11,6 +11,7 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 import vllm.model_executor.layers.quantization.utils.humming.schema as humming_schema
 from vllm import envs
 from vllm.config import get_current_vllm_config_or_none
+from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
     maybe_make_prepare_finalize,
@@ -254,6 +255,10 @@ def _use_local_mxfp8_dispatch(
     pd = runtime.kv_transfer_config
     mooncake = pd.get_unique_connector_config("MooncakeConnector") if pd else None
     topology = runtime.parallel_config
+    breakable_prefill = (
+        envs.VLLM_USE_BREAKABLE_CUDAGRAPH
+        and runtime.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+    )
     is_dp_prefill = (
         parallel.dp_size == 8
         and parallel.pcp_size == 1
@@ -261,7 +266,7 @@ def _use_local_mxfp8_dispatch(
         and topology.decode_context_parallel_size == 1
         and runtime.model_config is not None
         and runtime.model_config.architecture == "DeepseekV41ForCausalLM"
-        and runtime.model_config.enforce_eager
+        and (runtime.model_config.enforce_eager or breakable_prefill)
         and mooncake is not None
         and mooncake.kv_role == "kv_producer"
         and mooncake.kv_buffer_device == "cuda"
