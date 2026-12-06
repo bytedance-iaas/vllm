@@ -14,7 +14,7 @@ import threading
 import time
 from _thread import LockType
 from collections.abc import Callable, Collection, Iterable
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from itertools import batched
@@ -157,6 +157,7 @@ class EicTierManager(SecondaryTierManager):
         host_byte_budget_name: str = "",
         protocol_version: str = "legacy",
         checksum_mode: str = "none",
+        lookup_batch_keys: int = 1024,
     ) -> None:
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
@@ -167,22 +168,27 @@ class EicTierManager(SecondaryTierManager):
             for digest in (model_digest, layout_digest)
         ):
             raise ValueError("EIC requires a bounded domain and model/layout digests")
-        if not 0 < ttl_seconds <= 259200 or not 0 < batch_chunks <= 64:
+        direct_pages = protocol_version == "v5"
+        max_batch = 256 if direct_pages else 64
+        max_lanes = 4 if direct_pages else 2
+        if not 0 < ttl_seconds <= 259200 or not 0 < batch_chunks <= max_batch:
             raise ValueError("Invalid EIC TTL or batch size")
         if max_queued_jobs <= 0 or max_lookup_keys <= 0:
             raise ValueError("Invalid EIC queue capacity")
-        if not 0 <= max_store_pages_per_job <= 64 or (
+        if not 0 <= max_store_pages_per_job <= max_batch or (
             max_store_pages_per_job and not atomic_page_publish
         ):
             raise ValueError(
-                "EIC store page caps require atomic pages and at most 64 pages"
+                f"EIC store page caps require atomic pages (limit {max_batch})"
             )
         if min(store_min_prompt_tokens, read_min_prompt_tokens) < 0:
             raise ValueError("EIC minimum prompt lengths must be non-negative")
         if host_byte_budget_bytes < 0:
             raise ValueError("EIC host byte budget must be non-negative")
-        if not 0 <= read_lanes <= 2:
-            raise ValueError("EIC read_lanes must be 0 (serial), 1 or 2")
+        if not 0 <= read_lanes <= max_lanes:
+            raise ValueError(f"EIC read_lanes must be between 0 and {max_lanes}")
+        if not 1 <= lookup_batch_keys <= 4096:
+            raise ValueError("EIC lookup_batch_keys must be between 1 and 4096")
         if not all(0 <= ms <= 60_000 for ms in (read_timeout_ms, write_timeout_ms)):
             raise ValueError("Invalid EIC SDK timeout")
         if read_recompute_tokens_per_second < 0 or (
@@ -195,7 +201,7 @@ class EicTierManager(SecondaryTierManager):
             raise ValueError("Canonical EIC replication requires atomic pages")
         if protocol_version not in ("legacy", "v5"):
             raise ValueError("Unknown EIC protocol version")
-        self._direct_pages = protocol_version == "v5"
+        self._direct_pages = direct_pages
         if checksum_mode not in ("none", "crc32c") or (
             checksum_mode != "none" and not self._direct_pages
         ):
@@ -356,6 +362,7 @@ class EicTierManager(SecondaryTierManager):
         )
         self._data = primary_kv_view.cast("B")
         self._batch_chunks = batch_chunks
+        self._lookup_batch_keys = lookup_batch_keys if direct_pages else batch_chunks
         self._max_queued_jobs = max_queued_jobs
         self._max_store_pages_per_job = max_store_pages_per_job
         self._store_min_prompt_tokens = store_min_prompt_tokens
@@ -372,6 +379,8 @@ class EicTierManager(SecondaryTierManager):
         self._read_min_prompt_tokens = read_min_prompt_tokens
         self._write_timeout_ms = write_timeout_ms
         self._read_lane_count = read_lanes
+        self._observed_read_rate = float(_READ_BYTES_PER_SECOND)
+        self._read_ema_initialized = False
         self._resources = ExitStack()
         self._resources.callback(self._data.release)
         option = sdk.InitOption()
@@ -435,7 +444,15 @@ class EicTierManager(SecondaryTierManager):
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="eic_read_borrow")
             if read_lanes == 2
             and self._page_layout is not None
+            and not direct_pages
             and os.getenv("EIC_V4_BORROW_READ_LANE") == "1"
+            else None
+        )
+        self._read_batch_executor = (
+            ThreadPoolExecutor(
+                max_workers=read_lanes, thread_name_prefix="eic_read_batch"
+            )
+            if direct_pages and read_lanes > 1
             else None
         )
         self._pending: dict[
@@ -546,7 +563,7 @@ class EicTierManager(SecondaryTierManager):
         )
 
     def _exist_names(
-        self, names: list[str], client: _EicClient, deadline: float | None
+        self, names: Collection[str], client: _EicClient, deadline: float | None
     ) -> list[bool]:
         if not names:
             return []
@@ -599,8 +616,7 @@ class EicTierManager(SecondaryTierManager):
         unique = list(dict.fromkeys(names))
         results: dict[str, bool] = {}
         try:
-            for start in range(0, len(unique), self._batch_chunks):
-                batch = unique[start : start + self._batch_chunks]
+            for batch in batched(unique, self._lookup_batch_keys):
                 hits = self._exist_names(batch, self._lookup_client, deadline)
                 results.update(zip(batch, hits, strict=True))
         except Exception as exc:
@@ -1078,7 +1094,7 @@ class EicTierManager(SecondaryTierManager):
         progress: _EicReadProgress | None = None,
     ) -> JobResult:
         pooled = load and self._read_lane_count > 0
-        if pooled and self._read_borrow_executor is not None:
+        if pooled and (self._read_borrow_executor or self._read_batch_executor):
             started = time.monotonic_ns()
             try:
                 remaining = self._remaining_ms(deadline)
@@ -1104,7 +1120,7 @@ class EicTierManager(SecondaryTierManager):
                 self._read_lanes.put(lane)
 
     def _borrow_read_lane(self) -> _EicLane | None:
-        if self._read_borrow_executor is None:
+        if not (self._read_borrow_executor or self._read_batch_executor):
             return None
         with self._read_admission_lock:
             # A second admitted job takes priority even before its worker runs.
@@ -1123,6 +1139,9 @@ class EicTierManager(SecondaryTierManager):
         deadline: float | None,
     ) -> Iterable[tuple[list[OffloadKey], int]]:
         observed = job if self._read_receipts else None
+        if self._read_batch_executor is not None:
+            yield from self._load_page_window(lane, pages, deadline, observed)
+            return
         batches = iter(batched(pages, self._batch_chunks))
         current = next(batches, None)
         while current is not None:
@@ -1160,6 +1179,68 @@ class EicTierManager(SecondaryTierManager):
             finally:
                 self._read_lanes.put(spare)
             current = next(batches, None)
+
+    def _load_page_window(
+        self,
+        primary_lane: _EicLane,
+        pages: list[tuple[bytes, EicPageChunks]],
+        deadline: float | None,
+        observed_job: TransferJob | None,
+    ) -> Iterable[tuple[list[OffloadKey], int]]:
+        executor = self._read_batch_executor
+        assert executor is not None
+        batches = iter(batched(pages, self._batch_chunks))
+        pending: dict[Future[tuple[list[OffloadKey], int]], _EicLane] = {}
+        batch = next(batches, None)
+
+        def schedule(lane: _EicLane) -> None:
+            nonlocal batch
+            assert batch is not None
+            pending[
+                executor.submit(
+                    self._load_page_batch,
+                    lane,
+                    list(batch),
+                    deadline,
+                    observed_job=observed_job,
+                )
+            ] = lane
+            batch = next(batches, None)
+
+        try:
+            while pending or batch is not None:
+                if batch is not None:
+                    try:
+                        self._remaining_ms(deadline)
+                    except TimeoutError:
+                        batch = None
+                if batch is not None:
+                    if all(lane is not primary_lane for lane in pending.values()):
+                        schedule(primary_lane)
+                    while batch is not None and (lane := self._borrow_read_lane()):
+                        try:
+                            schedule(lane)
+                        except BaseException:
+                            self._read_lanes.put(lane)
+                            raise
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    lane = pending.pop(future)
+                    if lane is not primary_lane:
+                        self._read_lanes.put(lane)
+                    try:
+                        result = future.result()
+                    except Exception as exc:
+                        logger.warning("EIC v5 read batch failed: %s", exc)
+                        continue
+                    yield result
+        finally:
+            # Promotion cancellation may already have retired the failed slots.
+            # Keep the enclosing job alive until neither staging nor L2 is in use.
+            wait(pending)
+            for lane in pending.values():
+                if lane is not primary_lane:
+                    self._read_lanes.put(lane)
 
     def _transfer_on_lane(
         self,
@@ -1278,7 +1359,13 @@ class EicTierManager(SecondaryTierManager):
         self, n_pages: int, reusable_tokens: int, transfer_bytes: int
     ) -> float:
         rate = self._read_recompute_tokens_per_second
-        io = _READ_SETUP_SECONDS + transfer_bytes / _READ_BYTES_PER_SECOND
+        rate_bytes = self._observed_read_rate
+        queued = (
+            self._pending_reads / max(self._read_lane_count, 1)
+            if self._direct_pages
+            else 0
+        )
+        io = _READ_SETUP_SECONDS + transfer_bytes / rate_bytes * (1.0 + queued)
         native_h2d = (
             n_pages * self._bytes_per_rank * self._ranks / _H2D_BYTES_PER_SECOND
         )
@@ -1430,7 +1517,7 @@ class EicTierManager(SecondaryTierManager):
             # Budget their actual recomputation cost, not the whole prompt.
             budget = self._read_budget_seconds(pages, 128 * pages, transfer_bytes)
             deadline = min(window.deadline, window.started + budget)
-            if deadline - time.monotonic() < transfer_bytes / _READ_BYTES_PER_SECOND:
+            if deadline - time.monotonic() < transfer_bytes / self._observed_read_rate:
                 logger.info(
                     "EIC request %s promotion %d skipped: "
                     "restore cost exceeds remaining read budget",
@@ -1644,6 +1731,16 @@ class EicTierManager(SecondaryTierManager):
         if state is not None and state.active_job == job.job_id:
             state.active_job = None
         if result.success:
+            if self._direct_pages and result.transfer_bytes and result.transfer_time:
+                sample = result.transfer_bytes / result.transfer_time
+                # Ignore tiny probes where the per-call fixed cost dominates.
+                if result.transfer_bytes >= 16 * self._staging_stride:
+                    self._observed_read_rate = (
+                        0.75 * self._observed_read_rate + 0.25 * sample
+                        if self._read_ema_initialized
+                        else sample
+                    )
+                    self._read_ema_initialized = True
             return
         missing = set(job.keys) - set(result.successful_keys or ())
         if state is None:
@@ -1681,6 +1778,8 @@ class EicTierManager(SecondaryTierManager):
             self._write_executor.shutdown(wait=True)
         if self._read_borrow_executor is not None:
             self._read_borrow_executor.shutdown(wait=True)
+        if self._read_batch_executor is not None:
+            self._read_batch_executor.shutdown(wait=True)
         if self._host_budget is not None:
             self._host_budget.close()
         self._resources.close()
