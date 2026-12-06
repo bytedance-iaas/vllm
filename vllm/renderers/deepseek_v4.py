@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
+from contextvars import copy_context
+from functools import partial
+from time import perf_counter
+
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
@@ -15,6 +21,12 @@ from .base import BaseRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
 from .params import ChatParams
+from .prefix_token_cache import (
+    LOG_PREFIX_TOKEN_CACHE_TIMING,
+    PREFIX_TOKEN_CACHE_ENABLED,
+)
+
+logger = init_logger(__name__)
 
 _FIM_BEGIN = "<｜fim▁begin｜>"
 _FIM_HOLE = "<｜fim▁hole｜>"
@@ -99,6 +111,25 @@ class DeepseekV4Renderer(BaseRenderer[DeepseekV4Tokenizer]):
 
 
 class DeepseekV41Renderer(DeepseekV4Renderer):
+    def __init__(self, config, tokenizer):
+        super().__init__(config, tokenizer)
+        if PREFIX_TOKEN_CACHE_ENABLED or LOG_PREFIX_TOKEN_CACHE_TIMING:
+            self._apply_chat_template_async = self._submit_chat_template
+
+    def _submit_chat_template(self, **kwargs):
+        queued = perf_counter()
+
+        def apply():
+            if LOG_PREFIX_TOKEN_CACHE_TIMING:
+                logger.info(
+                    "DSV41 render executor wait_ms=%.3f",
+                    (perf_counter() - queued) * 1_000,
+                )
+            return self._apply_chat_template(**kwargs)
+
+        run = partial(copy_context().run, apply)
+        return asyncio.get_running_loop().run_in_executor(self._executor, run)
+
     def _apply_chat_template(self, *args, **kwargs):
         image_order: list[int] = []
         kwargs["image_order"] = image_order
