@@ -83,6 +83,13 @@ class _EicReadWindow:
     deadline: float
 
 
+@dataclass
+class _EicReadState:
+    active_job: int | None = None
+    missing: set[OffloadKey] = field(default_factory=set)
+    first_gap: int | None = None
+
+
 class _EicLookup(AsyncLookupManager):
     def __init__(self, tier: EicTierManager, max_outstanding_keys: int):
         self._tier = tier
@@ -361,6 +368,9 @@ class EicTierManager(SecondaryTierManager):
         self._pending: dict[
             int, tuple[TransferJob, Future[JobResult], float | None]
         ] = {}
+        # An invalidated read keeps its staging lane and Host slots until the
+        # worker can no longer touch them.
+        self._retired_reads: dict[int, tuple[Future[JobResult], threading.Event]] = {}
         self._budget_leases: dict[int, HostByteLease] = {}
         self._rejected: list[tuple[TransferJob, JobResult]] = []
         self._pending_reads = 0
@@ -867,9 +877,11 @@ class EicTierManager(SecondaryTierManager):
             for chunk in chunks
         ):
             raise ValueError("EIC job covers an invalid primary cache slot")
+        pages = None
+        if self._page_layout is not None:
+            pages = list(self._page_layout.partition(keys, chunks).items())
         try:
-            if self._page_layout is not None:
-                pages = list(self._page_layout.partition(keys, chunks).items())
+            if pages is not None:
                 for start in range(0, len(pages), self._batch_chunks):
                     self._remaining_ms(deadline)
                     batch_pages = pages[start : start + self._batch_chunks]
@@ -909,6 +921,11 @@ class EicTierManager(SecondaryTierManager):
                         type(exc).__name__,
                         time.monotonic(),
                     )
+        if load and pages is not None:
+            if deadline is not None and time.monotonic() >= deadline:
+                successful = []
+            elif len(successful) != len(keys):
+                successful = self._verified_prefix(job.req_context, pages, successful)
         return JobResult(
             job_id=job.job_id,
             success=len(successful) == len(keys),
@@ -916,6 +933,29 @@ class EicTierManager(SecondaryTierManager):
             transfer_time=time.monotonic() - started,
             transfer_bytes=None if write_ack_unknown else bytes_transferred,
         )
+
+    @staticmethod
+    def _verified_prefix(
+        context: ReqContext,
+        pages: list[tuple[bytes, EicPageChunks]],
+        successful: list[OffloadKey],
+    ) -> list[OffloadKey]:
+        valid = set(successful)
+        ordered = [[key for key, _ in chunks.values()] for _, chunks in pages]
+        positions = [context.get_offload_key_position(keys[0]) for keys in ordered]
+        if all(position is not None for position in positions):
+            ordered = [
+                keys
+                for _, keys in sorted(
+                    zip(positions, ordered), key=lambda row: row[0] or 0
+                )
+            ]
+        prefix = []
+        for keys in ordered:
+            if not valid.issuperset(keys):
+                break
+            prefix.extend(keys)
+        return prefix
 
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         return RequestOffloadingContext()
@@ -964,6 +1004,19 @@ class EicTierManager(SecondaryTierManager):
         return deadline
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+        if req_context.request_finished:
+            return LookupResult.MISS
+        state = req_context.get_state(_EicReadState)
+        if state is not None:
+            position = req_context.get_offload_key_position(key)
+            if key in state.missing or (
+                position is not None
+                and state.first_gap is not None
+                and position >= state.first_gap
+            ):
+                return LookupResult.MISS
+            if state.active_job is not None:
+                return LookupResult.RETRY
         length = req_context.prompt_tokens
         if length is not None and length < self._read_min_prompt_tokens:
             return LookupResult.MISS
@@ -1009,7 +1062,15 @@ class EicTierManager(SecondaryTierManager):
         self._submit(job_metadata, load=True)
 
     def _submit(self, job: TransferJob, *, load: bool) -> None:
-        pending_writes = len(self._pending) - self._pending_reads
+        state = None
+        if load and self._page_layout is not None:
+            state = job.req_context.get_state(_EicReadState)
+            if state is None:
+                state = _EicReadState()
+                job.req_context.set_state(state)
+            assert state.active_job is None
+        pending_jobs = len(self._pending) + len(self._retired_reads)
+        pending_writes = pending_jobs - self._pending_reads
         if not load and self._write_receipts:
             logger.info(
                 "EIC write epoch=%s job=%d stage=attempt pending_writes=%d "
@@ -1027,7 +1088,7 @@ class EicTierManager(SecondaryTierManager):
                 else pending_writes >= self._max_queued_jobs
             )
         else:
-            at_capacity = len(self._pending) >= self._max_queued_jobs
+            at_capacity = pending_jobs >= self._max_queued_jobs
         if at_capacity or (not load and self._writes_suspended):
             reason = (
                 "write_suspended"
@@ -1080,6 +1141,8 @@ class EicTierManager(SecondaryTierManager):
             raise
         self._pending[job.job_id] = job, future, deadline
         self._pending_reads += int(load)
+        if state is not None:
+            state.active_job = job.job_id
         if not load and self._write_receipts:
             logger.info(
                 "EIC write epoch=%s job=%d stage=enqueued chunks=%d bytes=%d "
@@ -1124,15 +1187,43 @@ class EicTierManager(SecondaryTierManager):
         if lease is not None:
             lease.release()
 
+    def _reap_retired_reads(self) -> None:
+        for job_id, (future, releasable) in list(self._retired_reads.items()):
+            if future.done():
+                del self._retired_reads[job_id]
+                self._pending_reads -= 1
+                self._release_budget(job_id)
+                releasable.set()
+
     def get_finished_jobs(self) -> Iterable[JobResult]:
+        self._reap_retired_reads()
         results, self._rejected = self._rejected, []
         for job_id, (job, future, deadline) in list(self._pending.items()):
+            if (
+                job.is_promotion
+                and self._page_layout is not None
+                and (
+                    job.req_context.request_finished
+                    or (
+                        not future.done()
+                        and deadline is not None
+                        and time.monotonic() >= deadline
+                    )
+                )
+            ):
+                del self._pending[job_id]
+                releasable = None
+                if future.done() or future.cancel():
+                    self._pending_reads -= 1
+                else:
+                    releasable = threading.Event()
+                    self._retired_reads[job_id] = future, releasable
+                results.append(
+                    (job, JobResult(job_id, False, deferred_release=releasable))
+                )
+                continue
             if not future.done():
-                if (
-                    job.is_promotion
-                    or deadline is None
-                    or time.monotonic() < deadline
-                ):
+                if job.is_promotion or deadline is None or time.monotonic() < deadline:
                     continue
                 # Only queued work can be cancelled safely. An active call
                 # keeps its reservation and primary slots until it returns.
@@ -1168,13 +1259,12 @@ class EicTierManager(SecondaryTierManager):
 
         for job, result in results:
             try:
-                if job.is_promotion and not result.success:
-                    self._lookup.mark_miss(
-                        set(job.keys) - set(result.successful_keys or ())
-                    )
+                if job.is_promotion:
+                    self._record_read_result(job, result)
                 yield result
             finally:
-                self._release_budget(job.job_id)
+                if result.deferred_release is None:
+                    self._release_budget(job.job_id)
                 if not job.is_promotion and self._write_receipts:
                     ack_bytes = result.transfer_bytes
                     logger.info(
@@ -1187,6 +1277,25 @@ class EicTierManager(SecondaryTierManager):
                         time.monotonic(),
                     )
 
+    def _record_read_result(self, job: TransferJob, result: JobResult) -> None:
+        context = job.req_context
+        state = context.get_state(_EicReadState)
+        if state is not None and state.active_job == job.job_id:
+            state.active_job = None
+        if result.success:
+            return
+        missing = set(job.keys) - set(result.successful_keys or ())
+        if state is None:
+            self._lookup.mark_miss(missing)
+            return
+        state.missing.update(missing)
+        for key in missing:
+            position = context.get_offload_key_position(key)
+            if position is not None and (
+                state.first_gap is None or position < state.first_gap
+            ):
+                state.first_gap = position
+
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._read_deadlines.pop(req_context.req_id, None)
         self._lookup.cleanup(req_context.req_id)
@@ -1195,10 +1304,14 @@ class EicTierManager(SecondaryTierManager):
         self._lookup.flush()
 
     def has_pending_work(self) -> bool:
-        return bool(self._pending or self._rejected)
+        return bool(self._pending or self._rejected or self._retired_reads)
 
     def drain_jobs(self) -> None:
-        wait([future for _, future, _ in self._pending.values()])
+        wait(
+            [future for _, future, _ in self._pending.values()]
+            + [future for future, _ in self._retired_reads.values()]
+        )
+        self._reap_retired_reads()
 
     def shutdown(self) -> None:
         self._lookup.shutdown()

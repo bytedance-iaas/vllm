@@ -1157,6 +1157,7 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> None:
         self.primary_tier.on_request_finished(req_context)
         state = self._req_state[req_context.req_id]
+        req_context.request_finished = True
         state.is_finished = True
         self._maybe_finalize_request(req_context.req_id, exclude_tier_idx)
 
