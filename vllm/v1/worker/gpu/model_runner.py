@@ -205,6 +205,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             vllm_config.is_dsv41_full_prefill_pcp_mooncake
             and os.getenv("DSV41_PCP_SKIP_INTERMEDIATE_SAMPLER") == "1"
         )
+        self.skip_pcp_intermediate_restore = (
+            self.skip_pcp_intermediate_sampler
+            and os.getenv("DSV41_PCP_SKIP_INTERMEDIATE_RESTORE") == "1"
+        )
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.compilation_config = vllm_config.compilation_config
@@ -1734,6 +1738,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and not any(req_id in logprobs.token_id_scores for req_id in batch.req_ids)
         )
 
+    def _can_skip_pcp_intermediate_restore(
+        self, batch: InputBatch, grammar: GrammarOutput | None, num_spec_tokens: int
+    ) -> bool:
+        if not self.skip_pcp_intermediate_restore or num_spec_tokens:
+            return False
+        window = getattr(self.speculator, "context_window", None)
+        if window is None or not self._can_skip_pcp_intermediate_sampler(
+            batch, grammar
+        ):
+            return False
+        # All PCP ranks use the same global batch. Leave enough later target
+        # rows to cover the complete DSpark context window for every request.
+        remaining = (
+            batch.prefill_len_np
+            - batch.num_computed_prefill_tokens_np
+            - batch.num_scheduled_tokens
+        )
+        return bool(np.all(remaining >= window))
+
     def sample(
         self,
         hidden_states: torch.Tensor,
@@ -2368,15 +2391,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Last rank: sample tokens
         assert hidden_states is not None
         draft_hidden_states = hidden_states
+        skip_restore = False
         if self.pcp_manager is not None:
-            hidden_states, aux_hidden_states, input_batch = (
-                self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
+            input_batch = self.pcp_manager.global_batch
+            skip_restore = self._can_skip_pcp_intermediate_restore(
+                input_batch, grammar_output, num_spec_tokens
             )
+            if not skip_restore:
+                hidden_states, aux_hidden_states, input_batch = (
+                    self.pcp_manager.restore_for_sampling(
+                        hidden_states, aux_hidden_states
+                    )
+                )
 
-        if self._can_skip_pcp_intermediate_sampler(input_batch, grammar_output):
-            # Neither target sampler output nor rejection state is consumed for
-            # these rows. DSpark still consumes the restored context and the
-            # existing forward finalization, postprocess and draft path still run.
+        if skip_restore or self._can_skip_pcp_intermediate_sampler(
+            input_batch, grammar_output
+        ):
+            # Neither target sampler output nor rejection state is consumed
+            # for these rows. Keep the same postprocess and finalize sequence.
             empty_ids = input_batch.logits_indices.new_full(
                 (input_batch.num_reqs, 1), -1, dtype=torch.int64
             )
@@ -2388,11 +2420,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             assert self.pcp_manager is not None
             if self.pcp_manager.pcp_rank == 0:
-                logger.info(
-                    "PCP intermediate sampler skipped reqs=%d scheduled_tokens=%d",
-                    input_batch.num_reqs,
-                    input_batch.num_tokens,
-                )
+                if skip_restore:
+                    logger.info(
+                        "PCP intermediate restore and DSpark skipped "
+                        "reqs=%d scheduled_tokens=%d",
+                        input_batch.num_reqs,
+                        input_batch.num_tokens,
+                    )
+                else:
+                    logger.info(
+                        "PCP intermediate sampler skipped reqs=%d scheduled_tokens=%d",
+                        input_batch.num_reqs,
+                        input_batch.num_tokens,
+                    )
         else:
             sampler_output, num_sampled, num_rejected = self.sample(
                 hidden_states, input_batch, grammar_output
@@ -2407,23 +2447,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch,
             )
 
-        assert self.prompt_logprobs_worker is not None
-        prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
-            self.model.compute_logits,
-            hidden_states,
-            input_batch,
-            self.req_states.all_token_ids.gpu,
-            self.req_states.num_computed_tokens.gpu,
-            self.req_states.prompt_len.np,
-        )
-        prompt_token_id_logprobs_dict = (
-            self.prompt_logprobs_worker.compute_prompt_token_id_logprobs(
+        if skip_restore:
+            prompt_logprobs_dict = {}
+            prompt_token_id_logprobs_dict = {}
+        else:
+            assert self.prompt_logprobs_worker is not None
+            prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
                 self.model.compute_logits,
                 hidden_states,
                 input_batch,
+                self.req_states.all_token_ids.gpu,
+                self.req_states.num_computed_tokens.gpu,
                 self.req_states.prompt_len.np,
             )
-        )
+            prompt_token_id_logprobs_dict = (
+                self.prompt_logprobs_worker.compute_prompt_token_id_logprobs(
+                    self.model.compute_logits,
+                    hidden_states,
+                    input_batch,
+                    self.req_states.prompt_len.np,
+                )
+            )
 
         # Prepare the model runner output.
         model_runner_output = ModelRunnerOutput(
@@ -2461,7 +2505,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # The encoder runner exists only on the first PP rank, so later ranks
         # have no cached embeddings to gather.
         if (
-            self.speculator is not None
+            not skip_restore
+            and self.speculator is not None
             and self.speculator.supports_mm_inputs
             and self.model_state.supports_mm_inputs
         ):
@@ -2488,7 +2533,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
-        if self.speculator is not None:
+        if skip_restore:
+            self.req_states.draft_tokens[input_batch.idx_mapping] = -1
+        elif self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
                 self.speculator.observe_verification(
