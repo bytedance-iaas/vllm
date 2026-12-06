@@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
@@ -200,6 +201,10 @@ logger = init_logger(__name__)
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
+        self.skip_pcp_intermediate_sampler = (
+            vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            and os.getenv("DSV41_PCP_SKIP_INTERMEDIATE_SAMPLER") == "1"
+        )
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.compilation_config = vllm_config.compilation_config
@@ -1679,6 +1684,41 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return block_tables, slot_mappings
 
+    def _can_skip_pcp_intermediate_sampler(
+        self, batch: InputBatch, grammar: GrammarOutput | None
+    ) -> bool:
+        if (
+            not self.skip_pcp_intermediate_sampler
+            or self.pcp_manager is None
+            or self.pp_handler is not None
+            or self.batch_sharder is not None
+            or self.aux_output_connector is not None
+            or grammar is not None
+            or batch.has_structured_output_reqs
+            or batch.num_draft_tokens
+            or not batch.num_reqs
+            or self.model_config.logits_processors
+        ):
+            return False
+        # The PCP global batch describes the same scheduled requests on every
+        # rank. Local chunks can look complete because of partitioning and padding.
+        ends = batch.num_computed_prefill_tokens_np + batch.num_scheduled_tokens
+        if not np.all(ends < batch.prefill_len_np):
+            return False
+        sampler = self.sampler
+        logprobs = self.prompt_logprobs_worker
+        assert logprobs is not None
+        return (
+            type(sampler) is Sampler
+            and not sampler.compute_nans
+            and not sampler.return_sampling_mask
+            and sampler.trace_replay_state is None
+            and sampler.get_logprobs_dims(batch.idx_mapping_np) is None
+            and not np.any(sampler.needs_logits_processing[batch.idx_mapping_np])
+            and not np.any(logprobs.uses_prompt_logprobs[batch.idx_mapping_np])
+            and not any(req_id in logprobs.token_id_scores for req_id in batch.req_ids)
+        )
+
     def sample(
         self,
         hidden_states: torch.Tensor,
@@ -2318,9 +2358,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
-        sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
-        )
+        if self._can_skip_pcp_intermediate_sampler(input_batch, grammar_output):
+            # Neither target sampler output nor rejection state is consumed for
+            # these rows. DSpark still consumes the restored context and the
+            # existing forward finalization, postprocess and draft path still run.
+            empty_ids = input_batch.logits_indices.new_full(
+                (input_batch.num_reqs, 1), -1, dtype=torch.int64
+            )
+            num_sampled, num_rejected = input_batch.seq_lens.new_zeros(
+                (2, input_batch.num_reqs)
+            ).unbind()
+            sampler_output = SamplerOutput(
+                empty_ids, None, None, num_sampled, num_rejected
+            )
+            assert self.pcp_manager is not None
+            if self.pcp_manager.pcp_rank == 0:
+                logger.info(
+                    "PCP intermediate sampler skipped reqs=%d scheduled_tokens=%d",
+                    input_batch.num_reqs,
+                    input_batch.num_tokens,
+                )
+        else:
+            sampler_output, num_sampled, num_rejected = self.sample(
+                hidden_states, input_batch, grammar_output
+            )
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
