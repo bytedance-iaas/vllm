@@ -119,6 +119,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         use_fp8_dispatch: bool = False,
         use_cudagraph: bool = False,
         sp_size: int = 1,
+        pcp_dispatch_rows: int | None = None,
     ):
         super().__init__()
         self.buffer = buffer
@@ -130,6 +131,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self.use_fp8_dispatch = use_fp8_dispatch
         self.use_cudagraph = use_cudagraph
         self.sp_size = sp_size
+        self.pcp_dispatch_rows = pcp_dispatch_rows
 
         # Set by FusedMoEKernelModularImpl when the experts globalize
         # recv_topk_idx themselves, letting the decode path skip the standalone

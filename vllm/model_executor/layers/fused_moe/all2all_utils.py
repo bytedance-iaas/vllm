@@ -286,6 +286,7 @@ def maybe_make_prepare_finalize(
 
         vllm_config = get_current_vllm_config()
         max_tokens = moe.max_num_tokens
+        pcp_dispatch_rows = None
         local_mxfp8 = getattr(quant_config, "pre_dispatch_mxfp8", False)
         if vllm_config.is_dsv41_full_prefill_pcp_mooncake:
             from vllm.v1.worker.gpu.pcp_manager import pcp_rank_token_upper_bound
@@ -299,6 +300,10 @@ def maybe_make_prepare_finalize(
                 vllm_config.parallel_config.decode_context_parallel_size,
                 1 + spec.num_speculative_tokens,
             )
+            # An eight-rank flat BF16 combine window at the full PCP step
+            # exceeds the Prefill KV reserve. Reuse one window in row order.
+            pcp_dispatch_rows = min(max_tokens, 1024)
+            max_tokens = pcp_dispatch_rows
         use_fp8_dispatch = local_mxfp8 or (
             quant_config is not None
             and quant_config.quant_dtype == current_platform.fp8_dtype()
@@ -312,6 +317,13 @@ def maybe_make_prepare_finalize(
             use_fp8_dispatch=use_fp8_dispatch,
         )
         handle = all2all_manager.get_handle(all_to_all_args)
+        if pcp_dispatch_rows is not None:
+            logger.info_once(
+                "PCP GIN symmetric buffer: rows=%d, window=%d bytes, topk=%d",
+                pcp_dispatch_rows,
+                handle.num_bytes,
+                moe.experts_per_token,
+            )
         use_cudagraph = not vllm_config.model_config.enforce_eager
 
         prepare_finalize = DeepEPV2PrepareAndFinalize(
@@ -324,6 +336,7 @@ def maybe_make_prepare_finalize(
             use_fp8_dispatch=use_fp8_dispatch,
             use_cudagraph=use_cudagraph,
             sp_size=moe.moe_parallel_config.sp_size,
+            pcp_dispatch_rows=pcp_dispatch_rows,
         )
 
     elif moe.use_moonep_kernels:

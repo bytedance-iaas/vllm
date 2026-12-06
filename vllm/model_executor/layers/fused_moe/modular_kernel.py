@@ -1549,6 +1549,31 @@ class FusedMoEKernelModularImpl:
             )
         )
 
+        pcp_rows = getattr(self.prepare_finalize, "pcp_dispatch_rows", None)
+        if pcp_rows and hidden_states.shape[0] > pcp_rows:
+            # PCP pads every EP participant to the same rank-local row count.
+            # Each dispatch/combine pair therefore runs in the same order on
+            # every rank, including a rank whose tail rows are all padding.
+            assert not dbo_enabled()
+            for start in range(0, hidden_states.shape[0], pcp_rows):
+                rows = slice(start, start + pcp_rows)
+                part = self.apply(
+                    hidden_states[rows],
+                    w1,
+                    w2,
+                    topk_ids[rows],
+                    topk_weights[rows],
+                    activation=activation,
+                    global_num_experts=global_num_experts,
+                    expert_map=expert_map,
+                    apply_router_weight_on_input=apply_router_weight_on_input,
+                    shared_experts=shared_experts if start == 0 else None,
+                    shared_experts_input=shared_experts_input if start == 0 else None,
+                )
+                assert isinstance(part, torch.Tensor)
+                output[rows].copy_(part)
+            return output
+
         local_num_experts = w1.shape[0]
         if global_num_experts == -1:
             global_num_experts = local_num_experts
