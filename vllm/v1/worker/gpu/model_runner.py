@@ -1717,8 +1717,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Stateless masks, including the producer's mandatory EOS mask,
             # only change the discarded logits. Stateful thinking and random
             # sampling still take the normal path.
-            and not np.any(
-                sampler.thinking_budget_state.use_thinking_budget[batch.idx_mapping_np]
+            and not (
+                sampler.thinking_budget_state.enabled
+                and np.any(
+                    sampler.thinking_budget_state.use_thinking_budget[
+                        batch.idx_mapping_np
+                    ]
+                )
             )
             and np.all(
                 sampler.sampling_states.temperature.np[batch.idx_mapping_np] == 0
