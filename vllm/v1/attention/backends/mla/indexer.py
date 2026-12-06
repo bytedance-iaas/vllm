@@ -96,11 +96,20 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
                 "aiter with VLLM_ROCM_USE_AITER=1."
             )
         return True
+    if use_fp4 and current_platform.is_device_capability_family(120):
+        model = vllm_config.model_config
+        if (
+            model is not None
+            and model.hf_config.model_type == "deepseek_v41"
+            and vllm_config.cache_config.cache_dtype == "nvfp4_ds_mla"
+            and not vllm_config.attention_config.indexer_sparse_logits
+        ):
+            return True
     if use_fp4 and not current_platform.is_device_capability_family(100):
         raise ValueError(
             "indexer_kv_dtype='mxfp4' requires Blackwell datacenter GPUs "
-            "(sm_10x, e.g. B200/GB200); sm_120 (consumer Blackwell) and "
-            "earlier architectures are not supported."
+            "(sm_10x, e.g. B200/GB200) or the DeepSeek V4.1 SM120 inline "
+            "NVFP4 profile with dense Indexer logits."
         )
     return use_fp4
 

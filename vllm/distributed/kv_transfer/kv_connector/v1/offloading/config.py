@@ -61,6 +61,12 @@ _DSV41_PCP_INLINE_NVFP4_PAYLOAD_RANGES = (
     (72704, 81152),
     (81408, 135168),
 )
+_DSV41_PCP_INLINE_NVFP4_MXFP4_PAYLOAD_RANGES = (
+    (0, 59648),
+    (59904, 64256),
+    (64512, 68864),
+    (69120, 114688),
+)
 
 
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:
@@ -375,16 +381,17 @@ def build_offloading_config(
             is_inline_nvfp4 = (
                 extra_config.get("dsv41_sm120_inline_nvfp4_layout") is True
                 and vllm_config.cache_config.cache_dtype == "nvfp4_ds_mla"
-                and worker_kv_bytes_per_block >= 135168
                 and worker_kv_bytes_per_block % math.lcm(528, 288) == 0
             )
-            expected_spans = (
-                _DSV41_PCP_INLINE_NVFP4_PAYLOAD_RANGES
-                if is_inline_nvfp4
-                else _DSV41_PCP_PAYLOAD_RANGES
-                if worker_kv_bytes_per_block == 230400
-                else ()
-            )
+            expected_spans = ()
+            if is_inline_nvfp4:
+                expected_spans = (
+                    _DSV41_PCP_INLINE_NVFP4_MXFP4_PAYLOAD_RANGES
+                    if vllm_config.attention_config.indexer_kv_dtype == "mxfp4"
+                    else _DSV41_PCP_INLINE_NVFP4_PAYLOAD_RANGES
+                )
+            elif worker_kv_bytes_per_block == 230400:
+                expected_spans = _DSV41_PCP_PAYLOAD_RANGES
             packed_pcp_replicated_groups = tuple(
                 group.group_id
                 for group, (group_idx, spans) in zip(groups, packed_ranges, strict=True)
