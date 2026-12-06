@@ -56,6 +56,7 @@ _READ_BYTES_PER_SECOND = 900_000_000
 _H2D_BYTES_PER_SECOND = 40_000_000_000
 _READ_SETUP_SECONDS = 0.10
 _BOUNDED_REPLAY_TOKENS = 134
+_WRITE_COOLDOWN_SECONDS = 1.0
 
 
 def _payload_checksum(key: str, payload: memoryview) -> bytes:
@@ -81,6 +82,12 @@ class _EicLane:
 class _EicReadWindow:
     started: float
     deadline: float
+
+
+@dataclass
+class _EicReadProgress:
+    keys: list[OffloadKey] = field(default_factory=list)
+    lock: LockType = field(default_factory=threading.Lock)
 
 
 @dataclass
@@ -148,6 +155,8 @@ class EicTierManager(SecondaryTierManager):
         canonical_replicated_pages: bool = False,
         host_byte_budget_bytes: int = 0,
         host_byte_budget_name: str = "",
+        protocol_version: str = "legacy",
+        checksum_mode: str = "none",
     ) -> None:
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
@@ -184,6 +193,20 @@ class EicTierManager(SecondaryTierManager):
             )
         if canonical_replicated_pages and not atomic_page_publish:
             raise ValueError("Canonical EIC replication requires atomic pages")
+        if protocol_version not in ("legacy", "v5"):
+            raise ValueError("Unknown EIC protocol version")
+        self._direct_pages = protocol_version == "v5"
+        if checksum_mode not in ("none", "crc32c") or (
+            checksum_mode != "none" and not self._direct_pages
+        ):
+            raise ValueError("EIC CRC32C diagnostics require v5 pages")
+        self._crc32c = None
+        if checksum_mode == "crc32c":
+            import google_crc32c
+
+            if google_crc32c.implementation != "c":
+                raise ValueError("EIC CRC32C diagnostics require the C implementation")
+            self._crc32c = google_crc32c.value
         if primary_kv_view.nbytes % self.block_size_bytes:
             raise ValueError("EIC primary region is not aligned to a whole chunk")
 
@@ -193,7 +216,9 @@ class EicTierManager(SecondaryTierManager):
         self._engine_id = config.engine_id
         self._write_receipts = os.getenv("EIC_WRITE_RECEIPTS") == "1"
         self._read_receipts = os.getenv("EIC_READ_RECEIPTS") == "1"
-        self._writes_suspended = False
+        self._stalled_write: int | None = None
+        self._write_resume_at = 0.0
+        self._write_probe: int | None = None
         self._deduplicate = deduplicate_replicated_groups
         self._ranks = config.parallel.world_size
         self._host_rank_count = 1 if config.packed_pcp_single_copy_host else self._ranks
@@ -238,6 +263,10 @@ class EicTierManager(SecondaryTierManager):
             if not spans:
                 raise ValueError("EIC cache group cannot have an empty payload")
         self._page_layout: EicPageLayout | None = None
+        if self._direct_pages and (
+            active_groups != {4} or active_groups != self._canonical_groups
+        ):
+            raise ValueError("EIC v5 requires the certified group 4 canonical page")
         if atomic_page_publish:
             if (
                 self._deduplicate
@@ -246,7 +275,10 @@ class EicTierManager(SecondaryTierManager):
             ):
                 raise ValueError("Atomic EIC pages require full-rank 128-token groups")
             self._page_layout = EicPageLayout(self._page_ranges)
-            self._staging_stride = self._page_layout.payload_bytes + _COMMIT_BYTES
+            overhead = (
+                (4 if self._crc32c else 0) if self._direct_pages else _COMMIT_BYTES
+            )
+            self._staging_stride = self._page_layout.payload_bytes + overhead
             if self._read_receipts:
                 logger.info(
                     "EIC read layout payload_offsets=%s physical_spans=%s copies=%s",
@@ -294,6 +326,26 @@ class EicTierManager(SecondaryTierManager):
         if self._canonical_groups:
             version = "v4"
         self._prefix = f"vllm-eic-{version}:{domain}:{digest}:"
+        if self._direct_pages:
+            # The page contains only certified rank-local source bytes. Its
+            # identity does not depend on the number of copies in Host L2.
+            direct_format = (
+                model_digest,
+                layout_digest,
+                checksum_mode,
+                config.model.dtype,
+                config.cache.tokens_per_hash,
+                tuple(
+                    (
+                        group.group_id,
+                        group.layer_names,
+                        self._page_ranges[group.group_id],
+                    )
+                    for group in config.groups
+                ),
+            )
+            digest = hashlib.sha256(json.dumps(direct_format).encode()).hexdigest()
+            self._prefix = f"v5:{domain}:{digest}:"
         self._host_budget = (
             HostByteBudget(
                 host_byte_budget_name or domain,
@@ -392,6 +444,7 @@ class EicTierManager(SecondaryTierManager):
         # An invalidated read keeps its staging lane and Host slots until the
         # worker can no longer touch them.
         self._retired_reads: dict[int, tuple[Future[JobResult], threading.Event]] = {}
+        self._read_progress: dict[int, _EicReadProgress] = {}
         self._budget_leases: dict[int, HostByteLease] = {}
         self._rejected: list[tuple[TransferJob, JobResult]] = []
         self._pending_reads = 0
@@ -442,6 +495,11 @@ class EicTierManager(SecondaryTierManager):
 
     def _commit_key(self, token_hash: bytes) -> str:
         return f"{self._prefix}commit:{token_hash.hex()}"
+
+    def _page_key(self, token_hash: bytes) -> str:
+        if self._direct_pages:
+            return self._prefix + token_hash.hex()
+        return self._commit_key(token_hash)
 
     def _page_data_key(self, digest: bytes) -> str:
         return f"{self._prefix}page:{digest.hex()}"
@@ -519,7 +577,7 @@ class EicTierManager(SecondaryTierManager):
         if deadline is None:
             deadline = self._deadline(self._read_timeout_ms)
         if self._page_layout is not None:
-            return self._commits_exist(keys, deadline)
+            return self._pages_exist(keys, deadline)
         found = []
         try:
             for start in range(0, len(keys), self._batch_chunks):
@@ -534,10 +592,10 @@ class EicTierManager(SecondaryTierManager):
             found.extend([False] * (len(keys) - len(found)))
         return found
 
-    def _commits_exist(
+    def _pages_exist(
         self, keys: list[OffloadKey], deadline: float | None
     ) -> list[bool]:
-        names = [self._commit_key(get_offload_block_hash(key)) for key in keys]
+        names = [self._page_key(get_offload_block_hash(key)) for key in keys]
         unique = list(dict.fromkeys(names))
         results: dict[str, bool] = {}
         try:
@@ -546,7 +604,7 @@ class EicTierManager(SecondaryTierManager):
                 hits = self._exist_names(batch, self._lookup_client, deadline)
                 results.update(zip(batch, hits, strict=True))
         except Exception as exc:
-            logger.warning("EIC commit probe failed: %s", exc)
+            logger.warning("EIC page probe failed: %s", exc)
         return [results.get(name, False) for name in names]
 
     def _can_store_replica(self, key: OffloadKey, chunk: int) -> bool:
@@ -692,7 +750,8 @@ class EicTierManager(SecondaryTierManager):
                 if timeout is not None:
                     options.timeout_ms = timeout
                 status, outcome = lane.client.storage.mset(vector, buffers, options)
-        self._remaining_ms(deadline)
+        if not self._direct_pages:
+            self._remaining_ms(deadline)
         return self._outcomes(status, outcome, len(rows), missing_ok=load)
 
     def _store_page_batch(
@@ -703,6 +762,8 @@ class EicTierManager(SecondaryTierManager):
         *,
         job_id: int,
     ) -> tuple[list[OffloadKey], int]:
+        if self._direct_pages:
+            return self._transfer_direct_page_batch(lane, pages, deadline, load=False)
         layout = self._page_layout
         assert layout is not None
         view = lane.view
@@ -788,6 +849,10 @@ class EicTierManager(SecondaryTierManager):
         *,
         observed_job: TransferJob | None = None,
     ) -> tuple[list[OffloadKey], int]:
+        if self._direct_pages:
+            return self._transfer_direct_page_batch(
+                lane, pages, deadline, load=True, observed_job=observed_job
+            )
         layout = self._page_layout
         assert layout is not None
         view = lane.view
@@ -888,6 +953,98 @@ class EicTierManager(SecondaryTierManager):
             data_hits
         ) * layout.payload_bytes
 
+    def _transfer_direct_page_batch(
+        self,
+        lane: _EicLane,
+        pages: list[tuple[bytes, EicPageChunks]],
+        deadline: float | None,
+        *,
+        load: bool,
+        observed_job: TransferJob | None = None,
+    ) -> tuple[list[OffloadKey], int]:
+        layout = self._page_layout
+        assert layout is not None
+        view = lane.view
+        rows = []
+        entries = []
+        for token_hash, chunks in pages:
+            if not load and chunks.keys() != layout.offsets.keys():
+                continue
+            start = len(rows) * self._staging_stride
+            rows.append((self._page_key(token_hash), start, self._staging_stride))
+            entries.append(chunks)
+            if load:
+                continue
+            for group, (_, slot) in chunks.items():
+                self._copy_spans(
+                    view,
+                    self._page_ranges[group],
+                    slot,
+                    start + layout.offsets[group][0],
+                    load=False,
+                )
+            if self._crc32c is not None:
+                end = start + layout.payload_bytes
+                view[end : end + 4] = self._crc32c(bytes(view[start:end])).to_bytes(4)
+
+        started = time.monotonic_ns() if observed_job is not None else 0
+        hits = self._transfer_objects(lane, rows, deadline, load=load)
+        fetched = time.monotonic_ns() if observed_job is not None else 0
+        successful = []
+        accepted = 0
+        for (_, start, _), chunks, hit in zip(rows, entries, hits, strict=True):
+            if not hit:
+                continue
+            if load:
+                if self._crc32c is not None:
+                    end = start + layout.payload_bytes
+                    if self._crc32c(bytes(view[start:end])) != int.from_bytes(
+                        view[end : end + 4]
+                    ):
+                        logger.warning("EIC v5 page failed CRC32C verification")
+                        continue
+                for group, (_, slot) in chunks.items():
+                    self._copy_spans(
+                        view,
+                        self._page_ranges[group],
+                        slot,
+                        start + layout.offsets[group][0],
+                        load=True,
+                        copies=self._host_rank_count,
+                    )
+            successful.extend(key for key, _ in chunks.values())
+            accepted += 1
+
+        if observed_job is not None:
+            done = time.monotonic_ns()
+            context = observed_job.req_context
+            logger.info(
+                "EIC read timing %s",
+                json.dumps(
+                    {
+                        "protocol_version": "v5",
+                        "engine_id": self._engine_id,
+                        "job_id": observed_job.job_id,
+                        "request_id": context.req_id,
+                        "transfer_id": (context.kv_transfer_params or {}).get(
+                            "transfer_id"
+                        ),
+                        "marker_start_ns": started,
+                        "marker_done_ns": started,
+                        "data_start_ns": started,
+                        "data_done_ns": fetched,
+                        "copy_start_ns": fetched,
+                        "copy_done_ns": done,
+                        "data_objects": len(rows),
+                        "valid_objects": accepted,
+                        "same_slot_pages": accepted,
+                        "payload_bytes": layout.payload_bytes,
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+        return successful, sum(hits) * self._staging_stride
+
     def _copy_spans(
         self,
         view: memoryview,
@@ -913,7 +1070,12 @@ class EicTierManager(SecondaryTierManager):
                 cursor = stage_end
 
     def _transfer(
-        self, job: TransferJob, deadline: float | None, *, load: bool
+        self,
+        job: TransferJob,
+        deadline: float | None,
+        *,
+        load: bool,
+        progress: _EicReadProgress | None = None,
     ) -> JobResult:
         pooled = load and self._read_lane_count > 0
         if pooled and self._read_borrow_executor is not None:
@@ -934,7 +1096,9 @@ class EicTierManager(SecondaryTierManager):
         else:
             lane = self._read_lanes.get_nowait() if pooled else self._write_lane
         try:
-            return self._transfer_on_lane(job, lane, deadline, load=load)
+            return self._transfer_on_lane(
+                job, lane, deadline, load=load, progress=progress
+            )
         finally:
             if pooled:
                 self._read_lanes.put(lane)
@@ -998,7 +1162,13 @@ class EicTierManager(SecondaryTierManager):
             current = next(batches, None)
 
     def _transfer_on_lane(
-        self, job: TransferJob, lane: _EicLane, deadline: float | None, *, load: bool
+        self,
+        job: TransferJob,
+        lane: _EicLane,
+        deadline: float | None,
+        *,
+        load: bool,
+        progress: _EicReadProgress | None = None,
     ) -> JobResult:
         started = time.monotonic()
         successful = []
@@ -1014,6 +1184,8 @@ class EicTierManager(SecondaryTierManager):
         pages = None
         if self._page_layout is not None:
             pages = list(self._page_layout.partition(keys, chunks).items())
+        if progress is not None and len(set(chunks)) != len(chunks):
+            raise ValueError("EIC v5 read must target distinct primary slots")
         try:
             if pages is not None:
                 if load:
@@ -1022,6 +1194,9 @@ class EicTierManager(SecondaryTierManager):
                     ):
                         successful.extend(accepted)
                         bytes_transferred += count
+                        if progress is not None:
+                            with progress.lock:
+                                progress.keys.extend(accepted)
                 else:
                     for page_batch in batched(pages, self._batch_chunks):
                         self._remaining_ms(deadline)
@@ -1057,7 +1232,11 @@ class EicTierManager(SecondaryTierManager):
                         time.monotonic(),
                     )
         if load and pages is not None:
-            if deadline is not None and time.monotonic() >= deadline:
+            if (
+                not self._direct_pages
+                and deadline is not None
+                and time.monotonic() >= deadline
+            ):
                 successful = []
             elif len(successful) != len(keys):
                 successful = self._verified_prefix(job.req_context, pages, successful)
@@ -1165,9 +1344,16 @@ class EicTierManager(SecondaryTierManager):
 
     def should_cascade(self, req_context: ReqContext) -> bool:
         length = req_context.prompt_tokens
-        return not self._writes_suspended and (
+        return self._accepting_writes() and (
             self._store_min_prompt_tokens == 0
             or (length is not None and length >= self._store_min_prompt_tokens)
+        )
+
+    def _accepting_writes(self) -> bool:
+        return (
+            self._stalled_write is None
+            and self._write_probe is None
+            and time.monotonic() >= self._write_resume_at
         )
 
     def select_cascade_keys(
@@ -1224,12 +1410,9 @@ class EicTierManager(SecondaryTierManager):
             )
         else:
             at_capacity = pending_jobs >= self._max_queued_jobs
-        if at_capacity or (not load and self._writes_suspended):
-            reason = (
-                "write_suspended"
-                if not load and self._writes_suspended
-                else "queue_full"
-            )
+        write_suspended = not load and not self._accepting_writes()
+        if at_capacity or write_suspended:
+            reason = "write_suspended" if write_suspended else "queue_full"
             self._reject_job(job, reason)
             return
         track_bytes = self._host_budget is not None or (
@@ -1269,15 +1452,22 @@ class EicTierManager(SecondaryTierManager):
                 return
             self._budget_leases[job.job_id] = lease
         executor = self._read_executor if load else self._write_executor
+        progress = _EicReadProgress() if load and self._direct_pages else None
         with self._read_admission_lock:
             self._pending_reads += int(load)
             try:
-                future = executor.submit(self._transfer, job, deadline, load=load)
+                future = executor.submit(
+                    self._transfer, job, deadline, load=load, progress=progress
+                )
             except BaseException:
                 self._pending_reads -= int(load)
                 self._release_budget(job.job_id)
                 raise
         self._pending[job.job_id] = job, future, deadline
+        if progress is not None:
+            self._read_progress[job.job_id] = progress
+        if not load and self._write_resume_at:
+            self._write_probe = job.job_id
         if state is not None:
             state.active_job = job.job_id
         if not load and self._write_receipts:
@@ -1348,7 +1538,22 @@ class EicTierManager(SecondaryTierManager):
                     )
                 )
             ):
+                prefix: list[OffloadKey] = []
+                progress = self._read_progress.get(job_id)
+                if progress is not None and not job.req_context.request_finished:
+                    with progress.lock:
+                        loaded = progress.keys.copy()
+                    assert self._page_layout is not None
+                    pages = list(
+                        self._page_layout.partition(job.keys, job.chunk_ids).items()
+                    )
+                    prefix = self._verified_prefix(job.req_context, pages, loaded)
+                    if len(prefix) == len(job.keys):
+                        # All slots are complete. Wait for the final lane and
+                        # accounting cleanup before reporting full success.
+                        continue
                 del self._pending[job_id]
+                self._read_progress.pop(job_id, None)
                 releasable = None
                 if future.done() or future.cancel():
                     self._pending_reads -= 1
@@ -1356,7 +1561,15 @@ class EicTierManager(SecondaryTierManager):
                     releasable = threading.Event()
                     self._retired_reads[job_id] = future, releasable
                 results.append(
-                    (job, JobResult(job_id, False, deferred_release=releasable))
+                    (
+                        job,
+                        JobResult(
+                            job_id,
+                            False,
+                            successful_keys=tuple(prefix),
+                            deferred_release=releasable,
+                        ),
+                    )
                 )
                 continue
             if not future.done():
@@ -1365,8 +1578,8 @@ class EicTierManager(SecondaryTierManager):
                 # Only queued work can be cancelled safely. An active call
                 # keeps its reservation and primary slots until it returns.
                 if not future.cancel() and not future.done():
-                    if not self._writes_suspended:
-                        self._writes_suspended = True
+                    if self._stalled_write is None:
+                        self._stalled_write = job_id
                         logger.error(
                             "EIC write epoch=%s job=%d still running past "
                             "deadline; suspending writes and retaining pinned slots",
@@ -1375,6 +1588,7 @@ class EicTierManager(SecondaryTierManager):
                         )
                     continue
             del self._pending[job_id]
+            self._read_progress.pop(job_id, None)
             self._pending_reads -= int(job.is_promotion)
             if future.cancelled():
                 result = JobResult(job_id=job_id, success=False)
@@ -1392,6 +1606,16 @@ class EicTierManager(SecondaryTierManager):
                 except Exception:
                     logger.exception("Unexpected EIC failure on job %s", job_id)
                     result = JobResult(job_id=job_id, success=False)
+            if self._stalled_write == job_id:
+                self._stalled_write = None
+                self._write_resume_at = time.monotonic() + _WRITE_COOLDOWN_SECONDS
+            if self._write_probe == job_id:
+                self._write_probe = None
+                self._write_resume_at = (
+                    0.0
+                    if result.success
+                    else time.monotonic() + _WRITE_COOLDOWN_SECONDS
+                )
             results.append((job, result))
 
         for job, result in results:

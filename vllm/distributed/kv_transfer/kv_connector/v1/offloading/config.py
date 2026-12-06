@@ -353,7 +353,13 @@ def build_offloading_config(
         except KeyError as error:
             raise ValueError("Missing effective packed KV range for EIC") from error
         if (
-            dsv41_full_prefill_pcp
+            (
+                dsv41_full_prefill_pcp
+                or (
+                    parallel_config.world_size == 1
+                    and any(tier.get("protocol_version") == "v5" for tier in eic_tiers)
+                )
+            )
             and worker_kv_bytes_per_block == 230400
             and blocks_per_chunk == 1
             and tokens_per_hash == 128
