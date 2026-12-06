@@ -4,6 +4,7 @@ import asyncio
 import itertools
 import json
 import logging
+import os
 import queue
 import threading
 import time
@@ -1515,6 +1516,9 @@ class MooncakeConnectorWorker:
         self._sender_slot_waiters = 0
         self.is_kv_producer: bool = kv_transfer_config.kv_role == "kv_producer"
         self.is_kv_consumer: bool = kv_transfer_config.kv_role == "kv_consumer"
+        self._observe_d_ready = (
+            self.is_kv_consumer and os.getenv("DSV41_OBSERVE_D_READY") == "1"
+        )
         self.num_sender_workers = kv_transfer_config.kv_connector_extra_config.get(
             "num_workers", 10
         )
@@ -3212,6 +3216,13 @@ class MooncakeConnectorWorker:
             pull_meta.pull_tasks_count -= 1
             if pull_meta.pull_tasks_count == 0 and pull_meta.awaiting_kvs:
                 self.finished_recving_reqs.add(pull_meta.d_req_id)
+                if self._observe_d_ready:
+                    logger.info(
+                        "DSV41_D_READY transfer_id=%s engine_id=%s ready_ns=%s",
+                        pull_meta.transfer_id,
+                        self.engine_id,
+                        time.monotonic_ns(),
+                    )
 
         if ok_reqs:
             logger.debug("pulling kv_caches for %s finished", ok_reqs)
