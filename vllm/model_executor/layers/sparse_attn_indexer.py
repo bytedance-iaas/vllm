@@ -44,6 +44,7 @@ from vllm.utils.deep_gemm import (
     has_deep_gemm,
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
+    remap_paged_mqa_block_tables,
     split_paged_mqa_kv_cache,
 )
 from vllm.utils.import_utils import has_cutedsl
@@ -876,7 +877,14 @@ def sparse_attn_indexer(
         decode_metadata = attn_metadata_narrowed.decode
         assert decode_metadata is not None
         kv_cache = kv_cache_as_quant_view(kv_cache, head_dim, use_fp4_cache)
+        block_table = decode_metadata.block_table
         if decode_metadata.kernel_page_size is not None:
+            block_table = remap_paged_mqa_block_tables(
+                block_table,
+                kv_cache,
+                decode_metadata.kernel_page_size,
+                out=decode_metadata.kernel_block_table,
+            )
             kv_cache = split_paged_mqa_kv_cache(
                 kv_cache, decode_metadata.kernel_page_size
             )
@@ -957,7 +965,7 @@ def sparse_attn_indexer(
                 kv_cache,
                 weights[:num_padded_tokens],
                 seq_lens_xpu,
-                decode_metadata.block_table,
+                block_table,
                 decode_metadata.schedule_metadata,
                 max_model_len,
             )

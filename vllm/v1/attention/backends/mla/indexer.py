@@ -27,7 +27,6 @@ from vllm.platforms import current_platform
 from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import (
-    expand_paged_mqa_block_tables,
     get_paged_mqa_kernel_page_size,
     get_paged_mqa_logits_metadata,
     get_paged_mqa_page_sizes,
@@ -752,6 +751,7 @@ class DeepSeekV32IndexerDecodeMetadata:
     decode_lens: torch.Tensor
     requires_padding: bool
     schedule_metadata: torch.Tensor
+    kernel_block_table: torch.Tensor | None = None
     global_seq_lens: torch.Tensor | None = None
     per_req_decode_lens: torch.Tensor | None = None
     decode_is_uniform: bool = True
@@ -1229,17 +1229,15 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         out.copy_(local_seq_lens)
         return out
 
-    def _kernel_block_table(self, block_table: torch.Tensor) -> torch.Tensor:
+    def _kernel_block_table_buffer(
+        self, block_table: torch.Tensor
+    ) -> torch.Tensor | None:
         if self.indexer_page_split == 1:
-            return block_table
+            return None
         rows, columns = block_table.shape
-        out = self.kernel_block_table_buffer[:rows, : columns * self.indexer_page_split]
-        return expand_paged_mqa_block_tables(
-            block_table,
-            self.kv_cache_spec.num_states,
-            self.indexer_kernel_page_size,
-            out=out,
-        )
+        return self.kernel_block_table_buffer[
+            :rows, : columns * self.indexer_page_split
+        ]
 
     def _prepare_decode_tensors(
         self,
@@ -1820,7 +1818,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             if seq_lens.dim() == 1:
                 seq_lens = seq_lens.unsqueeze(-1)
 
-            block_table = self._kernel_block_table(block_table)
+            kernel_block_table = self._kernel_block_table_buffer(block_table)
 
             # DeepGEMM is required for the paged MQA logits on CUDA devices
             schedule_metadata = self.scheduler_metadata_buffer
@@ -1836,6 +1834,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
             decode_metadata = DeepSeekV32IndexerDecodeMetadata(
                 block_table=block_table,
+                kernel_block_table=kernel_block_table,
                 seq_lens=seq_lens,
                 decode_lens=decode_lens,
                 requires_padding=requires_padding,
@@ -1878,18 +1877,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         assert self.dcp_world_size == 1
 
         # One query token per request, so the per-token decode block table is
-        # the request block table (at the indexer kernel's page size). build()
-        # may copy it into a builder buffer, so re-derive it for this batch.
+        # the request's physical block table. The forward path maps it to the
+        # indexer kernel's page axis after seeing the actual KV-cache stride.
         block_table = metadata.block_table[: metadata.num_decode_tokens]
-        if self.indexer_page_split == 1:
-            decode.block_table.copy_(block_table)
-        else:
-            expand_paged_mqa_block_tables(
-                block_table,
-                self.kv_cache_spec.num_states,
-                self.indexer_kernel_page_size,
-                out=decode.block_table,
-            )
+        decode.block_table.copy_(block_table)
         if decode.indices is not None:
             decode.indices.copy_(self.arange_buffer[: metadata.num_decode_tokens])
         if decode.per_req_decode_lens is not None:

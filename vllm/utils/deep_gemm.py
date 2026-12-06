@@ -8,6 +8,7 @@ Users of vLLM should always import **only** these wrappers.
 import contextlib
 import functools
 import importlib
+import math
 import os
 from collections.abc import Callable
 from enum import Enum
@@ -57,14 +58,28 @@ def expand_paged_mqa_block_tables(
     storage_page_size: int,
     kernel_page_size: int,
     out: torch.Tensor | None = None,
+    *,
+    physical_page_stride: int | None = None,
+    kernel_page_stride: int = 1,
 ) -> torch.Tensor:
-    """Map storage-page ids to smaller, contiguous kernel-page ids."""
+    """Map storage-page ids to the kernel-page ids of a zero-copy view.
+
+    The default strides describe tightly packed storage pages.  A cache view
+    whose physical pages are interleaved with other layers can instead use a
+    sparse virtual page axis: ``physical_page_stride`` is the distance between
+    manager pages on that axis and ``kernel_page_stride`` is the distance
+    between consecutive kernel pages within one manager page.
+    """
     if storage_page_size % kernel_page_size:
         raise ValueError(
             f"Storage page {storage_page_size} is not divisible by kernel page "
             f"{kernel_page_size}."
         )
     split = storage_page_size // kernel_page_size
+    if physical_page_stride is None:
+        physical_page_stride = split
+    if physical_page_stride < 1 or kernel_page_stride < 1:
+        raise ValueError("Paged MQA page-id strides must be positive.")
     if split == 1:
         if out is None:
             return block_tables
@@ -85,16 +100,65 @@ def expand_paged_mqa_block_tables(
     pages = out.view(rows, columns, split)
     for offset in range(split):
         pages[..., offset].copy_(block_tables)
-        pages[..., offset].mul_(split)
+        pages[..., offset].mul_(physical_page_stride)
         if offset:
-            pages[..., offset].add_(offset)
+            pages[..., offset].add_(offset * kernel_page_stride)
     return out
+
+
+def _paged_mqa_virtual_page_strides(
+    kv_cache: torch.Tensor, kernel_page_size: int
+) -> tuple[int, int, int]:
+    """Return element, physical-page and kernel-page strides for a page view."""
+    storage_page_size = kv_cache.shape[1]
+    if storage_page_size % kernel_page_size:
+        raise ValueError(
+            f"Storage page {storage_page_size} is not divisible by kernel page "
+            f"{kernel_page_size}."
+        )
+    kernel_page_elements = kernel_page_size * kv_cache.stride(1)
+    virtual_page_stride = math.gcd(kv_cache.stride(0), kernel_page_elements)
+    if virtual_page_stride < 1:
+        raise ValueError("Paged MQA cache strides must be positive.")
+    return (
+        virtual_page_stride,
+        kv_cache.stride(0) // virtual_page_stride,
+        kernel_page_elements // virtual_page_stride,
+    )
+
+
+def remap_paged_mqa_block_tables(
+    block_tables: torch.Tensor,
+    kv_cache: torch.Tensor,
+    kernel_page_size: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Map physical page ids to ids on ``split_paged_mqa_kv_cache``'s axis."""
+    _, physical_page_stride, kernel_page_stride = _paged_mqa_virtual_page_strides(
+        kv_cache, kernel_page_size
+    )
+    max_page_id = (
+        max(kv_cache.shape[0] - 1, 0) * physical_page_stride
+        + (kv_cache.shape[1] // kernel_page_size - 1) * kernel_page_stride
+    )
+    if max_page_id > torch.iinfo(block_tables.dtype).max:
+        raise ValueError(
+            f"Paged MQA virtual page id {max_page_id} exceeds {block_tables.dtype}."
+        )
+    return expand_paged_mqa_block_tables(
+        block_tables,
+        kv_cache.shape[1],
+        kernel_page_size,
+        out=out,
+        physical_page_stride=physical_page_stride,
+        kernel_page_stride=kernel_page_stride,
+    )
 
 
 def split_paged_mqa_kv_cache(
     kv_cache: torch.Tensor, kernel_page_size: int
 ) -> torch.Tensor:
-    """Return a zero-copy view of packed storage pages as kernel pages."""
+    """Return a zero-copy sparse view of storage pages as kernel pages."""
     storage_page_size = kv_cache.shape[1]
     if storage_page_size % kernel_page_size:
         raise ValueError(
@@ -104,16 +168,25 @@ def split_paged_mqa_kv_cache(
     split = storage_page_size // kernel_page_size
     if split == 1:
         return kv_cache
-    if kv_cache.stride(0) != storage_page_size * kv_cache.stride(1):
+    packed_page_elements = storage_page_size * kv_cache.stride(1)
+    if kv_cache.stride(0) < packed_page_elements:
         raise ValueError(
-            "Paged MQA storage pages have padding and cannot be split zero-copy: "
+            "Paged MQA storage pages overlap and cannot be split zero-copy: "
             f"page stride {kv_cache.stride(0)}, packed stride "
-            f"{storage_page_size * kv_cache.stride(1)}."
+            f"{packed_page_elements}."
         )
+    virtual_page_stride, physical_page_stride, kernel_page_stride = (
+        _paged_mqa_virtual_page_strides(kv_cache, kernel_page_size)
+    )
+    num_virtual_pages = (
+        (kv_cache.shape[0] - 1) * physical_page_stride
+        + (split - 1) * kernel_page_stride
+        + 1
+    )
     return torch.as_strided(
         kv_cache,
-        size=(kv_cache.shape[0] * split, kernel_page_size, *kv_cache.shape[2:]),
-        stride=(kernel_page_size * kv_cache.stride(1), *kv_cache.stride()[1:]),
+        size=(num_virtual_pages, kernel_page_size, *kv_cache.shape[2:]),
+        stride=(virtual_page_stride, *kv_cache.stride()[1:]),
     )
 
 
@@ -1174,6 +1247,7 @@ __all__ = [
     "expand_paged_mqa_block_tables",
     "get_paged_mqa_kernel_page_size",
     "get_paged_mqa_logits_metadata",
+    "remap_paged_mqa_block_tables",
     "split_paged_mqa_kv_cache",
     "mqa_logits_mx_inputs",
     "mqa_logits_use_mx_scales",
