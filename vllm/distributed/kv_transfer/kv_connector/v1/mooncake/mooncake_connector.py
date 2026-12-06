@@ -3749,9 +3749,12 @@ def should_launch_bootstrap_server(vllm_config: VllmConfig) -> bool:
     if parallel_config.local_engines_only:
         return parallel_config.data_parallel_rank_local == 0
 
-    # In internal LB mode,
-    # only the first data-parallel engine should launch the bootstrap server.
-    return parallel_config.data_parallel_index == 0
+    # In internal LB mode, only the first data-parallel engine should launch
+    # the bootstrap server. EngineCore sets data_parallel_rank before it
+    # creates the per-engine worker processes. Do not use data_parallel_index
+    # here: a spawned worker config can still carry the driver's initial index
+    # and make multiple DP engines race for the same bootstrap port.
+    return parallel_config.data_parallel_rank == 0
 
 
 def get_mooncake_bootstrap_addr(vllm_config: VllmConfig) -> tuple[str, int]:

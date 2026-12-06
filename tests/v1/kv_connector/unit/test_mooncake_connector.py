@@ -829,6 +829,7 @@ async def test_bootstrap_server(bootstrap_server: MooncakeBootstrapServer):
 def _make_bootstrap_vllm_config(
     *,
     local_engines_only: bool = False,
+    data_parallel_rank: int = 0,
     data_parallel_rank_local: int = 0,
     data_parallel_index: int = 0,
     nnodes_within_dp: int = 1,
@@ -844,6 +845,7 @@ def _make_bootstrap_vllm_config(
         ),
         parallel_config=SimpleNamespace(
             local_engines_only=local_engines_only,
+            data_parallel_rank=data_parallel_rank,
             data_parallel_rank_local=data_parallel_rank_local,
             data_parallel_index=data_parallel_index,
             nnodes_within_dp=nnodes_within_dp,
@@ -990,17 +992,18 @@ async def test_sender_listener_failure_propagates_to_caller(monkeypatch):
         "tp_rank",
         "pp_rank",
         "local_engines_only",
+        "data_parallel_rank",
         "data_parallel_rank_local",
         "data_parallel_index",
         "expected",
     ),
     [
-        (1, 0, False, 0, 0, False),
-        (0, 1, False, 0, 0, False),
-        (0, 0, True, 0, 1, True),
-        (0, 0, True, 1, 0, False),
-        (0, 0, False, 0, 0, True),
-        (0, 0, False, 0, 1, False),
+        (1, 0, False, 0, 0, 0, False),
+        (0, 1, False, 0, 0, 0, False),
+        (0, 0, True, 3, 0, 1, True),
+        (0, 0, True, 0, 1, 0, False),
+        (0, 0, False, 0, 0, 7, True),
+        (0, 0, False, 6, 0, 0, False),
     ],
     ids=[
         "nonzero_tp_rank",
@@ -1015,12 +1018,14 @@ def test_should_launch_bootstrap_server_selects_single_owner(
     tp_rank: int,
     pp_rank: int,
     local_engines_only: bool,
+    data_parallel_rank: int,
     data_parallel_rank_local: int,
     data_parallel_index: int,
     expected: bool,
 ):
     vllm_config = _make_bootstrap_vllm_config(
         local_engines_only=local_engines_only,
+        data_parallel_rank=data_parallel_rank,
         data_parallel_rank_local=data_parallel_rank_local,
         data_parallel_index=data_parallel_index,
     )
