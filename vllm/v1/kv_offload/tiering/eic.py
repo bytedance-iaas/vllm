@@ -192,6 +192,7 @@ class EicTierManager(SecondaryTierManager):
         config = offloading_spec.config
         self._engine_id = config.engine_id
         self._write_receipts = os.getenv("EIC_WRITE_RECEIPTS") == "1"
+        self._read_receipts = os.getenv("EIC_READ_RECEIPTS") == "1"
         self._writes_suspended = False
         self._deduplicate = deduplicate_replicated_groups
         self._ranks = config.parallel.world_size
@@ -246,6 +247,18 @@ class EicTierManager(SecondaryTierManager):
                 raise ValueError("Atomic EIC pages require full-rank 128-token groups")
             self._page_layout = EicPageLayout(self._page_ranges)
             self._staging_stride = self._page_layout.payload_bytes + _COMMIT_BYTES
+            if self._read_receipts:
+                logger.info(
+                    "EIC read layout payload_offsets=%s physical_spans=%s copies=%s",
+                    self._page_layout.offsets,
+                    self._page_ranges,
+                    {
+                        group: self._host_rank_count
+                        if group in self._canonical_groups
+                        else 1
+                        for group in self._page_layout.groups
+                    },
+                )
         else:
             self._staging_stride = _CHECKSUM_BYTES + max(
                 sum(end - begin for begin, end in spans)
@@ -764,6 +777,8 @@ class EicTierManager(SecondaryTierManager):
         lane: _EicLane,
         pages: list[tuple[bytes, EicPageChunks]],
         deadline: float | None,
+        *,
+        observed_job: TransferJob | None = None,
     ) -> tuple[list[OffloadKey], int]:
         layout = self._page_layout
         assert layout is not None
@@ -773,7 +788,10 @@ class EicTierManager(SecondaryTierManager):
             start = index * self._staging_stride
             view[start : start + _COMMIT_BYTES] = bytes(_COMMIT_BYTES)
             markers.append((self._commit_key(token_hash), start, _COMMIT_BYTES))
+        observe = observed_job is not None
+        marker_start_ns = time.monotonic_ns() if observe else 0
         marker_hits = self._transfer_objects(lane, markers, deadline, load=True)
+        marker_done_ns = time.monotonic_ns() if observe else 0
         offsets: dict[bytes, int] = {}
         ready = []
         for (name, start, _), (_, chunks), hit in zip(
@@ -795,7 +813,9 @@ class EicTierManager(SecondaryTierManager):
             (self._page_data_key(digest), offset, layout.payload_bytes)
             for digest, offset in offsets.items()
         ]
+        data_start_ns = time.monotonic_ns() if observe else 0
         data_hits = self._transfer_objects(lane, rows, deadline, load=True)
+        data_done_ns = time.monotonic_ns() if observe else 0
         valid: set[bytes] = set()
         for (digest, payload), hit in zip(offsets.items(), data_hits, strict=True):
             if not hit:
@@ -807,6 +827,7 @@ class EicTierManager(SecondaryTierManager):
                 valid.add(digest)
             else:
                 logger.warning("EIC complete page failed integrity check")
+        copy_start_ns = time.monotonic_ns() if observe else 0
         successful = []
         for digest, chunks in ready:
             if digest not in valid:
@@ -824,6 +845,37 @@ class EicTierManager(SecondaryTierManager):
                     ),
                 )
                 successful.append(key)
+        if observed_job is not None:
+            copy_done_ns = time.monotonic_ns()
+            context = observed_job.req_context
+            params = context.kv_transfer_params or {}
+            logger.info(
+                "EIC read timing %s",
+                json.dumps(
+                    {
+                        "engine_id": self._engine_id,
+                        "job_id": observed_job.job_id,
+                        "request_id": context.req_id,
+                        "transfer_id": params.get("transfer_id"),
+                        "marker_start_ns": marker_start_ns,
+                        "marker_done_ns": marker_done_ns,
+                        "data_start_ns": data_start_ns,
+                        "data_done_ns": data_done_ns,
+                        "copy_start_ns": copy_start_ns,
+                        "copy_done_ns": copy_done_ns,
+                        "data_objects": len(rows),
+                        "valid_objects": len(valid),
+                        "same_slot_pages": sum(
+                            digest in valid
+                            and chunks.keys() == layout.offsets.keys()
+                            and len({slot for _, slot in chunks.values()}) == 1
+                            for digest, chunks in ready
+                        ),
+                        "payload_bytes": layout.payload_bytes,
+                    },
+                    separators=(",", ":"),
+                ),
+            )
         return successful, sum(marker_hits) * _COMMIT_BYTES + sum(
             data_hits
         ) * layout.payload_bytes
@@ -887,7 +939,10 @@ class EicTierManager(SecondaryTierManager):
                     batch_pages = pages[start : start + self._batch_chunks]
                     if load:
                         accepted, count = self._load_page_batch(
-                            lane, batch_pages, deadline
+                            lane,
+                            batch_pages,
+                            deadline,
+                            observed_job=job if self._read_receipts else None,
                         )
                     else:
                         accepted, count = self._store_page_batch(
