@@ -59,6 +59,13 @@ _BOUNDED_REPLAY_TOKENS = 134
 _WRITE_COOLDOWN_SECONDS = 1.0
 
 
+def _is_certified_direct_page_group(
+    active_groups: Collection[int], canonical_groups: Collection[int]
+) -> bool:
+    """Whether v5 has exactly one certified cache group to publish."""
+    return len(active_groups) == 1 and set(active_groups) == set(canonical_groups)
+
+
 def _payload_checksum(key: str, payload: memoryview) -> bytes:
     digest = hashlib.sha256(key.encode())
     digest.update(payload)
@@ -269,10 +276,10 @@ class EicTierManager(SecondaryTierManager):
             if not spans:
                 raise ValueError("EIC cache group cannot have an empty payload")
         self._page_layout: EicPageLayout | None = None
-        if self._direct_pages and (
-            active_groups != {4} or active_groups != self._canonical_groups
+        if self._direct_pages and not _is_certified_direct_page_group(
+            active_groups, self._canonical_groups
         ):
-            raise ValueError("EIC v5 requires the certified group 4 canonical page")
+            raise ValueError("EIC v5 requires one certified canonical page group")
         if atomic_page_publish:
             if (
                 self._deduplicate
