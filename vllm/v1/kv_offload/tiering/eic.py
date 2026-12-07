@@ -143,6 +143,7 @@ class EicTierManager(SecondaryTierManager):
     """
 
     medium: ClassVar[Medium] = Medium.STORAGE
+    tolerates_off_thread_polling: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -178,6 +179,7 @@ class EicTierManager(SecondaryTierManager):
         protocol_version: str = "legacy",
         checksum_mode: str = "none",
         lookup_batch_keys: int = 1024,
+        max_pending_reads: int | None = None,
     ) -> None:
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
@@ -207,6 +209,13 @@ class EicTierManager(SecondaryTierManager):
             raise ValueError("EIC host byte budget must be non-negative")
         if not 0 <= read_lanes <= max_lanes:
             raise ValueError(f"EIC read_lanes must be between 0 and {max_lanes}")
+        if max_pending_reads is not None and not (
+            direct_pages and 0 < read_lanes <= max_pending_reads <= max_queued_jobs
+        ):
+            raise ValueError(
+                "EIC max_pending_reads requires v5 and "
+                "0 < read_lanes <= max_pending_reads <= max_queued_jobs"
+            )
         if not 1 <= lookup_batch_keys <= 4096:
             raise ValueError("EIC lookup_batch_keys must be between 1 and 4096")
         if not all(0 <= ms <= 60_000 for ms in (read_timeout_ms, write_timeout_ms)):
@@ -399,6 +408,9 @@ class EicTierManager(SecondaryTierManager):
         self._read_min_prompt_tokens = read_min_prompt_tokens
         self._write_timeout_ms = write_timeout_ms
         self._read_lane_count = read_lanes
+        self._max_pending_reads = (
+            read_lanes if max_pending_reads is None else max_pending_reads
+        )
         self._observed_read_rate = float(_READ_BYTES_PER_SECOND)
         self._read_ema_initialized = False
         self._allow_dp_schedule_wait = (
@@ -1455,8 +1467,8 @@ class EicTierManager(SecondaryTierManager):
     def can_stage_promotion(self, staged_jobs: int) -> bool:
         if not self._direct_pages or not self._read_lane_count:
             return True
-        # Active reads include retired jobs until their workers release the lane.
-        return self._pending_reads + staged_jobs < self._read_lane_count
+        # A queued or retired read holds Host L2 until it is safe to release.
+        return self._pending_reads + staged_jobs < self._max_pending_reads
 
     def _accepting_writes(self) -> bool:
         return (
@@ -1513,7 +1525,7 @@ class EicTierManager(SecondaryTierManager):
             )
         if self._read_lane_count:
             at_capacity = (
-                self._pending_reads >= self._read_lane_count
+                self._pending_reads >= self._max_pending_reads
                 if load
                 else pending_writes >= self._max_queued_jobs
             )
@@ -1638,11 +1650,16 @@ class EicTierManager(SecondaryTierManager):
         if lease is not None:
             lease.release()
 
+    def _release_read_slot(self) -> None:
+        # Transport workers take the same lock when borrowing spare SDK lanes.
+        with self._read_admission_lock:
+            self._pending_reads -= 1
+
     def _reap_retired_reads(self) -> None:
         for job_id, (future, releasable) in list(self._retired_reads.items()):
             if future.done():
                 del self._retired_reads[job_id]
-                self._pending_reads -= 1
+                self._release_read_slot()
                 self._release_budget(job_id)
                 releasable.set()
 
@@ -1680,7 +1697,7 @@ class EicTierManager(SecondaryTierManager):
                 self._read_progress.pop(job_id, None)
                 releasable = None
                 if future.done() or future.cancel():
-                    self._pending_reads -= 1
+                    self._release_read_slot()
                 else:
                     releasable = threading.Event()
                     self._retired_reads[job_id] = future, releasable
@@ -1713,7 +1730,8 @@ class EicTierManager(SecondaryTierManager):
                     continue
             del self._pending[job_id]
             self._read_progress.pop(job_id, None)
-            self._pending_reads -= int(job.is_promotion)
+            if job.is_promotion:
+                self._release_read_slot()
             if future.cancelled():
                 result = JobResult(job_id=job_id, success=False)
                 if not job.is_promotion and self._write_receipts:
