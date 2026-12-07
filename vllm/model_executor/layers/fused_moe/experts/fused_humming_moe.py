@@ -889,7 +889,7 @@ class HummingIndexedExperts(HummingExpertsBase):
 class HummingGroupedExperts(HummingExpertsBase):
     def _prequantizes_dispatch_activation(self) -> bool:
         return (
-            self.quant_config.pre_dispatch_mxfp8
+            self.quant_config.pre_dispatch_mx
             or super()._prequantizes_dispatch_activation()
         )
 

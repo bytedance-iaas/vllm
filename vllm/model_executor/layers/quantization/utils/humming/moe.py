@@ -55,44 +55,47 @@ class HummingMoEQuantConfig(FusedMoEQuantConfig):
     w2_input_scale: torch.Tensor | None = None
     w1_input_scale_2: torch.Tensor | None = None
     w2_input_scale_2: torch.Tensor | None = None
-    pre_dispatch_mxfp8: bool = False
+    pre_dispatch_mx: bool = False
 
-    def quantize_mxfp8_for_dispatch(
+    def quantize_mx_for_dispatch(
         self, inputs: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        from vllm.utils.humming import may_process_input
+        from vllm.utils.humming import dtypes, may_process_input
 
-        assert self.pre_dispatch_mxfp8
+        assert self.pre_dispatch_mx
         values, scales, secondary = may_process_input(
             self.w1_humming_config, inputs=inputs, layout="normal"
         )
         assert scales is not None and secondary is None
-        validate_mxfp8_dispatch_pack(inputs, values, scales)
+        fp4 = self.w1_humming_config.a_dtype == dtypes.float4e2m1
+        validate_mx_dispatch_pack(inputs, values, scales, fp4=fp4)
         logger.info_once(
-            "Humming PCP local MXFP8 dispatch (%d value + %d scale bytes per row).",
-            values.shape[1],
+            "Humming local %s dispatch (%d value + %d scale bytes per row).",
+            "MXFP4" if fp4 else "MXFP8",
+            values.shape[1] * values.element_size(),
             scales.shape[1] * scales.element_size(),
         )
         return values, scales.contiguous()
 
 
-def validate_mxfp8_dispatch_pack(
-    inputs: torch.Tensor, values: torch.Tensor, scales: torch.Tensor
+def validate_mx_dispatch_pack(
+    inputs: torch.Tensor, values: torch.Tensor, scales: torch.Tensor, *, fp4: bool
 ) -> None:
     """Require the row-major pack shared by the collective and grouped GEMM."""
+    if inputs.ndim != 2:
+        raise ValueError("Humming MX dispatch requires a matrix of activations")
+    rows, width = inputs.shape
+    packed_width = width // 2 if fp4 else width
+    value_dtype = torch.uint8 if fp4 else FP8_DTYPE
     if (
-        inputs.ndim != 2
-        or inputs.shape[1] % 128
-        or values.shape != inputs.shape
-        or values.dtype != FP8_DTYPE
+        width % 128
+        or values.shape != (rows, packed_width)
+        or values.dtype != value_dtype
     ):
-        raise ValueError("Unexpected Humming MXFP8 activation layout")
+        raise ValueError("Unexpected Humming MX dispatch activation layout")
     # Four UE8M0 group-32 exponents share each int32 scale word.
-    if scales.dtype != torch.int32 or scales.shape != (
-        inputs.shape[0],
-        inputs.shape[1] // 128,
-    ):
-        raise ValueError("Expected native packed int32 Humming MXFP8 scales")
+    if scales.dtype != torch.int32 or scales.shape != (rows, width // 128):
+        raise ValueError("Expected native packed int32 Humming MX scales")
 
 
 def make_humming_moe_quant_config(
@@ -233,11 +236,11 @@ def get_humming_moe_quant_config(
             key = f"{prefix}_{name}"
             value = getattr(layer, f"{sublayer}_{name}", None)
             setattr(config, key, value)
-    config.pre_dispatch_mxfp8 = _use_local_mxfp8_dispatch(layer, config)
+    config.pre_dispatch_mx = _use_local_mx_dispatch(layer, config)
     return config
 
 
-def _use_local_mxfp8_dispatch(
+def _use_local_mx_dispatch(
     layer: "RoutedExperts", config: HummingMoEQuantConfig
 ) -> bool:
     if not envs.VLLM_HUMMING_MXFP8_EP_PREQUANTIZE:
@@ -284,7 +287,7 @@ def _use_local_mxfp8_dispatch(
         and not parallel.enable_eplb
         and moe_config.in_dtype == torch.bfloat16
         and moe_config.hidden_dim % 128 == 0
-        and w1.a_dtype == dtypes.float8e4m3
+        and w1.a_dtype in (dtypes.float8e4m3, dtypes.float4e2m1)
         and w1.as_dtype == dtypes.float8e8m0
         and w1.input_scale_group_size == 32
         and mode == InputQuantizationMode.DynamicGroup
@@ -295,10 +298,13 @@ def _use_local_mxfp8_dispatch(
         and get_humming_moe_gemm_type(moe_config) == "grouped_contiguous"
     )
     if enabled and is_dp_prefill:
+        fp4 = w1.a_dtype == dtypes.float4e2m1
+        width = moe_config.hidden_dim
         logger.info_once(
-            "DP8 Prefill MXFP8: %d activation and %d scale bytes per row",
-            moe_config.hidden_dim,
-            moe_config.hidden_dim // 32,
+            "DP8 Prefill %s: %d activation and %d scale bytes per row",
+            "MXFP4" if fp4 else "MXFP8",
+            width // 2 if fp4 else width,
+            width // 32,
         )
     return enabled
 

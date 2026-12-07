@@ -196,6 +196,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
     VLLM_HUMMING_MXFP8_EP_PREQUANTIZE: bool = False
+    VLLM_DSV41_MOE_ACTIVATION: Literal["mxfp8", "mxfp4"] = "mxfp8"
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
     VLLM_V1_USE_OUTLINES_CACHE: bool = False
@@ -1595,10 +1596,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HUMMING_MOE_GEMM_TYPE": lambda: os.environ.get(
         "VLLM_HUMMING_MOE_GEMM_TYPE", None
     ),
-    # Opt in to Humming dynamic group-32 FP8 dispatch for SM120 DSv4.1 PCP.
-    # Only E4M3 activation data and E8M0 scales are gathered; combine is unchanged.
+    # Enable packed group-32 Humming dispatch for SM120 DSv4.1 Prefill.
     "VLLM_HUMMING_MXFP8_EP_PREQUANTIZE": lambda: bool(
         int(os.getenv("VLLM_HUMMING_MXFP8_EP_PREQUANTIZE", "0"))
+    ),
+    # DeepSeek V4.1 MXFP4 experts normally use MXFP8 activations.
+    "VLLM_DSV41_MOE_ACTIVATION": env_with_choices(
+        "VLLM_DSV41_MOE_ACTIVATION", "mxfp8", ["mxfp8", "mxfp4"]
     ),
     # Whether to use DeepEPLL kernels for NVFP4 quantization and dispatch method
     # only supported on Blackwell GPUs and with
