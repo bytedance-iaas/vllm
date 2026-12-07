@@ -421,6 +421,48 @@ def _run_flashinfer_autotune_dummy_runs(
             )
 
 
+def _tune_sm120_inline_fp4_prefill_mxfp8(runner: "GPUModelRunner") -> None:
+    config = runner.vllm_config
+    if (
+        runner.cache_config.cache_dtype != "nvfp4_ds_mla"
+        or not current_platform.is_device_capability_family(120)
+        or config.model_config.architecture != "DeepseekV41ForCausalLM"
+        or config.kv_transfer_config is None
+        or not config.kv_transfer_config.is_kv_producer
+    ):
+        return
+
+    from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+        FlashInferCutlassMxfp8LinearKernel,
+    )
+
+    rows = runner.scheduler_config.max_num_batched_tokens
+    pcp_manager = getattr(runner, "pcp_manager", None)
+    if pcp_manager is not None:
+        rows = pcp_manager.get_profile_num_tokens(
+            rows, runner.max_num_reqs, runner.decode_query_len
+        )
+    # Shape bucketing can round a ragged tail up to the next 128 rows.
+    # Tune using FlashInfer's default serving-time buckets.
+    rows = (rows + 127) // 128 * 128
+    seen: set[tuple[int, int, torch.dtype]] = set()
+    for layer in runner.get_model().modules():
+        scheme = getattr(layer, "scheme", None)
+        kernel = getattr(scheme, "kernel", None)
+        if not isinstance(kernel, FlashInferCutlassMxfp8LinearKernel):
+            continue
+        n, k = layer.weight.shape
+        dtype = layer.params_dtype
+        key = (n, k, dtype)
+        if key in seen:
+            continue
+        seen.add(key)
+        logger.info("Tuning SM120 FP4 Prefill MXFP8 GEMM M=%d N=%d K=%d", rows, n, k)
+        kernel.apply_weights(
+            layer, torch.zeros((rows, k), device=layer.weight.device, dtype=dtype)
+        )
+
+
 def _autotune_cache_fingerprint(path: Path) -> tuple[str, int] | None:
     """Identify a saved autotune file by its FlashInfer metadata and size."""
     try:
@@ -552,6 +594,7 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
                 autotune_hisparse_flashinfer_attention(runner)
             if not cache_hit:
                 _run_flashinfer_autotune_dummy_runs(runner, skip_attn=skip_attn)
+                _tune_sm120_inline_fp4_prefill_mxfp8(runner)
             replayssm_autotune_warmup(runner)
             _autotune_kimi_k3_kda_qkvg(runner.get_model())
     finally:
