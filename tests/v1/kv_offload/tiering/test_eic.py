@@ -48,7 +48,7 @@ def fake_eic_transport(monkeypatch):
             return status.SUCCESS
 
         def deinit(self):
-            pass
+            return status.SUCCESS
 
         def register_memory(self, buffers, info):
             return True
