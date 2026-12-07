@@ -176,11 +176,14 @@ def _flashinfer_fused_prefill_topk(
     candidate_blocks: torch.Tensor | None,
     candidate_block_size: int,
     candidate_write: bool,
+    *,
+    q_scale: torch.Tensor | None = None,
 ) -> None:
     """Run FlashInfer's fused SM120 ragged scorer and exact top-k."""
     from flashinfer.dsa_indexer import dsa_indexer_det_topk
 
     flashinfer_block_size = candidate_block_size if candidate_blocks is not None else 8
+    fp4_scales = {} if q_scale is None else {"q_scale": q_scale}
     selected, scores = dsa_indexer_det_topk(
         q,
         k,
@@ -198,6 +201,7 @@ def _flashinfer_fused_prefill_topk(
         candidate_blocks=(None if candidate_write else candidate_blocks),
         candidate_block_size=flashinfer_block_size,
         candidate_out=(candidate_blocks if candidate_write else None),
+        **fp4_scales,
     )
     assert selected.data_ptr() == topk_indices.data_ptr()
     assert scores is None
@@ -749,19 +753,22 @@ def sparse_attn_indexer(
                     k_scale_cast = k_scale.view(
                         torch.int32 if mqa_logits_use_mx_scales() else torch.float32
                     ).squeeze(-1)
-                flashinfer_fused = (
-                    topk_backend == "flashinfer"
-                    and not use_fp4_cache
-                    and dcp_world_size == 1
-                    and row_start == chunk.token_start
-                    and row_end == chunk.token_end
-                    # Ragged fused publication does not preserve the source
-                    # block set at cutoff ties. Its consumers can still use
-                    # the blocks produced by the existing exact source path.
-                    and (
+                # MXFP4 ragged has no candidate block API. The FP8 publisher
+                # uses the original exact source path at multi-request ties.
+                flashinfer_candidates_supported = (
+                    candidate_blocks is None and not candidate_write
+                    if use_fp4_cache
+                    else (
                         not candidate_write
                         or (chunk.num_reqs == 1 and candidate_block_size in (8, 16))
                     )
+                )
+                flashinfer_fused = (
+                    topk_backend == "flashinfer"
+                    and dcp_world_size == 1
+                    and row_start == chunk.token_start
+                    and row_end == chunk.token_end
+                    and flashinfer_candidates_supported
                     and chunk.flashinfer_cu_seqlens_q is not None
                     and chunk.flashinfer_q_causal_offsets is not None
                 )
@@ -786,6 +793,7 @@ def sparse_attn_indexer(
                         chunk_candidates,
                         candidate_block_size,
                         candidate_write,
+                        q_scale=q_scale_slice,
                     )
                     logits = q_slice.new_empty(
                         (q_slice.shape[0], 0), dtype=torch.float32

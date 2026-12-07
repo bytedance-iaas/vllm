@@ -172,27 +172,43 @@ def _warmup_flashinfer_prefill_indexer(worker: "Worker") -> None:
 
     config = worker.vllm_config.model_config.hf_text_config
     device = worker.device
-    # Ratio and candidate mode are runtime arguments of the same SM120 module.
-    # A small ragged call compiles and loads it before the first live request.
-    fp8 = dict(dtype=torch.float8_e4m3fn, device=device)
+    use_fp4 = (
+        worker.vllm_config.attention_config.resolve_indexer_kv_dtype("fp8") == "mxfp4"
+    )
+    heads, head_dim = config.index_n_heads, config.index_head_dim
+    if use_fp4:
+        dtype = torch.uint8
+        head_dim //= 2
+        # 0x7F encodes scale 1.0 in each of the four UE8M0 blocks.
+        k_scale = torch.full((16,), 0x7F7F7F7F, dtype=torch.int32, device=device)
+        fp4_scales = {
+            "q_scale": k_scale[0].expand(4, heads).contiguous(),
+        }
+    else:
+        dtype = torch.float8_e4m3fn
+        k_scale = torch.ones(16, dtype=torch.float32, device=device)
+        fp4_scales = {}
     i32 = dict(dtype=torch.int32, device=device)
     start = time.perf_counter()
     dsa_indexer_det_topk(
-        torch.zeros((4, config.index_n_heads, config.index_head_dim), **fp8),
-        torch.zeros((16, config.index_head_dim), **fp8),
-        torch.ones((4, config.index_n_heads), dtype=torch.float32, device=device),
+        torch.zeros((4, heads, head_dim), dtype=dtype, device=device),
+        torch.zeros((16, head_dim), dtype=dtype, device=device),
+        torch.ones((4, heads), dtype=torch.float32, device=device),
         torch.tensor([0, 1, 4], **i32),
         torch.tensor([0, 8, 16], **i32),
         backend="sm120",
-        k_scale=torch.ones(16, dtype=torch.float32, device=device),
+        k_scale=k_scale,
         q_causal_offsets=torch.tensor([7, 5], dtype=torch.int64, device=device),
         max_seqlen_k=8,
         top_k=config.index_topk,
         return_scores=False,
+        **fp4_scales,
     )
     torch.cuda.synchronize(device)
     logger.info(
-        "FlashInfer SM120 prefill Indexer ready in %.2fs.", time.perf_counter() - start
+        "FlashInfer SM120 %s prefill Indexer ready in %.2fs.",
+        "MXFP4" if use_fp4 else "FP8",
+        time.perf_counter() - start,
     )
 
 
