@@ -311,6 +311,7 @@ class TieringOffloadingManager(OffloadingManager):
         # Finished promotions whose failed chunks await release until the tier
         # sets their JobResult.deferred_release event.
         self._deferred_releases: dict[JobId, _DeferredRelease] = {}
+        self._background_stats_pending = False
         # Set by reset_cache() until on_reset_flushed(); see lookup().
         self._promotions_held = False
         primary_view = self.primary_tier.get_kv_memoryview()
@@ -480,6 +481,7 @@ class TieringOffloadingManager(OffloadingManager):
         for its duration and then puts it back untouched.
         """
         gate = self._processed_jobs_this_step
+        pending_before = (len(self._jobs), len(self._deferred_releases))
         self._processed_jobs_this_step = True
         try:
             self._process_finished_jobs(self._polled_tiers)
@@ -487,6 +489,10 @@ class TieringOffloadingManager(OffloadingManager):
                 tier.serve_external_requests(self._tier_parents[tier])
         finally:
             self._processed_jobs_this_step = gate
+            if pending_before != (len(self._jobs), len(self._deferred_releases)):
+                # Keep one scheduler step available to publish terminal
+                # counters and gauges if this poll completed the last work.
+                self._background_stats_pending = True
 
     @property
     def _transfer_jobs(self) -> dict[JobId, JobMetadata]:
@@ -1229,7 +1235,8 @@ class TieringOffloadingManager(OffloadingManager):
         # secondary tiers themselves still have outstanding.
         # Deferred releases keep the tiers polled until they complete.
         return (
-            bool(self._jobs)
+            self._background_stats_pending
+            or bool(self._jobs)
             or bool(self._deferred_releases)
             or any(state.pending_cascade_keys for state in self._req_state.values())
             or any(tier.has_pending_work() for tier in self.secondary_tiers)
@@ -1338,6 +1345,7 @@ class TieringOffloadingManager(OffloadingManager):
             else:
                 stats.aggregate(tier_stats)
 
+        self._background_stats_pending = False
         return stats
 
     @override
