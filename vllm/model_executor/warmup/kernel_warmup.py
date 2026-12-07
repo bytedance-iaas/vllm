@@ -447,8 +447,8 @@ def _tune_sm120_inline_fp4_prefill_mxfp8(runner: "GPUModelRunner") -> None:
     rows = (rows + 127) // 128 * 128
     seen: set[tuple[int, int, torch.dtype]] = set()
     for layer in runner.get_model().modules():
-        scheme = getattr(layer, "scheme", None)
-        kernel = getattr(scheme, "kernel", None)
+        method = getattr(layer, "quant_method", None)
+        kernel = getattr(method, "kernel", None)
         if not isinstance(kernel, FlashInferCutlassMxfp8LinearKernel):
             continue
         n, k = layer.weight.shape
