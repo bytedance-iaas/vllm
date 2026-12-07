@@ -183,6 +183,71 @@ def fake_eic_transport(monkeypatch):
     return started, release
 
 
+def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
+    fake_eic_transport, monkeypatch, tmp_path
+):
+    started, release = fake_eic_transport
+    monkeypatch.setenv("EIC_EARLY_PROMOTE_MAX_PROMPT_TOKENS", "16384")
+    options = {
+        "type": "eic",
+        "endpoint": "localhost:1",
+        "instance": "test",
+        "namespace": "",
+        "domain": "test",
+        "model_digest": "a" * 64,
+        "layout_digest": "b" * 64,
+        "flags_file": str(tmp_path / "client.flags"),
+        "log_dir": str(tmp_path),
+        "ttl_seconds": 1,
+        "protocol_version": "v5",
+        "atomic_page_publish": True,
+        "canonical_replicated_pages": True,
+        "read_lanes": 2,
+        "read_recompute_tokens_per_second": 1000,
+    }
+    config = make_offloading_config(
+        spec_name="TieringOffloadingSpec",
+        engine_id=tmp_path.name,
+        tokens_per_hash=128,
+        groups=(OffloadingGroupConfig(128, ("layer",), 4),),
+        extra_config={"secondary_tiers": [options]},
+    )
+    config = replace(
+        config,
+        packed_group_byte_ranges=((4, ((0, 8),)),),
+        packed_pcp_replicated_groups=(4,),
+    )
+    manager = TieringOffloadingSpec(config).get_manager()
+    assert isinstance(manager, TieringOffloadingManager)
+    context = ReqContext(req_id="prefetch", prompt_tokens=8192)
+    keys = [make_offload_key(bytes([i]), 4) for i in range(3)]
+    for key, end in zip(keys, (128, 256, 512), strict=True):
+        context.set_offload_key_position(key, end)
+
+    def completed():
+        with manager.lock:
+            return [manager.primary_tier.lookup(key, context) for key in keys] == [
+                LookupResult.HIT,
+                LookupResult.HIT,
+                LookupResult.MISS,
+            ]
+
+    try:
+        with manager.lock:
+            manager.on_new_request(context)
+            assert [manager.lookup(key, context) for key in keys] == [
+                LookupResult.RETRY
+            ] * 3
+            manager.on_schedule_end(_SCHEDULE_END)
+        assert started[0].wait(2) and started[1].wait(2)
+        assert not started[2].is_set()
+        release.set()
+        _wait_for(completed)
+    finally:
+        release.set()
+        manager.shutdown()
+
+
 @pytest.mark.parametrize("queue_depth", [None, 4])
 def test_eic_promotions_reap_between_steps(fake_eic_transport, tmp_path, queue_depth):
     started, release = fake_eic_transport

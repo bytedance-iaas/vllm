@@ -16,10 +16,10 @@ from _thread import LockType
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from itertools import batched
-from queue import Empty, SimpleQueue
+from queue import Empty, Full, Queue, SimpleQueue
 from typing import Any, ClassVar
 
 import torch
@@ -124,6 +124,15 @@ class _EicLookup(AsyncLookupManager):
             # The worker owns the probe budget. The resulting hits remain
             # usable when the scheduler observes them after a model step.
             hits = tier.exists(keys, time.monotonic() + budget)
+            if (
+                tier._early_promotions is not None
+                and length <= tier._early_prompt_limit
+            ):
+                ready = [key for key, hit in zip(keys, hits, strict=True) if hit]
+                if ready:
+                    # A full queue leaves the probe result for foreground lookup.
+                    with suppress(Full):
+                        tier._early_promotions.put_nowait((req_context, ready))
             if tier._allow_dp_schedule_wait and tier._read_receipts:
                 logger.info(
                     "EIC lookup request=%s keys=%d hits=%d",
@@ -506,6 +515,14 @@ class EicTierManager(SecondaryTierManager):
         self._rejected: list[tuple[TransferJob, JobResult]] = []
         self._pending_reads = 0
         self._read_deadlines: dict[str, float] = {}
+        self._early_prompt_limit = int(
+            os.getenv("EIC_EARLY_PROMOTE_MAX_PROMPT_TOKENS", "0")
+        )
+        self._early_promotions: Queue[tuple[ReqContext, list[OffloadKey]]] | None = (
+            Queue(maxsize=self._max_pending_reads)
+            if direct_pages and self._early_prompt_limit > 0 and read_lanes
+            else None
+        )
         self._lookup = _EicLookup(self, max_lookup_keys)
         group_layout = tuple(
             (
@@ -1548,6 +1565,33 @@ class EicTierManager(SecondaryTierManager):
             return True
         # A queued or retired read holds Host L2 until it is safe to release.
         return self._pending_reads + staged_jobs < self._max_pending_reads
+
+    def take_ready_promotions(self) -> Iterable[tuple[ReqContext, list[OffloadKey]]]:
+        queue = self._early_promotions
+        if queue is None:
+            return
+        while True:
+            try:
+                context, keys = queue.get_nowait()
+            except Empty:
+                break
+            if context.request_finished:
+                continue
+            state = context.get_state(_EicReadState)
+            if state is not None and (state.active_job is not None or state.missing):
+                continue
+            by_end = {
+                context.get_offload_key_position(key): key
+                for key in keys
+                if get_offload_group_idx(key) in self._canonical_groups
+            }
+            prefix = []
+            for end in range(128, 128 * (len(by_end) + 1), 128):
+                if end not in by_end:
+                    break
+                prefix.append(by_end[end])
+            if prefix:
+                yield context, prefix
 
     def _accepting_writes(self) -> bool:
         return (
