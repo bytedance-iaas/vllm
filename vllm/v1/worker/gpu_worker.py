@@ -1216,8 +1216,9 @@ class Worker(WorkerBase):
         if not self.profiler:
             return nullcontext()
 
-        self.profiler.step()
-        if not self.profiler.should_annotate:
+        if not self.profiler.step(
+            has_scheduled_tokens=scheduler_output.total_num_scheduled_tokens > 0
+        ):
             return nullcontext()
 
         iteration_details = compute_iteration_details(scheduler_output)

@@ -45,6 +45,7 @@ class WorkerProfiler(ABC):
 
         self._default_max_iters = profiler_config.max_iterations
         self._max_iters = self._default_max_iters
+        self._skip_empty_steps = profiler_config.skip_empty_steps
         if self._max_iters > 0:
             logger.info_once(
                 "GPU profiling will stop "
@@ -52,8 +53,8 @@ class WorkerProfiler(ABC):
                 "or when stop_profile is received."
             )
 
-        # Serializes start()/stop(), which AsyncLLM may call from different threads.
-        self._lifecycle_lock = threading.Lock()
+        # Serialize iteration changes with start()/stop() from other threads.
+        self._lifecycle_lock = threading.RLock()
 
         # Track when the profiler gets triggered by start_profile
         self._active_iteration_count = 0
@@ -124,43 +125,32 @@ class WorkerProfiler(ABC):
                 self._default_max_iters if max_iterations is None else max_iterations
             )
             self._active = True
-            if self._delay_iters == 0:
+            if self._delay_iters == 0 and not self._skip_empty_steps:
                 self._call_start()
 
-    def step(self) -> None:
-        """Update the profiler state at each worker step,
-        to handle delayed starts and max iteration limits."""
-        if not self._active:
-            return
+    def step(self, *, has_scheduled_tokens: bool = True) -> bool:
+        """Advance the profiler and return whether to annotate this worker step."""
+        if self._skip_empty_steps and not has_scheduled_tokens:
+            return False
 
-        self._active_iteration_count += 1
+        with self._lifecycle_lock:
+            if not self._active:
+                return False
 
-        if (
-            not self._running
-            and self._delay_iters > 0
-            and self._active_iteration_count == self._delay_iters
-        ):
-            logger.info_once("Starting profiler after delay...")
-            self._call_start()
+            self._active_iteration_count += 1
+            start_iteration = max(int(self._skip_empty_steps), self._delay_iters)
+            if not self._running and self._active_iteration_count == start_iteration:
+                self._call_start()
 
-        # Call profiler step for schedule-based profiling
-        # Only count iterations where data is actually recorded (not warmup)
-        if self._running and self._profiler_step():
-            self._profiling_for_iters += 1
+            # Count recorded iterations only, excluding profiler warmup.
+            if self._running and self._profiler_step():
+                self._profiling_for_iters += 1
 
-        if (
-            self._max_iters > 0
-            and self._running
-            and self._profiling_for_iters > self._max_iters
-        ):
-            # Automatically stop the profiler after max iters. Go through the
-            # public stop() (not _call_stop() directly) so _active and the
-            # iteration counters reset too -- otherwise a later start_profile
-            # is silently ignored forever, since start() bails out early
-            # whenever _active is still True.
-            logger.info_once("Max profiling iterations reached. Stopping profiler...")
-            self.stop()
-            return
+            if self._max_iters > 0 and self._profiling_for_iters > self._max_iters:
+                logger.info_once("Max profiling iterations reached. Stopping profiler...")
+                self.stop()
+
+            return self.should_annotate
 
     def _profiler_step(self) -> bool:
         """Called each step when profiler is running.
@@ -192,8 +182,7 @@ class WorkerProfiler(ABC):
     def shutdown(self) -> None:
         """Ensure profiler is stopped when shutting down."""
         logger.info_once("Shutting down profiler")
-        if self._running:
-            self.stop()
+        self.stop()
 
     @property
     def has_cuda_graph_session(self) -> bool:
@@ -800,6 +789,7 @@ def create_frontend_profiler(
             profiler_config,
             delay_iterations=0,
             max_iterations=0,
+            skip_empty_steps=False,
             wait_iterations=0,
             warmup_iterations=0,
         ),

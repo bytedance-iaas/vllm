@@ -163,6 +163,12 @@ class ProfilerConfig:
     Defaults to 0, meaning no limit.
     """
 
+    skip_empty_steps: bool = False
+    """Defer worker profiling until a step schedules tokens and exclude steps
+    without scheduled tokens from the profiler iteration counters. Applies only
+    to workers, so use ignore_frontend to avoid collecting idle frontend events.
+    """
+
     @property
     def should_profile_frontend(self) -> bool:
         """Whether the frontend CPU profiler should be enabled."""
