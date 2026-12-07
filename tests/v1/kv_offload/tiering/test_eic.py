@@ -19,7 +19,10 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadingGroupConfig
-from vllm.v1.kv_offload.tiering.eic import _is_certified_direct_page_group
+from vllm.v1.kv_offload.tiering.eic import (
+    EicTierManager,
+    _is_certified_direct_page_group,
+)
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
@@ -31,6 +34,90 @@ def _wait_for(condition):
     while not condition():
         assert time.monotonic() < deadline, "EIC test did not reach its next state"
         time.sleep(0.001)
+
+
+def test_v5_read_budget_only_uses_the_assigned_lane():
+    tier = object.__new__(EicTierManager)
+    tier._direct_pages = True
+    tier._batch_chunks = 64
+    tier._read_lane_count = 4
+    tier._pending_reads = 3
+    tier._observed_read_rate = 1_500_000_000
+    tier._read_recompute_tokens_per_second = 44_512
+    tier._bytes_per_rank = 117_216
+    tier._ranks = 1
+    tier._canonical_groups = (4,)
+    tier._host_rank_count = 8
+    tier._read_timeout_ms = 0
+    tier._allow_dp_schedule_wait = False
+    assert tier._read_budget_seconds(57, 57 * 128, 57 * 113_920) == 0.05
+    assert tier._read_budget_seconds(115, 115 * 128, 115 * 113_920) == 0.15
+
+
+def test_v5_read_retries_transient_rows_in_the_same_registered_buffers():
+    status = SimpleNamespace(
+        SUCCESS=0, PARTIAL_FAILED=1, KEY_NOT_EXIST=2, FAILED=3, CLIENT_INTERNAL_ERROR=4
+    )
+
+    class Buffers(list):
+        def append(self, address, length, registered):
+            assert registered
+            super().append((address, length))
+
+    calls = []
+
+    def mget(keys, options, buffers):
+        calls.append((keys, buffers, options.atomic_read, options.timeout_ms))
+        return (
+            status.PARTIAL_FAILED,
+            None,
+            SimpleNamespace(
+                status_codes=[status.SUCCESS, status.CLIENT_INTERNAL_ERROR]
+            ),
+        )
+
+    tier = object.__new__(EicTierManager)
+    tier._sdk = SimpleNamespace(
+        StatusCode=status,
+        IOBuffers=Buffers,
+        StringVector=list,
+        GetOption=SimpleNamespace,
+    )
+    tier._namespace = "test"
+    tier._read_receipts = False
+    lane = SimpleNamespace(
+        staging=SimpleNamespace(data_ptr=lambda: 512),
+        client=SimpleNamespace(storage=SimpleNamespace(mget=mget)),
+    )
+    rows = [(name, offset, 8) for offset, name in enumerate("abcd", start=1)]
+    start = SimpleNamespace(
+        status_codes=[
+            status.SUCCESS,
+            status.CLIENT_INTERNAL_ERROR,
+            status.KEY_NOT_EXIST,
+            status.CLIENT_INTERNAL_ERROR,
+        ]
+    )
+    deadline = time.monotonic() + 1.0
+
+    assert tier._retry_direct_read(lane, rows, deadline, status.FAILED, start) == [
+        True,
+        True,
+        False,
+        False,
+    ]
+    [(keys, buffers, atomic, timeout_ms)] = calls
+    assert keys == ["b", "d"]
+    assert buffers == [(514, 8), (516, 8)]
+    assert atomic and 0 < timeout_ms <= 1000
+    calls.clear()
+    assert tier._retry_direct_read(lane, rows, 0, status.FAILED, start) == [
+        True,
+        False,
+        False,
+        False,
+    ]
+    assert not calls
 
 
 @pytest.fixture

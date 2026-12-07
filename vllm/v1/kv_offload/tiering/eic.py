@@ -13,6 +13,7 @@ import re
 import threading
 import time
 from _thread import LockType
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
@@ -560,19 +561,24 @@ class EicTierManager(SecondaryTierManager):
     def _page_data_key(self, digest: bytes) -> str:
         return f"{self._prefix}page:{digest.hex()}"
 
-    def _outcomes(self, status, outcome, count: int, *, missing_ok: bool) -> list[bool]:
+    def _outcomes(
+        self, status, outcome, count: int, *, missing_ok: bool, retryable=()
+    ) -> list[bool]:
         code = self._sdk.StatusCode
         entries = list(outcome.status_codes)
         allowed = (code.SUCCESS, code.PARTIAL_FAILED, code.KEY_NOT_EXIST)
-        missing_batch = (
+        item_failures = (code.KEY_NOT_EXIST, *retryable)
+        partial_batch = (
             missing_ok
             and status == code.FAILED
-            and code.KEY_NOT_EXIST in entries
-            and all(item in (code.SUCCESS, code.KEY_NOT_EXIST) for item in entries)
+            and any(item in item_failures for item in entries)
+            and all(item == code.SUCCESS or item in item_failures for item in entries)
         )
-        if len(entries) != count or (status not in allowed and not missing_batch):
+        if len(entries) != count or (status not in allowed and not partial_batch):
+            status_counts = Counter(getattr(item, "name", item) for item in entries)
             raise RuntimeError(
-                f"EIC batch error {status}, outcomes={len(entries)}/{count}"
+                f"EIC batch error {status}, outcomes={len(entries)}/{count}, "
+                f"per-key statuses={dict(status_counts)}"
             )
         return [item == code.SUCCESS for item in entries]
 
@@ -773,6 +779,13 @@ class EicTierManager(SecondaryTierManager):
             counts[i] = nbytes
         return counts
 
+    def _object_buffers(self, lane: _EicLane, rows: list[tuple[str, int, int]]):
+        buffers = self._sdk.IOBuffers()
+        base = lane.staging.data_ptr()
+        for _, offset, length in rows:
+            buffers.append(base + offset, length, True)
+        return buffers
+
     def _transfer_objects(
         self,
         lane: _EicLane,
@@ -784,10 +797,7 @@ class EicTierManager(SecondaryTierManager):
         if not rows:
             return []
         vector = self._key_vector(name for name, _, _ in rows)
-        buffers = self._sdk.IOBuffers()
-        base = lane.staging.data_ptr()
-        for _, offset, length in rows:
-            buffers.append(base + offset, length, True)
+        buffers = self._object_buffers(lane, rows)
         with lane.client.lock:
             timeout = self._remaining_ms(deadline)
             if load:
@@ -797,6 +807,10 @@ class EicTierManager(SecondaryTierManager):
                 if timeout is not None:
                     options.timeout_ms = timeout
                 status, _, outcome = lane.client.storage.mget(vector, options, buffers)
+                if self._direct_pages:
+                    return self._retry_direct_read(
+                        lane, rows, deadline, status, outcome
+                    )
             else:
                 options = self._sdk.SetOption()
                 options.ns = self._namespace
@@ -808,6 +822,65 @@ class EicTierManager(SecondaryTierManager):
         if not self._direct_pages:
             self._remaining_ms(deadline)
         return self._outcomes(status, outcome, len(rows), missing_ok=load)
+
+    def _retry_direct_read(
+        self,
+        lane: _EicLane,
+        rows: list[tuple[str, int, int]],
+        deadline,
+        status,
+        outcome,
+    ) -> list[bool]:
+        # The blocking SDK call has returned. Reuse only the staging spans
+        # that got transient errors, under the original job and byte lease.
+        code = self._sdk.StatusCode
+        retryable = tuple(
+            getattr(code, name)
+            for name in (
+                "CLIENT_INTERNAL_ERROR",
+                "NETWORK_ERROR",
+                "EIC_IO_BUSY",
+                "TIMEOUT",
+            )
+            if hasattr(code, name)
+        )
+        hits = self._outcomes(
+            status, outcome, len(rows), missing_ok=True, retryable=retryable
+        )
+        retry_indices = [
+            i for i, item in enumerate(outcome.status_codes) if item in retryable
+        ]
+        if not retry_indices:
+            return hits
+
+        retry_rows = [rows[i] for i in retry_indices]
+        vector = self._key_vector(name for name, _, _ in retry_rows)
+        buffers = self._object_buffers(lane, retry_rows)
+        options = self._sdk.GetOption()
+        options.ns = self._namespace
+        options.atomic_read = True
+        try:
+            remaining = self._remaining_ms(deadline)
+            if remaining is not None:
+                options.timeout_ms = remaining
+            status, _, outcome = lane.client.storage.mget(vector, options, buffers)
+            recovered = self._outcomes(
+                status, outcome, len(retry_rows), missing_ok=True, retryable=retryable
+            )
+        except (TimeoutError, RuntimeError) as exc:
+            logger.warning(
+                "EIC v5 retry for %d read objects failed: %s", len(retry_rows), exc
+            )
+            return hits
+        for i, hit in zip(retry_indices, recovered, strict=True):
+            hits[i] = hit
+        if self._read_receipts or not all(recovered):
+            logger.info(
+                "EIC v5 retry recovered %d/%d read objects",
+                sum(recovered),
+                len(recovered),
+            )
+        return hits
 
     def _store_page_batch(
         self,
@@ -1405,9 +1478,9 @@ class EicTierManager(SecondaryTierManager):
             else 0
         )
         setup = _READ_SETUP_SECONDS
-        if self._direct_pages and n_pages <= self._batch_chunks * self._read_lane_count:
-            # A v5 window fits in one round of already registered SDK buffers.
-            # Keep the larger allowance for reads that need additional rounds.
+        if self._direct_pages and n_pages <= self._batch_chunks:
+            # One batch fits in this job's lane. Other lanes are only loaned
+            # opportunistically, so a multi-batch job must budget serial I/O.
             setup = _SINGLE_V5_READ_WINDOW_SETUP_SECONDS
         io = setup + transfer_bytes / rate_bytes * (1.0 + queued)
         native_h2d = (
