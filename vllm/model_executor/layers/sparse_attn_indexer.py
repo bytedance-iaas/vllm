@@ -91,7 +91,7 @@ def _try_paged_fp4_candidate_consumer(
         or kv_cache.dtype != torch.uint8
         or chunk.num_reqs != 1
         or chunk.pcp_deinterleave_idx is not None
-        or not 32_768 <= chunk.max_seqlen_k <= chunk.block_table.shape[1] * page_rows
+        or not 65_536 <= chunk.max_seqlen_k <= chunk.block_table.shape[1] * page_rows
         or page_rows not in (32, 64, 128, 256)
         or page_stride < page_bytes
         or page_stride % 16
