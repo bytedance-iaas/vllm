@@ -54,6 +54,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerPrefillChunkMetadata,
     tp_prefill_row_sharding_supported,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
@@ -64,6 +65,103 @@ logger = init_logger(__name__)
 
 # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
 MXFP4_BLOCK_SIZE = 32
+
+
+def _try_paged_fp4_candidate_consumer(
+    chunk: DeepseekV32IndexerPrefillChunkMetadata,
+    q: torch.Tensor,
+    q_scale: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    candidates: torch.Tensor,
+    topk_indices: torch.Tensor,
+) -> bool:
+    """Read the existing candidate blocks directly from SM120 MXFP4 pages."""
+    # Treat each query row as a one-row unit of the same request. Expanding
+    # the block table is a view, and the paged scorer accepts its zero stride.
+    rows, heads, width = q.shape
+    page_rows = kv_cache.shape[1]
+    page_bytes = page_rows * 68
+    page_stride = kv_cache.stride(0)
+    if (
+        rows == 0
+        or heads not in (32, 64)
+        or width != 64
+        or weights.dtype != torch.float32
+        or kv_cache.dtype != torch.uint8
+        or chunk.num_reqs != 1
+        or chunk.pcp_deinterleave_idx is not None
+        or not 32_768 <= chunk.max_seqlen_k <= chunk.block_table.shape[1] * page_rows
+        or page_rows not in (32, 64, 128, 256)
+        or page_stride < page_bytes
+        or page_stride % 16
+        or kv_cache.data_ptr() % 16
+        or candidates.shape[1] != 2048
+        or topk_indices.shape[1] != 512
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+
+    try:
+        from flashinfer.experimental.sm120_dsa_indexer import _api as indexer
+    except ImportError:
+        logger.warning_once("Paged MXFP4 candidate consumer requires FlashInfer SM120")
+        return False
+
+    pages = torch.as_strided(
+        kv_cache, (kv_cache.shape[0], page_bytes), (page_stride, 1)
+    )
+    row_ends = chunk.cu_seqlen_ke - chunk.cu_seqlen_ks
+    compact_width = candidates.shape[1] * 8
+    if compact_width > indexer._row_sel_keys():
+        return False
+    top_k = topk_indices.shape[1] + 1
+    device = q.device
+    indices = torch.empty((rows, top_k), dtype=torch.int32, device=device)
+    scores = torch.empty((rows, top_k), dtype=torch.float32, device=device)
+    # Limit scratch to the candidate rows rather than FlashInfer's process
+    # cache. Release it before the dense path may need its logits workspace.
+    try:
+        indexer._module().run_decode(
+            q.contiguous(),
+            pages,
+            weights.contiguous(),
+            row_ends.contiguous(),
+            chunk.block_table.expand(rows, -1),
+            page_rows,
+            1,  # unit_rows
+            1,  # units_per_req
+            top_k,
+            chunk.max_seqlen_k,
+            q_scale.view(torch.int32).reshape(rows, heads).contiguous(),
+            indices,
+            scores,
+            torch.empty((rows, compact_width), dtype=torch.float32, device=device),
+            None,  # long_ws
+            indexer.device_support_pdl(device),
+            candidates.contiguous(),
+            3,  # log2(candidate_block_size)
+            torch.empty_like(candidates, memory_format=torch.contiguous_format),
+            torch.empty(rows, dtype=torch.int32, device=device),
+            None,  # candidate publisher output
+            None,  # block_scores
+            None,  # block_lengths
+            None,  # block_long_ws
+        )
+    except TypeError:
+        logger.warning_once("Paged MXFP4 candidate consumer requires the candidate ABI")
+        return False
+    # Native and ragged selectors can choose different IDs at a tied cutoff.
+    # A single extra result detects the tie without materializing full logits.
+    bottom = scores.topk(2, dim=1, largest=False)
+    cutoff = bottom.values
+    has_unique_cutoff = (cutoff[:, 0] < cutoff[:, 1]) & scores.isfinite().all(dim=1)
+    if not has_unique_cutoff.all().item():
+        return False
+    discard = bottom.indices[:, :1]
+    indices.scatter_(1, discard, indices[:, -1:].clone())
+    topk_indices.copy_(indices[:, :-1])
+    return True
 
 
 def _assert_cutedsl_dcp_merge_supported(
@@ -652,6 +750,39 @@ def sparse_attn_indexer(
     if has_prefill:
         prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None
+        prefill_chunks = prefill_metadata.chunks
+        if (
+            envs.VLLM_DSV41_PAGED_FP4_INDEXER
+            and use_fp4_cache
+            and not candidate_write
+            and candidate_blocks is not None
+            and candidate_block_size == 8
+            and current_platform.is_device_capability_family(120)
+        ):
+            assert q_scale is not None
+            all_consumed = True
+            for chunk in prefill_chunks:
+                rows = slice(chunk.token_start, chunk.token_end)
+                if not _try_paged_fp4_candidate_consumer(
+                    chunk,
+                    q_quant[rows],
+                    q_scale[rows],
+                    kv_cache,
+                    weights[rows],
+                    candidate_blocks[rows],
+                    topk_indices_buffer[rows, :topk_tokens],
+                ):
+                    all_consumed = False
+                    break
+            if all_consumed:
+                logger.info_once("Using paged MXFP4 candidate consumption in Prefill")
+                prefill_chunks = []
+            else:
+                # Keep original gather dependencies for continuation chunks.
+                for chunk in prefill_chunks:
+                    topk_indices_buffer[
+                        chunk.token_start : chunk.token_end, :topk_tokens
+                    ].fill_(-1)
 
         # Get the full shared workspace buffers once (will allocate on first use).
         # Layout switches between FP8 (head_dim bytes + 4-byte fp32 scale) and
@@ -665,7 +796,7 @@ def sparse_attn_indexer(
         # and the de-interleaved result.
         pcp_chunks = [
             (c, c.pcp_deinterleave_idx)
-            for c in prefill_metadata.chunks
+            for c in prefill_chunks
             if c.pcp_deinterleave_idx is not None
         ]
         gather_specs: list[tuple[tuple[int, int], torch.dtype]] = []
@@ -689,7 +820,7 @@ def sparse_attn_indexer(
             if candidate_blocks is not None
             else PrefillRowShard.from_metadata(prefill_metadata, num_decode_tokens)
         )
-        for chunk in prefill_metadata.chunks:
+        for chunk in prefill_chunks:
             cu_seqlen_ks = chunk.cu_seqlen_ks
             cu_seqlen_ke = chunk.cu_seqlen_ke
             assert chunk.local_cu_seq_lens is not None
