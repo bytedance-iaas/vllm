@@ -83,6 +83,17 @@ def _try_paged_fp4_candidate_consumer(
     page_rows = kv_cache.shape[1]
     page_bytes = page_rows * 68
     page_stride = kv_cache.stride(0)
+    logger.info_once(
+        "Inspecting paged MXFP4 Prefill consumer: heads=%d width=%d "
+        "page_rows=%d page_stride=%d block_columns=%d candidates=%d topk=%d",
+        heads,
+        width,
+        page_rows,
+        page_stride,
+        chunk.block_table.shape[1],
+        candidates.shape[1],
+        topk_indices.shape[1],
+    )
     if (
         rows == 0
         or heads not in (32, 64)
@@ -100,6 +111,16 @@ def _try_paged_fp4_candidate_consumer(
         or topk_indices.shape[1] != 512
         or torch.cuda.is_current_stream_capturing()
     ):
+        logger.info_once(
+            "Paged MXFP4 Prefill fallback: geometry, token minimum, or capture "
+            "(first rows=%d, requests=%d, keys=%d, dtype=%s/%s, CP plan=%s)",
+            rows,
+            chunk.num_reqs,
+            chunk.max_seqlen_k,
+            weights.dtype,
+            kv_cache.dtype,
+            chunk.pcp_deinterleave_idx is not None,
+        )
         return False
 
     try:
@@ -114,6 +135,7 @@ def _try_paged_fp4_candidate_consumer(
     row_ends = chunk.cu_seqlen_ke - chunk.cu_seqlen_ks
     compact_width = candidates.shape[1] * 8
     if compact_width > indexer._row_sel_keys():
+        logger.info_once("Paged MXFP4 Prefill fallback: candidate workspace limit")
         return False
     top_k = topk_indices.shape[1] + 1
     device = q.device
@@ -157,6 +179,7 @@ def _try_paged_fp4_candidate_consumer(
     cutoff = bottom.values
     has_unique_cutoff = (cutoff[:, 0] < cutoff[:, 1]) & scores.isfinite().all(dim=1)
     if not has_unique_cutoff.all().item():
+        logger.info_once("Paged MXFP4 Prefill fallback: non-finite or tied cutoff")
         return False
     discard = bottom.indices[:, :1]
     indices.scatter_(1, discard, indices[:, -1:].clone())
