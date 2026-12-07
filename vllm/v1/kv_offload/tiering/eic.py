@@ -85,12 +85,6 @@ class _EicLane:
     view: memoryview
 
 
-@dataclass(frozen=True)
-class _EicReadWindow:
-    started: float
-    deadline: float
-
-
 @dataclass
 class _EicReadProgress:
     keys: list[OffloadKey] = field(default_factory=list)
@@ -116,8 +110,19 @@ class _EicLookup(AsyncLookupManager):
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
     ) -> Iterable[bool]:
-        window = req_context.get_state(_EicReadWindow)
-        return self._tier.exists(keys, window.deadline if window is not None else None)
+        tier = self._tier
+        length = req_context.prompt_tokens
+        if tier._read_recompute_tokens_per_second and length is not None:
+            pages = max(0, length - 1) // 128
+            budget = tier._read_budget_seconds(
+                pages, 128 * pages, pages * tier._staging_stride
+            )
+            if not budget:
+                return [False] * len(keys)
+            # The worker owns the probe budget. The resulting hits remain
+            # usable when the scheduler observes them after a model step.
+            return tier.exists(keys, time.monotonic() + budget)
+        return tier.exists(keys)
 
 
 class EicTierManager(SecondaryTierManager):
@@ -1389,19 +1394,7 @@ class EicTierManager(SecondaryTierManager):
         bounded = min(rounded, economic, hard_limit)
         return bounded if bounded >= io else 0.0
 
-    def _request_read_deadline(self, req_context: ReqContext) -> float | None:
-        length = req_context.prompt_tokens
-        if self._read_recompute_tokens_per_second and length is not None:
-            window = req_context.get_state(_EicReadWindow)
-            if window is None:
-                pages = max(0, length - 1) // 128
-                budget = self._read_budget_seconds(
-                    pages, 128 * pages, pages * self._staging_stride
-                )
-                started = time.monotonic()
-                window = _EicReadWindow(started, started + budget)
-                req_context.set_state(window)
-            return window.deadline
+    def _fixed_read_deadline(self, req_context: ReqContext) -> float | None:
         if not self._read_timeout_ms:
             return None
         req_id = req_context.req_id
@@ -1428,9 +1421,10 @@ class EicTierManager(SecondaryTierManager):
         length = req_context.prompt_tokens
         if length is not None and length < self._read_min_prompt_tokens:
             return LookupResult.MISS
-        deadline = self._request_read_deadline(req_context)
-        if deadline is not None and time.monotonic() >= deadline:
-            return LookupResult.MISS
+        if not self._read_recompute_tokens_per_second or length is None:
+            deadline = self._fixed_read_deadline(req_context)
+            if deadline is not None and time.monotonic() >= deadline:
+                return LookupResult.MISS
         found = self._lookup.lookup(key, req_context)
         if found is None:
             return LookupResult.RETRY
@@ -1513,27 +1507,29 @@ class EicTierManager(SecondaryTierManager):
             load and self._read_recompute_tokens_per_second
         )
         transfer_bytes = self._job_transfer_bytes(job) if track_bytes else 0
-        deadline = (
-            self._request_read_deadline(job.req_context)
-            if load
-            else self._deadline(self._write_timeout_ms)
-        )
-        if load and (window := job.req_context.get_state(_EicReadWindow)) is not None:
+        if (
+            load
+            and self._read_recompute_tokens_per_second
+            and job.req_context.prompt_tokens is not None
+        ):
             pages = transfer_bytes // self._staging_stride
             # Native promotion supplies only the missing contiguous spans.
-            # Budget their actual recomputation cost, not the whole prompt.
+            # Apply their transport and recompute budget starting at submit.
             budget = self._read_budget_seconds(pages, 128 * pages, transfer_bytes)
-            deadline = min(window.deadline, window.started + budget)
-            if deadline - time.monotonic() < transfer_bytes / self._observed_read_rate:
+            if not budget:
                 logger.info(
                     "EIC request %s promotion %d skipped: "
-                    "restore cost exceeds remaining read budget",
+                    "restore cost exceeds recompute budget",
                     job.req_context.req_id,
                     job.job_id,
                 )
                 self._reject_job(job, "read_deadline")
                 return
-            job.req_context.set_state(_EicReadWindow(window.started, deadline))
+            deadline = time.monotonic() + budget
+        elif load:
+            deadline = self._fixed_read_deadline(job.req_context)
+        else:
+            deadline = self._deadline(self._write_timeout_ms)
         if self._host_budget is not None:
             lease = self._host_budget.reserve(transfer_bytes)
             if lease is None:
