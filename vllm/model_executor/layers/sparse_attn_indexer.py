@@ -77,30 +77,19 @@ def _try_paged_fp4_candidate_consumer(
     topk_indices: torch.Tensor,
 ) -> bool:
     """Read the existing candidate blocks directly from SM120 MXFP4 pages."""
-    # Treat each query row as a one-row unit of the same request. Expanding
-    # the block table is a view, and the paged scorer accepts its zero stride.
+    # Treat each query row as a one-row unit, using its own request's page IDs.
     rows, heads, width = q.shape
     page_rows = kv_cache.shape[1]
     page_bytes = page_rows * 68
     page_stride = kv_cache.stride(0)
-    logger.info_once(
-        "Inspecting paged MXFP4 Prefill consumer: heads=%d width=%d "
-        "page_rows=%d page_stride=%d block_columns=%d candidates=%d topk=%d",
-        heads,
-        width,
-        page_rows,
-        page_stride,
-        chunk.block_table.shape[1],
-        candidates.shape[1],
-        topk_indices.shape[1],
-    )
+    query_boundaries = chunk.flashinfer_cu_seqlens_q
     if (
         rows == 0
         or heads not in (32, 64)
         or width != 64
         or weights.dtype != torch.float32
         or kv_cache.dtype != torch.uint8
-        or chunk.num_reqs != 1
+        or (chunk.num_reqs != 1 and query_boundaries is None)
         or chunk.pcp_deinterleave_idx is not None
         or not 65_536 <= chunk.max_seqlen_k <= chunk.block_table.shape[1] * page_rows
         or page_rows not in (32, 64, 128, 256)
@@ -111,16 +100,6 @@ def _try_paged_fp4_candidate_consumer(
         or topk_indices.shape[1] != 512
         or torch.cuda.is_current_stream_capturing()
     ):
-        logger.info_once(
-            "Paged MXFP4 Prefill fallback: geometry, token minimum, or capture "
-            "(first rows=%d, requests=%d, keys=%d, dtype=%s/%s, CP plan=%s)",
-            rows,
-            chunk.num_reqs,
-            chunk.max_seqlen_k,
-            weights.dtype,
-            kv_cache.dtype,
-            chunk.pcp_deinterleave_idx is not None,
-        )
         return False
 
     try:
@@ -141,6 +120,18 @@ def _try_paged_fp4_candidate_consumer(
     device = q.device
     indices = torch.empty((rows, top_k), dtype=torch.int32, device=device)
     scores = torch.empty((rows, top_k), dtype=torch.float32, device=device)
+    table_columns = (chunk.max_seqlen_k + page_rows - 1) // page_rows
+    request_pages = chunk.block_table[:, :table_columns]
+    if chunk.num_reqs == 1:
+        # The scorer can read a table shared by all units via a zero row stride.
+        row_pages = request_pages.expand(rows, -1)
+    else:
+        assert query_boundaries is not None
+        # Metadata exposes request-local boundaries only for whole chunks.
+        # right=True also skips requests owning zero query rows on this rank.
+        query_rows = torch.arange(rows, device=device, dtype=query_boundaries.dtype)
+        row_requests = torch.searchsorted(query_boundaries[1:], query_rows, right=True)
+        row_pages = request_pages.index_select(0, row_requests)
     # Limit scratch to the candidate rows rather than FlashInfer's process
     # cache. Release it before the dense path may need its logits workspace.
     try:
@@ -149,7 +140,7 @@ def _try_paged_fp4_candidate_consumer(
             pages,
             weights.contiguous(),
             row_ends.contiguous(),
-            chunk.block_table.expand(rows, -1),
+            row_pages,
             page_rows,
             1,  # unit_rows
             1,  # units_per_req
@@ -184,6 +175,10 @@ def _try_paged_fp4_candidate_consumer(
     discard = bottom.indices[:, :1]
     indices.scatter_(1, discard, indices[:, -1:].clone())
     topk_indices.copy_(indices[:, :-1])
+    logger.info_once(
+        "Scored paged MXFP4 Prefill candidate rows, multi-request=%s",
+        chunk.num_reqs > 1,
+    )
     return True
 
 
