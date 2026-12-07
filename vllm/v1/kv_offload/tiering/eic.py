@@ -1529,7 +1529,7 @@ class EicTierManager(SecondaryTierManager):
                     job.req_context.req_id,
                     job.job_id,
                 )
-                self._reject_job(job, "read_deadline")
+                self._reject_job(job, "read_deadline", promotion_skipped=True)
                 return
             deadline = time.monotonic() + budget
         elif load:
@@ -1579,8 +1579,13 @@ class EicTierManager(SecondaryTierManager):
                 time.monotonic(),
             )
 
-    def _reject_job(self, job: TransferJob, reason: str) -> None:
-        self._rejected.append((job, JobResult(job_id=job.job_id, success=False)))
+    def _reject_job(
+        self, job: TransferJob, reason: str, *, promotion_skipped: bool = False
+    ) -> None:
+        result = JobResult(
+            job_id=job.job_id, success=False, promotion_skipped=promotion_skipped
+        )
+        self._rejected.append((job, result))
         if job.is_promotion and self._read_receipts:
             logger.info(
                 "EIC read epoch=%s job=%d request=%s stage=rejected reason=%s",
