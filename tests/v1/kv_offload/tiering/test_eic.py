@@ -123,7 +123,7 @@ def test_v5_read_retries_transient_rows_in_the_same_registered_buffers():
 @pytest.fixture
 def fake_eic_transport(monkeypatch, request):
     release = threading.Event()
-    started = [threading.Event() for _ in range(4)]
+    started = [threading.Event() for _ in range(6)]
     status = SimpleNamespace(
         SUCCESS=0, PARTIAL_FAILED=1, KEY_NOT_EXIST=2, FAILED=3, TIMEOUT=4
     )
@@ -213,8 +213,8 @@ def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
         "protocol_version": "v5",
         "atomic_page_publish": True,
         "canonical_replicated_pages": True,
-        "read_lanes": 2,
-        "max_pending_reads": 2,
+        "read_lanes": 1,
+        "max_pending_reads": 1,
         "read_recompute_tokens_per_second": 1000,
     }
     config = make_offloading_config(
@@ -236,8 +236,9 @@ def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
     for key, end in zip(keys, (128, 256, 512), strict=True):
         context.set_offload_key_position(key, end)
     other = ReqContext(req_id="next", prompt_tokens=8192)
-    next_key = make_offload_key(bytes([3]), 4)
-    other.set_offload_key_position(next_key, 128)
+    other_keys = [make_offload_key(bytes([i]), 4) for i in (4, 5)]
+    for key, end in zip(other_keys, (128, 256), strict=True):
+        other.set_offload_key_position(key, end)
 
     def completed():
         with manager.lock:
@@ -260,17 +261,11 @@ def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
             tier = manager.secondary_tiers[0]
             assert isinstance(tier, EicTierManager)
             assert tier._early_promotions is not None
-            # Hold a separate transport batch to fill the two lane admissions.
-            blocking = ReqContext(req_id="blocking", prompt_tokens=8192)
-            blocking.set_offload_key_position(keys[2], 128)
-            with manager.lock:
-                manager.on_new_request(blocking)
-                manager.lookup(keys[2], blocking)
-                manager.on_schedule_end(_SCHEDULE_END)
-            assert started[2].wait(2)
             with manager.lock:
                 manager.on_new_request(other)
-                assert manager.lookup(next_key, other) is LookupResult.RETRY
+                assert [manager.lookup(key, other) for key in other_keys] == [
+                    LookupResult.RETRY
+                ] * 2
                 manager.on_schedule_end(_SCHEDULE_END)
             _wait_for(lambda: not tier._early_promotions.empty())
             with manager.lock:
@@ -278,7 +273,7 @@ def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
                 assert not tier._early_promotions.empty()
         release.set()
         if saturate_queue:
-            assert started[3].wait(2)
+            assert started[4].wait(2) and started[5].wait(2)
         else:
             _wait_for(completed)
     finally:
