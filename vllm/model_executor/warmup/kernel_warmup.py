@@ -442,25 +442,42 @@ def _tune_sm120_inline_fp4_prefill_mxfp8(runner: "GPUModelRunner") -> None:
         rows = pcp_manager.get_profile_num_tokens(
             rows, runner.max_num_reqs, runner.decode_query_len
         )
-    # Shape bucketing can round a ragged tail up to the next 128 rows.
-    # Tune using FlashInfer's default serving-time buckets.
-    rows = (rows + 127) // 128 * 128
-    seen: set[tuple[int, int, torch.dtype]] = set()
-    for layer in runner.get_model().modules():
-        method = getattr(layer, "quant_method", None)
-        kernel = getattr(method, "kernel", None)
-        if not isinstance(kernel, FlashInferCutlassMxfp8LinearKernel):
-            continue
-        n, k = layer.weight.shape
-        dtype = layer.params_dtype
-        key = (n, k, dtype)
-        if key in seen:
-            continue
-        seen.add(key)
-        logger.info("Tuning SM120 FP4 Prefill MXFP8 GEMM M=%d N=%d K=%d", rows, n, k)
-        kernel.apply_weights(
-            layer, torch.zeros((rows, k), device=layer.weight.device, dtype=dtype)
-        )
+    targets = [(rows, runner.get_model().modules())]
+    speculator = getattr(runner, "speculator", None)
+    context_window = getattr(speculator, "context_window", None)
+    if pcp_manager is not None and context_window:
+        draft = getattr(speculator, "model", None)
+        projection = getattr(getattr(draft, "model", None), "fc", None)
+        if projection is not None:
+            # The bounded-context producer now combines only trailing rows.
+            # The draft projection is not part of the target model's modules.
+            draft_rows = min(
+                runner.scheduler_config.max_num_batched_tokens,
+                runner.max_num_reqs * context_window,
+            )
+            targets.append((draft_rows, iter((projection,))))
+
+    seen: set[tuple[int, int, int, torch.dtype]] = set()
+    for target_rows, layers in targets:
+        # FlashInfer can round ragged tails up to the next 128 rows.
+        rows = (target_rows + 127) // 128 * 128
+        for layer in layers:
+            method = getattr(layer, "quant_method", None)
+            kernel = getattr(method, "kernel", None)
+            if not isinstance(kernel, FlashInferCutlassMxfp8LinearKernel):
+                continue
+            n, k = layer.weight.shape
+            dtype = layer.params_dtype
+            key = (rows, n, k, dtype)
+            if key in seen:
+                continue
+            seen.add(key)
+            logger.info(
+                "Tuning SM120 FP4 Prefill MXFP8 GEMM M=%d N=%d K=%d", rows, n, k
+            )
+            kernel.apply_weights(
+                layer, torch.zeros((rows, k), device=layer.weight.device, dtype=dtype)
+            )
 
 
 def _autotune_cache_fingerprint(path: Path) -> tuple[str, int] | None:
