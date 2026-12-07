@@ -121,10 +121,13 @@ def test_v5_read_retries_transient_rows_in_the_same_registered_buffers():
 
 
 @pytest.fixture
-def fake_eic_transport(monkeypatch):
+def fake_eic_transport(monkeypatch, request):
     release = threading.Event()
     started = [threading.Event() for _ in range(4)]
-    status = SimpleNamespace(SUCCESS=0, PARTIAL_FAILED=1, KEY_NOT_EXIST=2, FAILED=3)
+    status = SimpleNamespace(
+        SUCCESS=0, PARTIAL_FAILED=1, KEY_NOT_EXIST=2, FAILED=3, TIMEOUT=4
+    )
+    fail_probe_once = getattr(request, "param", False)
 
     class Buffers(list):
         def append(self, address, length, registered):
@@ -144,6 +147,12 @@ def fake_eic_transport(monkeypatch):
             pass
 
         def mexist(self, keys, options):
+            nonlocal fail_probe_once
+            if fail_probe_once:
+                fail_probe_once = False
+                return status.FAILED, SimpleNamespace(
+                    status_codes=[status.TIMEOUT] + [status.SUCCESS] * (len(keys) - 1)
+                )
             return status.SUCCESS, SimpleNamespace(status_codes=[0] * len(keys))
 
         def mget(self, keys, options, buffers):
@@ -183,8 +192,10 @@ def fake_eic_transport(monkeypatch):
     return started, release
 
 
+@pytest.mark.parametrize("saturate_queue", [False, True])
+@pytest.mark.parametrize("fake_eic_transport", [False, True], indirect=True)
 def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
-    fake_eic_transport, monkeypatch, tmp_path
+    fake_eic_transport, monkeypatch, tmp_path, saturate_queue
 ):
     started, release = fake_eic_transport
     monkeypatch.setenv("EIC_EARLY_PROMOTE_MAX_PROMPT_TOKENS", "16384")
@@ -203,6 +214,7 @@ def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
         "atomic_page_publish": True,
         "canonical_replicated_pages": True,
         "read_lanes": 2,
+        "max_pending_reads": 2,
         "read_recompute_tokens_per_second": 1000,
     }
     config = make_offloading_config(
@@ -223,6 +235,9 @@ def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
     keys = [make_offload_key(bytes([i]), 4) for i in range(3)]
     for key, end in zip(keys, (128, 256, 512), strict=True):
         context.set_offload_key_position(key, end)
+    other = ReqContext(req_id="next", prompt_tokens=8192)
+    next_key = make_offload_key(bytes([3]), 4)
+    other.set_offload_key_position(next_key, 128)
 
     def completed():
         with manager.lock:
@@ -241,8 +256,31 @@ def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
             manager.on_schedule_end(_SCHEDULE_END)
         assert started[0].wait(2) and started[1].wait(2)
         assert not started[2].is_set()
+        if saturate_queue:
+            tier = manager.secondary_tiers[0]
+            assert isinstance(tier, EicTierManager)
+            assert tier._early_promotions is not None
+            # Hold a separate transport batch to fill the two lane admissions.
+            blocking = ReqContext(req_id="blocking", prompt_tokens=8192)
+            blocking.set_offload_key_position(keys[2], 128)
+            with manager.lock:
+                manager.on_new_request(blocking)
+                manager.lookup(keys[2], blocking)
+                manager.on_schedule_end(_SCHEDULE_END)
+            assert started[2].wait(2)
+            with manager.lock:
+                manager.on_new_request(other)
+                assert manager.lookup(next_key, other) is LookupResult.RETRY
+                manager.on_schedule_end(_SCHEDULE_END)
+            _wait_for(lambda: not tier._early_promotions.empty())
+            with manager.lock:
+                manager.poll_tiers()
+                assert not tier._early_promotions.empty()
         release.set()
-        _wait_for(completed)
+        if saturate_queue:
+            assert started[3].wait(2)
+        else:
+            _wait_for(completed)
     finally:
         release.set()
         manager.shutdown()

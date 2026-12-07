@@ -496,14 +496,14 @@ class TieringOffloadingManager(OffloadingManager):
                 self._background_stats_pending = True
 
     def _promote_ready_lookups(self, tier_idx: int, tier: SecondaryTierManager) -> None:
-        for context, keys in tier.take_ready_promotions():
+        pending = self._pending_load_submissions.get(tier_idx, {})
+        for context, keys in tier.take_ready_promotions(len(pending)):
             if (
                 self._promotions_held
                 or context.request_finished
                 or not context.load_tier_filter.allows(tier.medium, tier.locality)
             ):
                 continue
-            pending = self._pending_load_submissions.get(tier_idx, {})
             if context.req_id in pending or not tier.can_stage_promotion(len(pending)):
                 continue
             for key in keys:

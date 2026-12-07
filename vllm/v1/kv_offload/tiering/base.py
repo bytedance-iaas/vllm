@@ -244,7 +244,9 @@ class SecondaryTierManager(ABC):
         """Whether another job can be reserved before the next promotion flush."""
         return True
 
-    def take_ready_promotions(self) -> Iterable[tuple[ReqContext, list[OffloadKey]]]:
+    def take_ready_promotions(
+        self, staged_jobs: int
+    ) -> Iterable[tuple[ReqContext, list[OffloadKey]]]:
         """Return confirmed prefixes to promote during an off-thread poll."""
         return ()
 
