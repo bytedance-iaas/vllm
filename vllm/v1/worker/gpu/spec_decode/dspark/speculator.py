@@ -159,7 +159,7 @@ class DSparkSpeculator(DFlashSpeculator):
         # Rows of each request's trailing window (see _context_rows).
         self._context_row_pool = UvaBufferPool(self.max_num_tokens, torch.int64)
 
-    def _context_rows(self, input_batch: InputBatch) -> torch.Tensor | None:
+    def bounded_context_rows(self, input_batch: InputBatch) -> np.ndarray | None:
         """Target rows whose draft context KV can still be read, or None for all.
 
         With a sliding-window drafter, a request's context beyond its last
@@ -177,8 +177,11 @@ class DSparkSpeculator(DFlashSpeculator):
         # Kept row r of request i is window_start[i] + (r - kept_start[i]).
         window_start = query_start_loc[1:] - keep
         kept_start = np.cumsum(keep) - keep
-        rows = np.repeat(window_start - kept_start, keep) + np.arange(int(keep.sum()))
-        return self._context_row_pool.copy_to_uva(rows)
+        return np.repeat(window_start - kept_start, keep) + np.arange(int(keep.sum()))
+
+    def _context_rows(self, input_batch: InputBatch) -> torch.Tensor | None:
+        rows = self.bounded_context_rows(input_batch)
+        return None if rows is None else self._context_row_pool.copy_to_uva(rows)
 
     def _sample_logits(
         self,

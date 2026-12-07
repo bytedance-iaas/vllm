@@ -171,6 +171,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
     get_max_chunk_logits,
 )
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
@@ -2398,9 +2399,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch, grammar_output, num_spec_tokens
             )
             if not skip_restore:
+                sampling_rows = None
+                logprobs = self.prompt_logprobs_worker
+                if (
+                    self.vllm_config.is_dsv41_full_prefill_pcp_mooncake
+                    and type(self.speculator) is DSparkSpeculator
+                    and num_spec_tokens == 0
+                    and not input_batch.num_draft_tokens
+                    and input_batch.logits_indices.numel() == input_batch.num_reqs
+                    and self.batch_sharder is None
+                    and self.aux_output_connector is None
+                    and logprobs is not None
+                    and not np.any(
+                        logprobs.uses_prompt_logprobs[input_batch.idx_mapping_np]
+                    )
+                    and not any(
+                        req_id in logprobs.token_id_scores
+                        for req_id in input_batch.req_ids
+                    )
+                ):
+                    # With one logit per request, each sampled row is already
+                    # included in DSpark's trailing context window.
+                    sampling_rows = self.speculator.bounded_context_rows(input_batch)
                 hidden_states, aux_hidden_states, input_batch = (
                     self.pcp_manager.restore_for_sampling(
-                        hidden_states, aux_hidden_states
+                        hidden_states, aux_hidden_states, rows=sampling_rows
                     )
                 )
 

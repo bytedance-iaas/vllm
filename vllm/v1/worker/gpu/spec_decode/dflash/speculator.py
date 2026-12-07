@@ -398,6 +398,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         end: int,
         dummy_run: bool = False,
         rows: torch.Tensor | None = None,
+        context_hidden: torch.Tensor | None = None,
     ) -> None:
         if dummy_run:
             context_slots: torch.Tensor | list[torch.Tensor | None] | None = None
@@ -408,11 +409,13 @@ class DFlashSpeculator(DraftModelSpeculator):
             ]
         else:
             context_slots = self._context_slot_mappings[0][start:end]
-        context_hidden = self.hidden_states[start:end]
+        if context_hidden is None:
+            context_hidden = self.hidden_states[start:end]
+            if rows is not None:
+                context_hidden = context_hidden.index_select(0, rows)
         context_positions = self.context_positions[start:end]
         if rows is not None:
             assert start == 0
-            context_hidden = context_hidden.index_select(0, rows)
             context_positions = context_positions.index_select(0, rows)
             if isinstance(context_slots, list):
                 context_slots = [
@@ -580,10 +583,27 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
-            self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
-            )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run, context_rows)
+            if context_rows is None:
+                self._store_hidden_states(
+                    num_target_tokens, last_hidden_states, aux_hidden_states
+                )
+                self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            else:
+                if aux_hidden_states:
+                    compact = self.model.combine_hidden_states(
+                        torch.cat(
+                            [
+                                states.index_select(0, context_rows)
+                                for states in aux_hidden_states
+                            ],
+                            dim=-1,
+                        )
+                    )
+                else:
+                    compact = last_hidden_states.index_select(0, context_rows)
+                self._precompute_context_kv(
+                    0, num_target_tokens, rows=context_rows, context_hidden=compact
+                )
             return self.draft_tokens[:num_reqs]
 
         batch_sync, num_batch_tokens = (
