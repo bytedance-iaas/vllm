@@ -754,18 +754,6 @@ class TieringOffloadingManager(OffloadingManager):
             start_time = time.monotonic()
             result = tier.lookup(key, req_context)
             lookup_duration = time.monotonic() - start_time
-            if result is LookupResult.HIT:
-                self._metrics.on_lookup(
-                    req_context,
-                    key,
-                    labelvalues,
-                    result,
-                    lookup_duration,
-                )
-                promoted = self._initiate_promotion(i, key, req_context)
-                return LookupResult.MISS if not promoted else LookupResult.HIT_PENDING
-            if result is LookupResult.RETRY:
-                any_retry = True
             self._metrics.on_lookup(
                 req_context,
                 key,
@@ -773,6 +761,18 @@ class TieringOffloadingManager(OffloadingManager):
                 result,
                 lookup_duration,
             )
+            if result is LookupResult.HIT:
+                staged = self._pending_load_submissions.get(i, {})
+                if req_context.req_id not in staged and not tier.can_stage_promotion(
+                    len(staged)
+                ):
+                    # Retry the known hit without pinning Host slots while the
+                    # tier is busy. Existing jobs may take more pages.
+                    return LookupResult.RETRY
+                promoted = self._initiate_promotion(i, key, req_context)
+                return LookupResult.MISS if not promoted else LookupResult.HIT_PENDING
+            if result is LookupResult.RETRY:
+                any_retry = True
 
         if any_retry:
             return LookupResult.RETRY

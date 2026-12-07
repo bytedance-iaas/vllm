@@ -1437,6 +1437,12 @@ class EicTierManager(SecondaryTierManager):
             or (length is not None and length >= self._store_min_prompt_tokens)
         )
 
+    def can_stage_promotion(self, staged_jobs: int) -> bool:
+        if not self._direct_pages or not self._read_lane_count:
+            return True
+        # Active reads include retired jobs until their workers release the lane.
+        return self._pending_reads + staged_jobs < self._read_lane_count
+
     def _accepting_writes(self) -> bool:
         return (
             self._stalled_write is None
@@ -1575,7 +1581,15 @@ class EicTierManager(SecondaryTierManager):
 
     def _reject_job(self, job: TransferJob, reason: str) -> None:
         self._rejected.append((job, JobResult(job_id=job.job_id, success=False)))
-        if not job.is_promotion and self._write_receipts:
+        if job.is_promotion and self._read_receipts:
+            logger.info(
+                "EIC read epoch=%s job=%d request=%s stage=rejected reason=%s",
+                self._engine_id,
+                job.job_id,
+                job.req_context.req_id,
+                reason,
+            )
+        elif not job.is_promotion and self._write_receipts:
             logger.info(
                 "EIC write epoch=%s job=%d stage=rejected reason=%s at=%.6f",
                 self._engine_id,

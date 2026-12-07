@@ -1162,6 +1162,41 @@ class TestTieringOffloadingManager:
         assert set(jm_b.keys) == {chunks[2], chunks[3]}
         assert jm_b.req_context is ctx_b
 
+    def test_busy_secondary_defers_reservation_and_admits_after_flush(self):
+        class SingleLaneTier(ExampleSecondaryTierManager):
+            def can_stage_promotion(self, staged_jobs: int) -> bool:
+                return staged_jobs == 0
+
+        region = _mock_mmap_region(5)
+        primary = CPUPrimaryTierOffloadingManager(num_chunks=5, mmap_region=region)
+        tier = SingleLaneTier(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            primary_kv_view=region.create_kv_memoryview(),
+            tier_type="example",
+        )
+        manager = TieringOffloadingManager(primary_tier=primary, secondary_tiers=[tier])
+        req_a = ReqContext("a")
+        req_b = ReqContext("b")
+        a1, a2, b1 = to_keys(range(3))
+        tier.chunks.update(dict.fromkeys((a1, a2, b1), True))
+        try:
+            assert manager.lookup(a1, req_a) is LookupResult.HIT_PENDING
+            assert manager.lookup(a2, req_a) is LookupResult.HIT_PENDING
+            assert manager.lookup(b1, req_b) is LookupResult.RETRY
+            assert primary.lookup(b1, req_b) is LookupResult.MISS
+
+            step = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+            manager.on_schedule_end(step)
+            manager.on_schedule_end(step)
+            assert primary.lookup(a1, req_a) is LookupResult.HIT
+            assert primary.lookup(a2, req_a) is LookupResult.HIT
+            assert manager.lookup(b1, req_b) is LookupResult.HIT_PENDING
+            manager.on_schedule_end(step)
+            manager.on_schedule_end(step)
+            assert primary.lookup(b1, req_b) is LookupResult.HIT
+        finally:
+            manager.shutdown()
+
     def test_lookup_shared_chunk_no_duplicate_promotion(
         self, manager_setup, monkeypatch
     ):

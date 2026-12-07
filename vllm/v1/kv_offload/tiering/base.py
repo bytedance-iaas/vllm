@@ -237,6 +237,10 @@ class SecondaryTierManager(ABC):
         """Apply tier admission policy before budgeting or pinning a store."""
         return True
 
+    def can_stage_promotion(self, staged_jobs: int) -> bool:
+        """Whether another job can be reserved before the next promotion flush."""
+        return True
+
     def select_cascade_keys(
         self, ready_keys: Collection[OffloadKey], is_ready: Callable[[OffloadKey], bool]
     ) -> Collection[OffloadKey]:
