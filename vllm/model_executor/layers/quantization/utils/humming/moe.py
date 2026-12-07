@@ -11,6 +11,7 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 import vllm.model_executor.layers.quantization.utils.humming.schema as humming_schema
 from vllm import envs
 from vllm.config import get_current_vllm_config_or_none
+from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
     maybe_make_prepare_finalize,
@@ -242,17 +243,42 @@ def _use_local_mxfp8_dispatch(
     if not envs.VLLM_HUMMING_MXFP8_EP_PREQUANTIZE:
         return False
     runtime = get_current_vllm_config_or_none()
-    if runtime is None or not runtime.is_dsv41_full_prefill_pcp_mooncake:
+    if runtime is None:
         return False
     from vllm.utils.humming import InputQuantizationMode, dtypes
 
     moe_config = layer.moe_config
     parallel = moe_config.moe_parallel_config
+    is_pcp_prefill = (
+        parallel.pcp_size > 1 and runtime.is_dsv41_full_prefill_pcp_mooncake
+    )
+    pd = runtime.kv_transfer_config
+    mooncake = pd.get_unique_connector_config("MooncakeConnector") if pd else None
+    topology = runtime.parallel_config
+    breakable_prefill = (
+        envs.VLLM_USE_BREAKABLE_CUDAGRAPH
+        and runtime.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+    )
+    is_dp_prefill = (
+        parallel.dp_size == 8
+        and parallel.pcp_size == 1
+        and topology.tensor_parallel_size == topology.pipeline_parallel_size == 1
+        and topology.decode_context_parallel_size == 1
+        and runtime.model_config is not None
+        and runtime.model_config.architecture == "DeepseekV41ForCausalLM"
+        and (runtime.model_config.enforce_eager or breakable_prefill)
+        and mooncake is not None
+        and mooncake.kv_role == "kv_producer"
+        and mooncake.kv_buffer_device == "cuda"
+        and mooncake.get_from_extra_config("mooncake_protocol", "tcp") == "rdma"
+        and not mooncake.dsv41_encoder_only_prefill
+    )
+    if not (is_pcp_prefill or is_dp_prefill):
+        return False
     w1 = config.w1_humming_config
     mode = w1.input_quant_mode
-    return (
+    enabled = (
         current_platform.is_device_capability_family(120)
-        and parallel.pcp_size > 1
         and parallel.use_ep
         and parallel.use_ag_rs_all2all_kernels
         and not parallel.enable_eplb
@@ -268,6 +294,13 @@ def _use_local_mxfp8_dispatch(
         and config.w1_input_scale_2 is None
         and get_humming_moe_gemm_type(moe_config) == "grouped_contiguous"
     )
+    if enabled and is_dp_prefill:
+        logger.info_once(
+            "DP8 Prefill MXFP8: %d activation and %d scale bytes per row",
+            moe_config.hidden_dim,
+            moe_config.hidden_dim // 32,
+        )
+    return enabled
 
 
 def select_humming_moe_experts(

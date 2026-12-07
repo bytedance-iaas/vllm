@@ -121,7 +121,15 @@ class _EicLookup(AsyncLookupManager):
                 return [False] * len(keys)
             # The worker owns the probe budget. The resulting hits remain
             # usable when the scheduler observes them after a model step.
-            return tier.exists(keys, time.monotonic() + budget)
+            hits = tier.exists(keys, time.monotonic() + budget)
+            if tier._allow_dp_schedule_wait and tier._read_receipts:
+                logger.info(
+                    "EIC lookup request=%s keys=%d hits=%d",
+                    req_context.req_id,
+                    len(keys),
+                    sum(hits),
+                )
+            return hits
         return tier.exists(keys)
 
 
@@ -393,6 +401,12 @@ class EicTierManager(SecondaryTierManager):
         self._read_lane_count = read_lanes
         self._observed_read_rate = float(_READ_BYTES_PER_SECOND)
         self._read_ema_initialized = False
+        self._allow_dp_schedule_wait = (
+            self._direct_pages
+            and self._ranks == 1
+            and config.parallel.data_parallel_size > 1
+            and read_recompute_tokens_per_second > 0
+        )
         self._resources = ExitStack()
         self._resources.callback(self._data.release)
         option = sdk.InitOption()
@@ -1389,9 +1403,10 @@ class EicTierManager(SecondaryTierManager):
             - native_h2d
             - rebuild
         )
-        rounded = math.ceil(io * 25) / 20
         hard_limit = self._read_timeout_ms / 1000 if self._read_timeout_ms else 60.0
-        bounded = min(rounded, economic, hard_limit)
+        bounded = min(economic, hard_limit)
+        if not self._allow_dp_schedule_wait:
+            bounded = min(bounded, math.ceil(io * 25) / 20)
         return bounded if bounded >= io else 0.0
 
     def _fixed_read_deadline(self, req_context: ReqContext) -> float | None:
@@ -1529,7 +1544,7 @@ class EicTierManager(SecondaryTierManager):
                     job.req_context.req_id,
                     job.job_id,
                 )
-                self._reject_job(job, "read_deadline")
+                self._reject_job(job, "read_deadline", promotion_skipped=True)
                 return
             deadline = time.monotonic() + budget
         elif load:
@@ -1579,8 +1594,13 @@ class EicTierManager(SecondaryTierManager):
                 time.monotonic(),
             )
 
-    def _reject_job(self, job: TransferJob, reason: str) -> None:
-        self._rejected.append((job, JobResult(job_id=job.job_id, success=False)))
+    def _reject_job(
+        self, job: TransferJob, reason: str, *, promotion_skipped: bool = False
+    ) -> None:
+        result = JobResult(
+            job_id=job.job_id, success=False, promotion_skipped=promotion_skipped
+        )
+        self._rejected.append((job, result))
         if job.is_promotion and self._read_receipts:
             logger.info(
                 "EIC read epoch=%s job=%d request=%s stage=rejected reason=%s",
