@@ -280,6 +280,25 @@ def test_tiering_metrics_tracker_records_promotion_latency_histogram(monkeypatch
     tracker.assert_idle()
 
 
+def test_promotion_skipped_by_policy_is_not_counted_as_failed():
+    tracker = TieringMetricsTracker(
+        tier_types=["fs"], num_primary_chunks=1, primary_chunk_size=16
+    )
+    job = JobMetadata(TransferJob(0, to_keys([0]), np.array([0]), True, _CTX), 0)
+    tracker.on_job_registered(job)
+    tracker.on_job_finished(job, JobResult(0, False, promotion_skipped=True))
+    tracker.assert_idle()
+
+    stats = tracker.take_stats()
+    assert stats is not None
+    values = stats.data["data"]
+    assert TieringOffloadingMetrics.PROMOTION_JOB_FAILURES not in values
+    assert TieringOffloadingMetrics.READ_BYTES not in values
+    assert set(values[TieringOffloadingMetrics.PROMOTION_LATENCY]) == {
+        ("1:fs", "skipped")
+    }
+
+
 def test_tiering_metrics_tracker_records_promotion_latency_without_transfer_time():
     """A completion carrying no transfer_time still records a latency sample."""
     tracker = TieringMetricsTracker(

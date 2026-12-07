@@ -103,6 +103,9 @@ class JobResult:
     # I/O can no longer touch those chunks; the manager applies the release on
     # its own polling path.
     deferred_release: threading.Event | None = None
+    # A policy may skip a promotion before submitting I/O. Skipped jobs must
+    # report success=False so the manager releases their unfilled chunks.
+    promotion_skipped: bool = False
 
 
 class ParentManager(ABC):

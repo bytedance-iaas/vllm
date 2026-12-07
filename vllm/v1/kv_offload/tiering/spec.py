@@ -275,7 +275,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     "attempts, measured from job creation until the tiering "
                     "manager observes completion so that tier queueing is "
                     "included, labeled by tier and result, in seconds. Includes "
-                    "failed attempts."
+                    "failed and skipped attempts."
                 ),
                 labelnames=(TIER_LABEL, "result"),
                 buckets=(

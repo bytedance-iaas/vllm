@@ -227,6 +227,10 @@ class TieringMetricsTracker:
         transfer_job = job_metadata.transfer_job
         labelvalues = self.tier_label(job_metadata.tier_idx)
         completed_key_count = len(transfer_job.keys)
+        if completed_job.promotion_skipped:
+            assert transfer_job.is_promotion and not completed_job.success
+            assert not completed_job.successful_keys
+            return
         if not completed_job.success:
             failure_metric = (
                 TieringOffloadingMetrics.PROMOTION_JOB_FAILURES
@@ -263,14 +267,18 @@ class TieringMetricsTracker:
 
         This is broader than the tier-reported `JobResult.transfer_time`, which
         covers only the active data movement, and so includes tier queueing.
-        Failed promotions are observed too; PROMOTION_JOB_FAILURES counts them.
+        Include both failed and skipped promotions in their own outcomes.
         """
+        if result.promotion_skipped:
+            outcome = "skipped"
+        else:
+            outcome = "success" if result.success else "failure"
         self._stats.observe_histogram(
             TieringOffloadingMetrics.PROMOTION_LATENCY,
             time.monotonic() - job_metadata.transfer_job.submit_time,
             (
                 *self.tier_label(job_metadata.tier_idx),
-                "success" if result.success else "failure",
+                outcome,
             ),
         )
 
