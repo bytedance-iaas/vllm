@@ -606,8 +606,8 @@ class VllmConfig:
         )
 
     @property
-    def is_dsv41_full_prefill_pcp_mooncake(self) -> bool:
-        """The replicated PCP producer profile with fixed DSpark KV."""
+    def is_dsv41_full_prefill_mooncake(self) -> bool:
+        """Full DeepSeek V4.1 producers with fixed DSpark KV on Mooncake."""
         model = self.model_config
         kv = self.kv_transfer_config
         if kv is not None:
@@ -617,7 +617,6 @@ class VllmConfig:
         return bool(
             model is not None
             and model.architecture == "DeepseekV41ForCausalLM"
-            and model.enforce_eager
             and kv is not None
             and kv.kv_role == "kv_producer"
             and kv.kv_buffer_device == "cuda"
@@ -629,14 +628,25 @@ class VllmConfig:
             and not spec.enable_adaptive_verification
             and parallel.tensor_parallel_size == 1
             and parallel.pipeline_parallel_size == 1
-            and parallel.prefill_context_parallel_size == 8
             and parallel.decode_context_parallel_size == 1
-            and parallel.data_parallel_size == 1
             and parallel.enable_expert_parallel
             and parallel.all2all_backend == "allgather_reducescatter"
             and self.cache_config.swa_bounded_replay
             and not self.scheduler_config.async_scheduling
             and self.use_v2_model_runner
+        )
+
+    @property
+    def is_dsv41_full_prefill_pcp_mooncake(self) -> bool:
+        """The replicated PCP producer profile with fixed DSpark KV."""
+        parallel = self.parallel_config
+        model = self.model_config
+        return (
+            model is not None
+            and model.enforce_eager
+            and parallel.prefill_context_parallel_size == 8
+            and parallel.data_parallel_size == 1
+            and self.is_dsv41_full_prefill_mooncake
         )
 
     @property

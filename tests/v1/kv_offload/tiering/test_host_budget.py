@@ -7,7 +7,7 @@ from multiprocessing.connection import Connection
 
 import pytest
 
-from vllm.v1.kv_offload.tiering.host_budget import HostByteBudget
+from vllm.v1.kv_offload.tiering.host_budget import HostByteBudget, RankByteBudget
 
 
 def _reserve_then_exit(root: str, ready: Connection) -> None:
@@ -59,3 +59,20 @@ def test_shared_budget_rejects_a_different_capacity(tmp_path):
     with pytest.raises(ValueError, match="capacity cannot change"):
         HostByteBudget("shared", 101, tmp_path)
     budget.close()
+
+
+def test_rank_budget_releases_each_lease_once_and_fences_shutdown():
+    budget = RankByteBudget(100)
+    first = budget.reserve(60)
+    second = budget.reserve(40)
+    assert first is not None and second is not None
+    assert budget.reserve(1) is None
+
+    first.release()
+    first.release()
+    assert budget.reserve(61) is None
+    assert budget.reserve(60) is not None
+
+    budget.close()
+    second.release()
+    assert budget.reserve(1) is None

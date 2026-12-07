@@ -163,6 +163,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     requires_aux_hidden_states,
     set_eagle3_aux_hidden_state_layers,
@@ -171,7 +172,6 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
     get_max_chunk_logits,
 )
-from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
@@ -202,12 +202,18 @@ logger = init_logger(__name__)
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
-        self.skip_pcp_intermediate_sampler = (
+        skip_pcp_intermediate_sampler = (
             vllm_config.is_dsv41_full_prefill_pcp_mooncake
             and os.getenv("DSV41_PCP_SKIP_INTERMEDIATE_SAMPLER") == "1"
         )
+        self.skip_intermediate_prefill_sampler = skip_pcp_intermediate_sampler or (
+            vllm_config.parallel_config.data_parallel_size == 8
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and vllm_config.is_dsv41_full_prefill_mooncake
+            and os.getenv("DSV41_DP_SKIP_INTERMEDIATE_SAMPLER") == "1"
+        )
         self.skip_pcp_intermediate_restore = (
-            self.skip_pcp_intermediate_sampler
+            skip_pcp_intermediate_sampler
             and os.getenv("DSV41_PCP_SKIP_INTERMEDIATE_RESTORE") == "1"
         )
         self.model_config = vllm_config.model_config
@@ -866,6 +872,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         is_profile: bool = False,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
+        idle_dp_rank: bool = False,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if skip_attn and not is_profile:
@@ -917,6 +924,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         dummy_scheduler_output = SchedulerOutput.make_empty()
         dummy_scheduler_output.total_num_scheduled_tokens = num_tokens
         dummy_scheduler_output.num_scheduled_tokens = num_scheduled_tokens
+        # An idle DSpark rank has no request that needs a draft. Keep startup
+        # profiling and warmup voting for the full draft path.
+        dummy_scheduler_output.skip_drafts = idle_dp_rank and isinstance(
+            self.speculator, DSparkSpeculator
+        )
 
         # Disable any use of KVConnector for dummy runs.
         self.kv_connector.set_disabled(True)
@@ -1036,6 +1048,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     skip_attn_for_dummy_run=skip_attn,
                     mm_inputs=mm_inputs,
                     is_profile=is_profile,
+                    num_speculative_tokens=(
+                        0
+                        if dp_sync_state is not None and dp_sync_state.skip_drafts
+                        else None
+                    ),
                 )
             self.step_timing.drafter_end()
 
@@ -1689,12 +1706,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return block_tables, slot_mappings
 
-    def _can_skip_pcp_intermediate_sampler(
+    def _can_skip_intermediate_prefill_sampler(
         self, batch: InputBatch, grammar: GrammarOutput | None
     ) -> bool:
         if (
-            not self.skip_pcp_intermediate_sampler
-            or self.pcp_manager is None
+            not self.skip_intermediate_prefill_sampler
             or self.pp_handler is not None
             or self.batch_sharder is not None
             or self.aux_output_connector is not None
@@ -1745,7 +1761,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if not self.skip_pcp_intermediate_restore or num_spec_tokens:
             return False
         window = getattr(self.speculator, "context_window", None)
-        if window is None or not self._can_skip_pcp_intermediate_sampler(
+        if window is None or not self._can_skip_intermediate_prefill_sampler(
             batch, grammar
         ):
             return False
@@ -2427,7 +2443,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 )
 
-        if skip_restore or self._can_skip_pcp_intermediate_sampler(
+        if skip_restore or self._can_skip_intermediate_prefill_sampler(
             input_batch, grammar_output
         ):
             # Neither target sampler output nor rejection state is consumed
@@ -2441,8 +2457,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampler_output = SamplerOutput(
                 empty_ids, None, None, num_sampled, num_rejected
             )
-            assert self.pcp_manager is not None
-            if self.pcp_manager.pcp_rank == 0:
+            if self.pcp_manager is None:
+                logger.info_once("DP intermediate prefill sampler skipped.")
+            elif self.pcp_manager.pcp_rank == 0:
                 if skip_restore:
                     logger.info(
                         "PCP intermediate restore and DSpark skipped "

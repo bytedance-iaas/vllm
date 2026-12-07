@@ -7,8 +7,54 @@ import errno
 import fcntl
 import hashlib
 import os
+import threading
 import uuid
 from pathlib import Path
+
+
+class RankByteLease:
+    __slots__ = ("_budget", "nbytes")
+
+    def __init__(self, budget: "RankByteBudget", nbytes: int) -> None:
+        self._budget = budget
+        self.nbytes = nbytes
+
+    def release(self) -> None:
+        self._budget.release(self)
+
+
+class RankByteBudget:
+    """A fixed share of a host transfer limit for one engine process."""
+
+    def __init__(self, capacity_bytes: int) -> None:
+        if capacity_bytes <= 0:
+            raise ValueError("Rank byte budget must be positive")
+        self.capacity_bytes = capacity_bytes
+        self._lock = threading.Lock()
+        self._remaining = capacity_bytes
+        self._leases: set[RankByteLease] = set()
+        self._closed = False
+
+    def reserve(self, nbytes: int) -> RankByteLease | None:
+        with self._lock:
+            if self._closed or not 0 < nbytes <= self._remaining:
+                return None
+            lease = RankByteLease(self, nbytes)
+            self._leases.add(lease)
+            self._remaining -= nbytes
+            return lease
+
+    def release(self, lease: RankByteLease) -> None:
+        with self._lock:
+            if lease in self._leases:
+                self._leases.remove(lease)
+                self._remaining += lease.nbytes
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._leases.clear()
+            self._remaining = self.capacity_bytes
 
 
 class HostByteLease:

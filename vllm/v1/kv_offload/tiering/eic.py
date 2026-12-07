@@ -46,7 +46,12 @@ from vllm.v1.kv_offload.tiering.base import (
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.eic_page import EicPageChunks, EicPageLayout
-from vllm.v1.kv_offload.tiering.host_budget import HostByteBudget, HostByteLease
+from vllm.v1.kv_offload.tiering.host_budget import (
+    HostByteBudget,
+    HostByteLease,
+    RankByteBudget,
+    RankByteLease,
+)
 
 logger = init_logger(__name__)
 
@@ -193,6 +198,7 @@ class EicTierManager(SecondaryTierManager):
         checksum_mode: str = "none",
         lookup_batch_keys: int = 1024,
         max_pending_reads: int | None = None,
+        rank_local_host_budget: bool = False,
     ) -> None:
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
@@ -220,6 +226,13 @@ class EicTierManager(SecondaryTierManager):
             raise ValueError("EIC minimum prompt lengths must be non-negative")
         if host_byte_budget_bytes < 0:
             raise ValueError("EIC host byte budget must be non-negative")
+        if rank_local_host_budget and (
+            not direct_pages
+            or offloading_spec.config.parallel.data_parallel_size <= 1
+            or not host_byte_budget_bytes
+            or host_byte_budget_name
+        ):
+            raise ValueError("A rank-local byte budget requires DP and EIC v5")
         if not 0 <= read_lanes <= max_lanes:
             raise ValueError(f"EIC read_lanes must be between 0 and {max_lanes}")
         if max_pending_reads is not None and not (
@@ -394,14 +407,14 @@ class EicTierManager(SecondaryTierManager):
             )
             digest = hashlib.sha256(json.dumps(direct_format).encode()).hexdigest()
             self._prefix = f"v5:{domain}:{digest}:"
-        self._host_budget = (
-            HostByteBudget(
+        self._host_budget: HostByteBudget | RankByteBudget | None = None
+        if rank_local_host_budget:
+            self._host_budget = RankByteBudget(host_byte_budget_bytes)
+        elif host_byte_budget_bytes:
+            self._host_budget = HostByteBudget(
                 host_byte_budget_name or domain,
                 host_byte_budget_bytes,
             )
-            if host_byte_budget_bytes
-            else None
-        )
         self._data = primary_kv_view.cast("B")
         self._batch_chunks = batch_chunks
         self._lookup_batch_keys = lookup_batch_keys if direct_pages else batch_chunks
@@ -513,7 +526,7 @@ class EicTierManager(SecondaryTierManager):
         # worker can no longer touch them.
         self._retired_reads: dict[int, tuple[Future[JobResult], threading.Event]] = {}
         self._read_progress: dict[int, _EicReadProgress] = {}
-        self._budget_leases: dict[int, HostByteLease] = {}
+        self._budget_leases: dict[int, HostByteLease | RankByteLease] = {}
         self._rejected: list[tuple[TransferJob, JobResult]] = []
         self._pending_reads = 0
         self._read_deadlines: dict[str, float] = {}
