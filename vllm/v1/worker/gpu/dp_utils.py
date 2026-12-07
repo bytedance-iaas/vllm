@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, replace
 
 import torch
@@ -9,12 +10,15 @@ import torch
 from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import get_dp_group
+from vllm.logger import init_logger
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
 )
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
+
+logger = init_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -160,6 +164,17 @@ def sync_cudagraph_and_dp_padding(
             )
 
     synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min()))
+    if dp_rank == 0 and any_prefill and os.getenv("DSV41_DP_STEP_RECEIPTS") == "1":
+        # Use the already-reduced Prefill votes: a dummy can carry token rows
+        # for collectives but did not schedule a real Prefill request.
+        logger.info(
+            "DP Prefill step active=%d/%d rows=%s graph=%s skip_drafts=%s",
+            int(tensor[7].sum()),
+            dp_size,
+            num_tokens_across_dp.tolist(),
+            synced_cg_mode.name,
+            skip_drafts,
+        )
 
     # If any rank wants to run eager, all ranks run eager
     if synced_cg_mode == CUDAGraphMode.NONE:
