@@ -84,7 +84,9 @@ def _try_paged_fp4_candidate_consumer(
     page_stride = kv_cache.stride(0)
     query_boundaries = chunk.flashinfer_cu_seqlens_q
     if (
-        rows == 0
+        # Bound both the candidate workspace and the cost of a failed attempt.
+        # Full long-context PCP slices can exceed a thousand query rows.
+        not 0 < rows <= 512
         or heads not in (32, 64)
         or width != 64
         or weights.dtype != torch.float32
@@ -778,10 +780,18 @@ def sparse_attn_indexer(
             and current_platform.is_device_capability_family(120)
         ):
             assert q_scale is not None
-            all_consumed = True
-            for chunk in prefill_chunks:
+            ragged_chunks = []
+            for index, chunk in enumerate(prefill_chunks):
+                next_needs_gather = (
+                    index + 1 < len(prefill_chunks)
+                    and prefill_chunks[index + 1].skip_kv_gather
+                )
+                if chunk.skip_kv_gather or next_needs_gather:
+                    # Keep both ends of a shared gather on the original path.
+                    ragged_chunks.append(chunk)
+                    continue
                 rows = slice(chunk.token_start, chunk.token_end)
-                if not _try_paged_fp4_candidate_consumer(
+                if _try_paged_fp4_candidate_consumer(
                     chunk,
                     q_quant[rows],
                     q_scale[rows],
@@ -790,17 +800,12 @@ def sparse_attn_indexer(
                     candidate_blocks[rows],
                     topk_indices_buffer[rows, :topk_tokens],
                 ):
-                    all_consumed = False
-                    break
-            if all_consumed:
-                logger.info_once("Using paged MXFP4 candidate consumption in Prefill")
-                prefill_chunks = []
-            else:
-                # Keep original gather dependencies for continuation chunks.
-                for chunk in prefill_chunks:
-                    topk_indices_buffer[
-                        chunk.token_start : chunk.token_end, :topk_tokens
-                    ].fill_(-1)
+                    logger.info_once(
+                        "Using paged MXFP4 candidate consumption in Prefill"
+                    )
+                else:
+                    ragged_chunks.append(chunk)
+            prefill_chunks = ragged_chunks
 
         # Get the full shared workspace buffers once (will allocate on first use).
         # Layout switches between FP8 (head_dim bytes + 4-byte fp32 scale) and
