@@ -55,6 +55,7 @@ _COMMIT_BYTES = 2 * _CHECKSUM_BYTES
 _READ_BYTES_PER_SECOND = 900_000_000
 _H2D_BYTES_PER_SECOND = 40_000_000_000
 _READ_SETUP_SECONDS = 0.10
+_SINGLE_V5_READ_WINDOW_SETUP_SECONDS = 0.01
 _BOUNDED_REPLAY_TOKENS = 134
 _WRITE_COOLDOWN_SECONDS = 1.0
 
@@ -1403,7 +1404,12 @@ class EicTierManager(SecondaryTierManager):
             if self._direct_pages
             else 0
         )
-        io = _READ_SETUP_SECONDS + transfer_bytes / rate_bytes * (1.0 + queued)
+        setup = _READ_SETUP_SECONDS
+        if self._direct_pages and n_pages <= self._batch_chunks * self._read_lane_count:
+            # A v5 window fits in one round of already registered SDK buffers.
+            # Keep the larger allowance for reads that need additional rounds.
+            setup = _SINGLE_V5_READ_WINDOW_SETUP_SECONDS
+        io = setup + transfer_bytes / rate_bytes * (1.0 + queued)
         native_h2d = (
             n_pages * self._bytes_per_rank * self._ranks / _H2D_BYTES_PER_SECOND
         )

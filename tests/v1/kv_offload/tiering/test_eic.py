@@ -141,9 +141,23 @@ def test_eic_promotions_reap_between_steps(fake_eic_transport, tmp_path, queue_d
             manager.on_schedule_end(_SCHEDULE_END)
         return all(result is LookupResult.HIT_PENDING for result in results)
 
-    def no_pending_work():
+    if queue_depth:
+        expected = [
+            LookupResult.MISS,
+            LookupResult.HIT,
+            LookupResult.HIT,
+            LookupResult.MISS,
+        ]
+    else:
+        expected = [LookupResult.HIT]
+
+    def completions_ready():
         with manager.lock:
-            return not manager.has_pending_work()
+            actual = [manager.primary_tier.lookup(key, ctx) for key, ctx in requests]
+            return (
+                actual == expected
+                and manager.primary_tier.num_deferred_release_chunks == 0
+            )
 
     try:
         with manager.lock:
@@ -172,20 +186,13 @@ def test_eic_promotions_reap_between_steps(fake_eic_transport, tmp_path, queue_d
 
         release.set()
         # No scheduler step is run after releasing the transport.
-        _wait_for(no_pending_work)
+        _wait_for(completions_ready)
         with manager.lock:
-            actual = [manager.primary_tier.lookup(key, ctx) for key, ctx in requests]
-            assert manager.primary_tier.num_deferred_release_chunks == 0
+            assert manager.has_pending_work()
+            assert manager.get_stats() is not None
+            assert not manager.has_pending_work()
         if queue_depth:
-            assert actual == [
-                LookupResult.MISS,
-                LookupResult.HIT,
-                LookupResult.HIT,
-                LookupResult.MISS,
-            ]
             assert not started[3].is_set()
-        else:
-            assert actual == [LookupResult.HIT]
     finally:
         release.set()
         manager.shutdown()
