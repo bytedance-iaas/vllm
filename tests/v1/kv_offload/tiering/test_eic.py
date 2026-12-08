@@ -192,6 +192,55 @@ def fake_eic_transport(monkeypatch, request):
     return started, release
 
 
+@pytest.mark.parametrize("timeout_ms, expected", [(0, 0.10), (70, 0.07)])
+def test_pcp_single_batch_read_allows_retry_within_economic_budget(
+    fake_eic_transport, tmp_path, timeout_ms, expected
+):
+    options = {
+        "type": "eic",
+        "endpoint": "localhost:1",
+        "instance": "test",
+        "namespace": "",
+        "domain": "test",
+        "model_digest": "a" * 64,
+        "layout_digest": "b" * 64,
+        "flags_file": str(tmp_path / "client.flags"),
+        "log_dir": str(tmp_path),
+        "ttl_seconds": 1,
+        "protocol_version": "v5",
+        "atomic_page_publish": True,
+        "canonical_replicated_pages": True,
+        "batch_chunks": 64,
+        "read_timeout_ms": timeout_ms,
+        "read_recompute_tokens_per_second": 44_512,
+    }
+    config = replace(
+        make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            engine_id=tmp_path.name,
+            tokens_per_hash=128,
+            groups=(OffloadingGroupConfig(128, ("layer",), 4),),
+            world_size=8,
+            tp_size=1,
+            pcp_size=8,
+            extra_config={"secondary_tiers": [options]},
+        ),
+        packed_group_byte_ranges=((4, ((0, 8),)),),
+        packed_pcp_replicated_groups=(4,),
+    )
+    manager = TieringOffloadingSpec(config).get_manager()
+    try:
+        tier = manager.secondary_tiers[0]
+        assert isinstance(tier, EicTierManager)
+        assert tier._read_budget_seconds(57, 57 * 128, 57 * 113_920) == expected
+        assert tier._read_budget_seconds(1, 128, 113_920) == 0
+        assert tier._read_budget_seconds(115, 115 * 128, 115 * 113_920) == (
+            0 if timeout_ms else 0.15
+        )
+    finally:
+        manager.shutdown()
+
+
 @pytest.mark.parametrize("saturate_queue", [False, True])
 @pytest.mark.parametrize("fake_eic_transport", [False, True], indirect=True)
 def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(

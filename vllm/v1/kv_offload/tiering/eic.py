@@ -62,6 +62,7 @@ _READ_BYTES_PER_SECOND = 900_000_000
 _H2D_BYTES_PER_SECOND = 40_000_000_000
 _READ_SETUP_SECONDS = 0.10
 _SINGLE_V5_READ_WINDOW_SETUP_SECONDS = 0.01
+_PCP_SINGLE_BATCH_READ_SLACK_SECONDS = 0.05
 _BOUNDED_REPLAY_TOKENS = 134
 _WRITE_COOLDOWN_SECONDS = 1.0
 
@@ -1567,7 +1568,8 @@ class EicTierManager(SecondaryTierManager):
             else 0
         )
         setup = _READ_SETUP_SECONDS
-        if self._direct_pages and n_pages <= self._batch_chunks:
+        single_batch = self._direct_pages and n_pages <= self._batch_chunks
+        if single_batch:
             # One batch fits in this job's lane. Other lanes are only loaned
             # opportunistically, so a multi-batch job must budget serial I/O.
             setup = _SINGLE_V5_READ_WINDOW_SETUP_SECONDS
@@ -1586,7 +1588,11 @@ class EicTierManager(SecondaryTierManager):
         hard_limit = self._read_timeout_ms / 1000 if self._read_timeout_ms else 60.0
         bounded = min(economic, hard_limit)
         if not self._allow_dp_schedule_wait:
-            bounded = min(bounded, math.ceil(io * 25) / 20)
+            transport_limit = math.ceil(io * 25) / 20
+            if single_batch and self._ranks > 1:
+                # Leave room for a transient retry within the recompute bound.
+                transport_limit += _PCP_SINGLE_BATCH_READ_SLACK_SECONDS
+            bounded = min(bounded, transport_limit)
         return bounded if bounded >= io else 0.0
 
     def _fixed_read_deadline(self, req_context: ReqContext) -> float | None:
