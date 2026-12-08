@@ -1507,10 +1507,10 @@ class MooncakeConnectorWorker:
         )
         if type(self._collect_pcp_send) is not bool or (
             self._collect_pcp_send
-            and not vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            and not vllm_config.is_dsv41_full_prefill_mooncake
         ):
             raise ValueError(
-                "Sender telemetry is only supported for the Full-Prefill PCP8 arm"
+                "Sender telemetry requires Full-Prefill DeepSeek V4.1 Mooncake"
             )
         self._sender_slot_waiters = 0
         self.is_kv_producer: bool = kv_transfer_config.kv_role == "kv_producer"
