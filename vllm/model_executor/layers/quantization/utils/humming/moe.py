@@ -287,7 +287,8 @@ def _use_local_mx_dispatch(
             parallel.use_ag_rs_all2all_kernels
             or (is_pcp_prefill and parallel.use_deepep_v2_kernels)
         )
-        and not parallel.enable_eplb
+        # The PCP8 router supplies physical expert IDs before packing.
+        and (not parallel.enable_eplb or is_pcp_prefill)
         and moe_config.in_dtype == torch.bfloat16
         and moe_config.hidden_dim % 128 == 0
         and w1.a_dtype in (dtypes.float8e4m3, dtypes.float4e2m1)
