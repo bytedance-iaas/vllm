@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import ParallelConfig
+from vllm.config import EPLBConfig, ParallelConfig
+from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.worker.gpu import model_runner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -87,6 +88,45 @@ def test_dspark_parallel_config_eplb_by_model_type(
         assert draft_config.eplb_config is target_config.eplb_config
     else:
         assert draft_config.eplb_config is not target_config.eplb_config
+
+
+@pytest.mark.parametrize("num_redundant_experts", [0, 16])
+def test_dspark_speculator_copies_pcp_eplb_config(monkeypatch, num_redundant_experts):
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    target_parallel = ParallelConfig(
+        prefill_context_parallel_size=8,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(num_redundant_experts=num_redundant_experts),
+        distributed_executor_backend="mp",
+    )
+    target_config = SimpleNamespace(
+        parallel_config=target_parallel,
+        engram_config=None,
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(use_mla=True),
+            use_dspark=lambda: True,
+        ),
+    )
+
+    class CapturedConfig(Exception):
+        pass
+
+    def capture_init(self, config, device):
+        raise CapturedConfig(config)
+
+    monkeypatch.setattr(DraftModelSpeculator, "__init__", capture_init)
+    with pytest.raises(CapturedConfig) as captured:
+        DFlashSpeculator(target_config, device=None)
+
+    draft_parallel = captured.value.args[0].parallel_config
+    assert draft_parallel.prefill_context_parallel_size == 1
+    assert not draft_parallel.enable_eplb
+    assert draft_parallel.eplb_config.num_redundant_experts == 0
+    assert target_config.parallel_config is target_parallel
+    assert target_parallel.prefill_context_parallel_size == 8
+    assert target_parallel.enable_eplb
+    assert target_parallel.eplb_config.num_redundant_experts == num_redundant_experts
 
 
 @pytest.mark.parametrize("pcp_size", [1, 4])

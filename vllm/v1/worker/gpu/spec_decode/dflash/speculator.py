@@ -43,6 +43,18 @@ class DFlashSpeculator(DraftModelSpeculator):
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
         vllm_config = copy.copy(vllm_config)
+        enable_eplb = parallel_config.enable_eplb
+        eplb_config = parallel_config.eplb_config
+        if (
+            enable_eplb
+            and parallel_config.tensor_parallel_size == 1
+            and parallel_config.data_parallel_size == 1
+            and speculative_config.use_dspark()
+        ):
+            # The replicated draft's attention view cannot inherit PCP-only EPLB.
+            # Its MoE loader still applies the draft policy on the target EP group.
+            enable_eplb = False
+            eplb_config = replace(eplb_config, num_redundant_experts=0)
         vllm_config.parallel_config = replace(
             parallel_config,
             prefill_context_parallel_size=1,
@@ -51,6 +63,8 @@ class DFlashSpeculator(DraftModelSpeculator):
                 if speculative_config.draft_model_config.use_mla
                 else 1
             ),
+            enable_eplb=enable_eplb,
+            eplb_config=eplb_config,
         )
         if vllm_config.engram_config and vllm_config.engram_config.pcp_shared_memory:
             # Replicated drafts disable PCP; preserve the target's storage config.
