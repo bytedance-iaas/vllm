@@ -354,7 +354,9 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             recv_topk_idx = torch.empty(
                 (rows, 1), dtype=torch.int64, device=expert_x.device
             )
-            offsets = psum_recv_per_expert.new_empty(local_experts + 1)
+            offsets = psum_recv_per_expert.new_empty(
+                local_experts + 1, dtype=torch.int64
+            )
             _expanded_global_expert_ids[(max(1, cdiv(rows, 128)),)](
                 psum_recv_per_expert,
                 recv_topk_idx,
