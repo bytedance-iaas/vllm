@@ -52,3 +52,54 @@ for opt-in flags, supported geometry and fallback behavior. Building assets
 alone does not enable the implementation. Validate fresh graph capture,
 changing routes, padded/empty inputs and real model outputs before using a
 new compiler, dependency version or topology.
+
+## Validate a rebuild
+
+`validate.py` runs complete routed calls on DEP32 with distinct expert scales
+and signs, repeated destination ranks, changing routes, empty ranks and
+padding. It checks four row counts (1/32/64/96), eager execution, repeated
+40-layer graph replay and the W13/W2 graph inventory. It does not measure
+service capacity or replace a real-weight serving smoke test.
+
+Run both hosts concurrently, with `NODE_RANK=0/1`, the same `MASTER_ADDR`,
+and the validated NCCL/DeepEP topology environment:
+
+```bash
+# Produce the independent frozen reference on each host.
+.venv/bin/python -m torch.distributed.run \
+  --nnodes=2 --nproc-per-node=16 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port=29776 \
+  tools/ep_kernels/humming-mega-moe/validate.py \
+  --assets "$RETAINED_ASSETS" --adapter "$RETAINED_ADAPTER" \
+  --output "$MEGA_MOE_RESULTS/reference"
+# Compare the rebuild exactly, using this repository's runtime adapter.
+.venv/bin/python -m torch.distributed.run \
+  --nnodes=2 --nproc-per-node=16 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port=29777 \
+  tools/ep_kernels/humming-mega-moe/validate.py \
+  --assets "$MEGA_MOE_ASSET_DIR" \
+  --adapter vllm/model_executor/layers/fused_moe/humming_mega_moe.py \
+  --expected "$MEGA_MOE_RESULTS/reference" --output "$MEGA_MOE_RESULTS/rebuilt"
+```
+
+Each host stores only its local rank results. Success requires all 32 JSON
+receipts with `passed: true` and exact comparison for every eager/graph case.
+Keep reference and output directories under the task/session artifact root.
+
+`validate_admission.py` uses real vLLM group coordinators and graph managers
+to check uniform fallback on 32 ranks. It covers disabled settings, one rank
+opting in, invalid source capacity, canonical disable overriding the legacy
+alias and legacy opt-in. These cases reject before weight loading or native0
+creation. The test reads the local model configuration and requires the serving
+Python dependencies, uses CPU/Gloo collectives and avoids CUDA graph pools or
+device allocations. Run it before starting the real-weight serving test.
+
+```bash
+.venv/bin/python -m torch.distributed.run \
+  --nnodes=2 --nproc-per-node=16 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port=29787 \
+  tools/ep_kernels/humming-mega-moe/validate_admission.py \
+  --model "$MODEL_PATH" \
+  --adapter vllm/model_executor/layers/fused_moe/humming_mega_moe.py \
+  --output "$MEGA_MOE_RESULTS/admission"
+```
