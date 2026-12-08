@@ -75,13 +75,20 @@ def _unpack_mxfp8_scale(
 def _expanded_global_expert_ids(
     ends,
     ids,
+    offsets,
     rows,
     expert_offset,
     num_experts: tl.constexpr,
     steps: tl.constexpr,
     block: tl.constexpr,
 ):
-    row = tl.program_id(0) * block + tl.arange(0, block)
+    lane = tl.arange(0, block)
+    pid = tl.program_id(0)
+    if pid == 0:
+        tl.store(offsets, 0)
+        bound = tl.load(ends + lane, lane < num_experts, 0)
+        tl.store(offsets + lane + 1, bound, lane < num_experts)
+    row = pid * block + lane
     lo = tl.full((block,), 0, tl.int32)
     hi = tl.full((block,), num_experts, tl.int32)
     for _ in tl.static_range(steps):
@@ -278,6 +285,8 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         a2a_idx = dbo_current_ubatch_id()
         self.handles[a2a_idx] = handle
+        if self.pcp_hybrid:
+            assert handle.expert_alignment == 1
 
         return lambda: self._receiver(
             event,
@@ -341,18 +350,26 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         if psum_recv_per_expert is not None:
             rows = expert_x.size(0)
             local_experts = psum_recv_per_expert.numel()
+            assert 0 < local_experts <= 128
             recv_topk_idx = torch.empty(
                 (rows, 1), dtype=torch.int64, device=expert_x.device
             )
-            if rows:
-                _expanded_global_expert_ids[(cdiv(rows, 128),)](
-                    psum_recv_per_expert,
-                    recv_topk_idx,
-                    rows,
-                    self.rank_expert_offset,
-                    local_experts,
-                    local_experts.bit_length(),
-                    128,
+            offsets = psum_recv_per_expert.new_empty(local_experts + 1)
+            _expanded_global_expert_ids[(max(1, cdiv(rows, 128)),)](
+                psum_recv_per_expert,
+                recv_topk_idx,
+                offsets,
+                rows,
+                self.rank_expert_offset,
+                local_experts,
+                local_experts.bit_length(),
+                128,
+            )
+            if packed_fp4:
+                expert_tokens_meta = mk.ExpertTokensMetadata(
+                    expert_num_tokens=None,
+                    expert_num_tokens_cpu=None,
+                    expanded_expert_offsets=offsets,
                 )
         elif recv_topk_idx is None:
             # do_expand=True (prefill mode): build topk_ids from
