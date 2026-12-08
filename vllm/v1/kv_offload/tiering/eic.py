@@ -16,10 +16,10 @@ from _thread import LockType
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from itertools import batched
-from queue import Empty, SimpleQueue
+from queue import Empty, Full, Queue, SimpleQueue
 from typing import Any, ClassVar
 
 import torch
@@ -123,7 +123,18 @@ class _EicLookup(AsyncLookupManager):
                 return [False] * len(keys)
             # The worker owns the probe budget. The resulting hits remain
             # usable when the scheduler observes them after a model step.
-            hits = tier.exists(keys, time.monotonic() + budget)
+            early = (
+                tier._early_promotions is not None
+                and length <= tier._early_prompt_limit
+            )
+            hits = tier.exists(keys, time.monotonic() + budget, retry_transient=early)
+            if early:
+                assert tier._early_promotions is not None
+                ready = [key for key, hit in zip(keys, hits, strict=True) if hit]
+                if ready:
+                    # A full queue leaves the probe result for foreground lookup.
+                    with suppress(Full):
+                        tier._early_promotions.put_nowait((req_context, ready))
             if tier._allow_dp_schedule_wait and tier._read_receipts:
                 logger.info(
                     "EIC lookup request=%s keys=%d hits=%d",
@@ -506,6 +517,14 @@ class EicTierManager(SecondaryTierManager):
         self._rejected: list[tuple[TransferJob, JobResult]] = []
         self._pending_reads = 0
         self._read_deadlines: dict[str, float] = {}
+        self._early_prompt_limit = int(
+            os.getenv("EIC_EARLY_PROMOTE_MAX_PROMPT_TOKENS", "0")
+        )
+        self._early_promotions: Queue[tuple[ReqContext, list[OffloadKey]]] | None = (
+            Queue(maxsize=self._max_pending_reads)
+            if direct_pages and self._early_prompt_limit > 0 and read_lanes
+            else None
+        )
         self._lookup = _EicLookup(self, max_lookup_keys)
         group_layout = tuple(
             (
@@ -608,18 +627,59 @@ class EicTierManager(SecondaryTierManager):
         )
 
     def _exist_names(
-        self, names: Collection[str], client: _EicClient, deadline: float | None
+        self,
+        names: Collection[str],
+        client: _EicClient,
+        deadline: float | None,
+        *,
+        retry_transient: bool = False,
     ) -> list[bool]:
         if not names:
             return []
         option = self._sdk.ExistOption()
         option.ns = self._namespace
+        retryable = self._retryable_status_codes() if retry_transient else ()
         with client.lock:
             timeout = self._remaining_ms(deadline)
             if timeout is not None:
-                option.timeout_ms = timeout
+                option.timeout_ms = (
+                    3 * timeout // 4 if retryable and timeout >= 20 else timeout
+                )
             status, result = client.storage.mexist(self._key_vector(names), option)
-        return self._outcomes(status, result, len(names), missing_ok=True)
+            hits = self._outcomes(
+                status, result, len(names), missing_ok=True, retryable=retryable
+            )
+            retry_indices = [
+                i for i, item in enumerate(result.status_codes) if item in retryable
+            ]
+            if not retry_indices:
+                return hits
+            try:
+                remaining = self._remaining_ms(deadline)
+                if remaining is not None:
+                    option.timeout_ms = remaining
+                names = tuple(names)
+                status, result = client.storage.mexist(
+                    self._key_vector(names[i] for i in retry_indices), option
+                )
+                recovered = self._outcomes(
+                    status,
+                    result,
+                    len(retry_indices),
+                    missing_ok=True,
+                    retryable=retryable,
+                )
+            except (TimeoutError, RuntimeError) as exc:
+                logger.warning("EIC v5 existence retry failed: %s", exc)
+                return hits
+        for i, found in zip(retry_indices, recovered, strict=True):
+            hits[i] = found
+        logger.info(
+            "EIC v5 existence retry recovered %d/%d keys",
+            sum(recovered),
+            len(recovered),
+        )
+        return hits
 
     def _read_modes(
         self, keys: list[OffloadKey], client: _EicClient, deadline: float | None
@@ -634,12 +694,16 @@ class EicTierManager(SecondaryTierManager):
         return [True if found else False if next(full) else None for found in replica]
 
     def exists(
-        self, keys: list[OffloadKey], deadline: float | None = None
+        self,
+        keys: list[OffloadKey],
+        deadline: float | None = None,
+        *,
+        retry_transient: bool = False,
     ) -> list[bool]:
         if deadline is None:
             deadline = self._deadline(self._read_timeout_ms)
         if self._page_layout is not None:
-            return self._pages_exist(keys, deadline)
+            return self._pages_exist(keys, deadline, retry_transient=retry_transient)
         found = []
         try:
             for start in range(0, len(keys), self._batch_chunks):
@@ -655,14 +719,23 @@ class EicTierManager(SecondaryTierManager):
         return found
 
     def _pages_exist(
-        self, keys: list[OffloadKey], deadline: float | None
+        self,
+        keys: list[OffloadKey],
+        deadline: float | None,
+        *,
+        retry_transient: bool = False,
     ) -> list[bool]:
         names = [self._page_key(get_offload_block_hash(key)) for key in keys]
         unique = list(dict.fromkeys(names))
         results: dict[str, bool] = {}
         try:
             for batch in batched(unique, self._lookup_batch_keys):
-                hits = self._exist_names(batch, self._lookup_client, deadline)
+                hits = self._exist_names(
+                    batch,
+                    self._lookup_client,
+                    deadline,
+                    retry_transient=retry_transient,
+                )
                 results.update(zip(batch, hits, strict=True))
         except Exception as exc:
             logger.warning("EIC page probe failed: %s", exc)
@@ -823,6 +896,19 @@ class EicTierManager(SecondaryTierManager):
             self._remaining_ms(deadline)
         return self._outcomes(status, outcome, len(rows), missing_ok=load)
 
+    def _retryable_status_codes(self) -> tuple:
+        code = self._sdk.StatusCode
+        return tuple(
+            getattr(code, name)
+            for name in (
+                "CLIENT_INTERNAL_ERROR",
+                "NETWORK_ERROR",
+                "EIC_IO_BUSY",
+                "TIMEOUT",
+            )
+            if hasattr(code, name)
+        )
+
     def _retry_direct_read(
         self,
         lane: _EicLane,
@@ -833,17 +919,7 @@ class EicTierManager(SecondaryTierManager):
     ) -> list[bool]:
         # The blocking SDK call has returned. Reuse only the staging spans
         # that got transient errors, under the original job and byte lease.
-        code = self._sdk.StatusCode
-        retryable = tuple(
-            getattr(code, name)
-            for name in (
-                "CLIENT_INTERNAL_ERROR",
-                "NETWORK_ERROR",
-                "EIC_IO_BUSY",
-                "TIMEOUT",
-            )
-            if hasattr(code, name)
-        )
+        retryable = self._retryable_status_codes()
         hits = self._outcomes(
             status, outcome, len(rows), missing_ok=True, retryable=retryable
         )
@@ -1548,6 +1624,39 @@ class EicTierManager(SecondaryTierManager):
             return True
         # A queued or retired read holds Host L2 until it is safe to release.
         return self._pending_reads + staged_jobs < self._max_pending_reads
+
+    def take_ready_promotions(
+        self, staged_jobs: int
+    ) -> Iterable[tuple[ReqContext, list[OffloadKey]]]:
+        queue = self._early_promotions
+        if queue is None:
+            return
+        while self.can_stage_promotion(staged_jobs):
+            try:
+                context, keys = queue.get_nowait()
+            except Empty:
+                break
+            if context.request_finished:
+                continue
+            state = context.get_state(_EicReadState)
+            if state is not None and (state.active_job is not None or state.missing):
+                continue
+            by_end = {
+                context.get_offload_key_position(key): key
+                for key in keys
+                if get_offload_group_idx(key) in self._canonical_groups
+            }
+            prefix = []
+            for end in range(128, 128 * (len(by_end) + 1), 128):
+                if end not in by_end:
+                    break
+                prefix.append(by_end[end])
+            if prefix:
+                yield context, prefix
+        if not queue.empty():
+            logger.info_once(
+                "Retaining EIC prefix promotions while the read queue is full"
+            )
 
     def _accepting_writes(self) -> bool:
         return (

@@ -463,11 +463,9 @@ class TieringOffloadingManager(OffloadingManager):
         counterpart has asked for -- the same two steps on_schedule_end() runs,
         narrowed to the tiers that opted in.
 
-        Excludes _flush_pending_promotions() and _flush_pending_cascades() by
-        design: both are per-step batching points, and running them here would
-        fragment batches the scheduler thread accumulated during schedule(). A
-        promotion that a lookup() from this path initiates therefore waits for
-        the next on_schedule_end() to be submitted.
+        Confirmed prefixes from a tier's background existence probe can be
+        promoted here while the GPU runs. Submit only these new batches. The
+        scheduler retains its normal batch flush for other lookups and stores.
 
         The caller must hold self.lock for the whole call. serve_external_requests()
         relies on that: it establishes lookup() HITs and then pins them, and the
@@ -485,7 +483,10 @@ class TieringOffloadingManager(OffloadingManager):
         self._processed_jobs_this_step = True
         try:
             self._process_finished_jobs(self._polled_tiers)
-            for tier in self._polled_tiers:
+            for tier_idx, tier in enumerate(self.secondary_tiers):
+                if tier not in self._polled_tiers:
+                    continue
+                self._promote_ready_lookups(tier_idx, tier)
                 tier.serve_external_requests(self._tier_parents[tier])
         finally:
             self._processed_jobs_this_step = gate
@@ -493,6 +494,33 @@ class TieringOffloadingManager(OffloadingManager):
                 # Keep one scheduler step available to publish terminal
                 # counters and gauges if this poll completed the last work.
                 self._background_stats_pending = True
+
+    def _promote_ready_lookups(self, tier_idx: int, tier: SecondaryTierManager) -> None:
+        pending = self._pending_load_submissions.get(tier_idx, {})
+        for context, keys in tier.take_ready_promotions(len(pending)):
+            if (
+                self._promotions_held
+                or context.request_finished
+                or not context.load_tier_filter.allows(tier.medium, tier.locality)
+            ):
+                continue
+            if context.req_id in pending or not tier.can_stage_promotion(len(pending)):
+                continue
+            for key in keys:
+                hit = self.primary_tier.lookup(key, context)
+                if hit is LookupResult.HIT:
+                    continue
+                if hit is LookupResult.HIT_PENDING or not self._initiate_promotion(
+                    tier_idx, key, context
+                ):
+                    break
+            if entry := self._pending_load_submissions.get(tier_idx, {}).pop(
+                context.req_id, None
+            ):
+                self._submit_promotion(tier_idx, tier, entry)
+                logger.info_once(
+                    "Promoting %s lookups between engine steps", tier.tier_type
+                )
 
     @property
     def _transfer_jobs(self) -> dict[JobId, JobMetadata]:
@@ -859,18 +887,23 @@ class TieringOffloadingManager(OffloadingManager):
         for tier_idx, pending_by_ctx in self._pending_load_submissions.items():
             tier = self.secondary_tiers[tier_idx]
             for entry in pending_by_ctx.values():
-                job_id = self._next_job_id()
-                job_metadata = TransferJob(
-                    job_id=job_id,
-                    keys=entry.keys,
-                    chunk_ids=np.array(entry.chunk_ids, dtype=np.int32),
-                    is_promotion=True,
-                    req_context=entry.req_context,
-                )
-                self._register_job(job_metadata, tier_idx)
-                tier.submit_load(job_metadata)
+                self._submit_promotion(tier_idx, tier, entry)
 
         self._pending_load_submissions.clear()
+
+    def _submit_promotion(
+        self, tier_idx: int, tier: SecondaryTierManager, entry: PendingPromotion
+    ) -> None:
+        job_id = self._next_job_id()
+        job_metadata = TransferJob(
+            job_id=job_id,
+            keys=entry.keys,
+            chunk_ids=np.array(entry.chunk_ids, dtype=np.int32),
+            is_promotion=True,
+            req_context=entry.req_context,
+        )
+        self._register_job(job_metadata, tier_idx)
+        tier.submit_load(job_metadata)
 
     @override
     def prepare_load(
