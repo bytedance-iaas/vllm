@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Build the retained R35 DEP32/13-slot assets from the pinned source closure."""
+"""Build humming-mega-moe DEP32/13-slot assets from the pinned source closure."""
 
 import argparse
 import hashlib
@@ -29,16 +29,16 @@ def main() -> None:
     record = json.loads((root / "provenance.json").read_text())
     for name, digest in record["source_sha256"].items():
         if sha256(root / name) != digest:
-            raise ValueError(f"R35 source hash mismatch: {name}")
+            raise ValueError(f"humming-mega-moe source hash mismatch: {name}")
     revision = source_revision(record["source_sha256"])
     if args.verify_source_only:
-        print(f"R35 source verified: {revision}")
+        print(f"humming-mega-moe source verified: {revision}")
         return
 
     import torch
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
-        raise RuntimeError("R35 assets must be built and checked on an SM120 GPU")
+        raise RuntimeError("humming-mega-moe assets must be built on an SM120 GPU")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):

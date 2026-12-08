@@ -773,6 +773,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             varlen_decode=self.adaptive_verification is not None,
             ubatch_runner=self.ubatch_runner,
         )
+        from vllm.model_executor.layers.fused_moe.humming_mega_moe import (
+            initialize_target,
+        )
+
+        initialize_target(self.cudagraph_manager, self.model)
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
             self.fast_prefill = FastPrefillHelper(
                 self.cudagraph_manager, self.max_num_tokens

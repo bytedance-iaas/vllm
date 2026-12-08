@@ -1,7 +1,7 @@
-# Retained R35 on SM120
+# humming-mega-moe on SM120
 
-This directory contains the source closure for the retained DEP32 R35
-MegaMoE implementation: Humming W13 with fused SiLU/clamp/FP8 activation,
+This directory contains the source closure for humming-mega-moe (the retained
+DEP32 R35 implementation): Humming W13 with fused SiLU/clamp/FP8 activation,
 StreamK W2, warp-v2 layout, loop-v2 INT8 partial reduction and the private
 DeepEP Magic native0 extension. The default build targets 416 physical
 experts (384 logical plus 32 redundant), 13 slots per rank and two LSA16
@@ -12,22 +12,23 @@ hosts. The runtime also accepts the previously validated DEP16 and DEP32
 binary hashes and compile flags. The sources retain their upstream headers.
 They are excluded from automatic formatting because changing these snapshots
 invalidates the source pins. Runtime and build code use the normal repository
-checks.
+checks. Frozen source filenames, CUDA symbols and binary manifest keys retain
+their historical R35 labels so existing bundles remain reproducible.
 
 ## Build
 
 Use the serving environment with Python 3.12, Torch, Humming, CUDA driver
 bindings, CUDA 13 with `sm_120a` support, and NCCL device headers/library.
 Stock DeepEP must include the PR821 PCIe adapter and
-`get_physical_domain_size`. Its installation remains independent of R35.
+`get_physical_domain_size`. Its installation remains independent of this component.
 
 ```bash
 uv venv --system-site-packages --python 3.12 .venv
 # Check the closure without CUDA or Torch.
-.venv/bin/python tools/ep_kernels/r35/build.py \
+.venv/bin/python tools/ep_kernels/humming-mega-moe/build.py \
   --verify-source-only --output /unused
 # Use a new, empty directory under the task/session artifact root.
-.venv/bin/python tools/ep_kernels/r35/build.py --output "$R35_ASSET_DIR"
+.venv/bin/python tools/ep_kernels/humming-mega-moe/build.py --output "$MEGA_MOE_ASSET_DIR"
 ```
 
 `EP_NCCL_ROOT_DIR` can select the NCCL package root (`include/` and `lib/`).
@@ -42,11 +43,11 @@ together to every rank. A different Torch/CUDA ABI requires a new build.
 
 The native source includes historical code behind compile-time switches;
 the builder explicitly sets `EP_MAGIC_NATIVE_SIDECAR=0`. Only native0
-Dispatch/Combine is used by R35.
+Dispatch/Combine is used by humming-mega-moe.
 
 ## Runtime
 
-See [the serving guide](../../../docs/serving/expert_parallel_deployment.md#retained-r35-megamoe)
+See [the serving guide](../../../docs/serving/expert_parallel_deployment.md#humming-mega-moe)
 for opt-in flags, supported geometry and fallback behavior. Building assets
 alone does not enable the implementation. Validate fresh graph capture,
 changing routes, padded/empty inputs and real model outputs before using a

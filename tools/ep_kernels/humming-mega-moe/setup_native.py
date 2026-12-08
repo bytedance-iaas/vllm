@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Build R35's private native0 extension without replacing stock DeepEP."""
+"""Build humming-mega-moe's private native0 extension."""
 
 import os
 from pathlib import Path
@@ -20,7 +20,7 @@ nccl = Path(
 cuda = Path(CUDA_HOME or "/usr/local/cuda")
 component_headers = [f"-I{path}" for path in nccl.parent.glob("*/include")]
 setup(
-    name="vllm-r35-native0",
+    name="vllm-humming-mega-moe-native0",
     version="0.0.1",
     ext_modules=[
         CUDAExtension(

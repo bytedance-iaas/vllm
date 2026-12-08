@@ -204,6 +204,7 @@ def sync_cudagraph_and_dp_padding(
         synced_uniform_token_count,
         num_active_loras=num_active_loras,
         max_query_len=synced_max_query_len,
+        humming_mega_moe_pure_decode=not any_prefill,
     )
 
     # Update num_tokens_across_dp to reflect padded size.
@@ -304,6 +305,12 @@ def dispatch_cg_and_sync_dp(
             num_active_loras=num_active_loras,
             max_query_len=(
                 dp_sync_state.max_query_len if dp_sync_state else max_query_len
+            ),
+            # The final dispatch uses the EP group's agreed prefill bit.
+            humming_mega_moe_pure_decode=(
+                not dp_sync_state.has_prefill
+                if dp_sync_state
+                else dp_size == 1 and not has_prefill
             ),
         )
 
