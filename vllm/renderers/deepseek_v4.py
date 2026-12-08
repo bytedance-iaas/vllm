@@ -147,10 +147,6 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
                 and not params.do_lower_case
                 and not prompt.get("multi_modal_data")
                 and not prompt.get("multi_modal_uuids")
-                and (
-                    params.max_input_tokens is None
-                    or len(text) <= params.max_input_tokens
-                )
                 and tagged.cache.applies(text)
             ):
                 ids = tagged.cache.encode(text, tagged.scope)

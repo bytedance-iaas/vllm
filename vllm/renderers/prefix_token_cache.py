@@ -50,6 +50,7 @@ prefix_token_cache_principal: ContextVar[CachePrincipal | None] = ContextVar(
 )
 
 MIN_CHARS = 16384  # shorter prompts encode in a few ms
+MAX_CHARS = 8 << 20  # bound untruncated encoding in the cache path
 MAX_TOKENS = 32 << 20  # cached ids, 4 bytes each (128 MiB)
 MAX_ENTRIES = 256
 MAX_CUTS = 1024  # also bound digest index metadata per entry
@@ -150,7 +151,7 @@ class PrefixTokenCache:
         return cls(own, pattern)
 
     def applies(self, text: str) -> bool:
-        return self.enabled and len(text) >= MIN_CHARS
+        return self.enabled and MIN_CHARS <= len(text) <= MAX_CHARS
 
     def contains_added_token(self, text: str) -> bool:
         return self._pattern.search(text) is not None

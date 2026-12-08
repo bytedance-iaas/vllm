@@ -63,6 +63,14 @@ def test_not_created_for_stripping_added_tokens():
     assert ptc.PrefixTokenCache.maybe_create(_tokenizer(rstrip=True)) is None
 
 
+def test_character_cap_only_limits_cache_eligibility(monkeypatch):
+    monkeypatch.setattr(ptc, "MAX_CHARS", 8)
+    cache = ptc.PrefixTokenCache.maybe_create(_tokenizer())
+    assert cache is not None
+    assert cache.applies("a" * 8)
+    assert not cache.applies("a" * 9)
+
+
 def test_eviction_keeps_ids_exact(monkeypatch):
     monkeypatch.setattr(ptc, "MAX_TOKENS", 2000)
     tok = _tokenizer()
