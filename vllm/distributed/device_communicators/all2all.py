@@ -1104,6 +1104,7 @@ class DeepEPV2All2AllManager(AgRsAll2AllManager):
 
         num_experts = kwargs.pop("num_experts", 256)
         num_allocated_qps = kwargs.pop("num_allocated_qps", None)
+        sm_estimate_bandwidth = kwargs.pop("sm_estimate_bandwidth", {})
         buffer_kwargs = self._make_all2all_kwargs(**kwargs)
         if num_allocated_qps is not None:
             buffer_kwargs["num_allocated_qps"] = num_allocated_qps
@@ -1126,6 +1127,7 @@ class DeepEPV2All2AllManager(AgRsAll2AllManager):
             self._num_sms = handle.get_theoretical_num_sms(
                 num_experts=num_experts,
                 num_topk=kwargs["num_topk"],
+                **sm_estimate_bandwidth,
             )
         return handle
 

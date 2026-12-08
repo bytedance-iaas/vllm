@@ -138,6 +138,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         use_cudagraph: bool = False,
         sp_size: int = 1,
         pcp_hybrid: bool = False,
+        pcp_dispatch_sms: int | None = None,
     ):
         super().__init__()
         self.buffer = buffer
@@ -150,13 +151,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self.use_cudagraph = use_cudagraph
         self.sp_size = sp_size
         self.pcp_hybrid = pcp_hybrid
-        self.pcp_dispatch_sms = (
-            buffer.get_theoretical_num_sms(
-                num_experts, num_topk, rdma_gbs=50.0, nvlink_gbs=47.3
-            )
-            if pcp_hybrid
-            else None
-        )
+        self.pcp_dispatch_sms = pcp_dispatch_sms
 
         # Set by FusedMoEKernelModularImpl when the experts globalize
         # recv_topk_idx themselves, letting the decode path skip the standalone

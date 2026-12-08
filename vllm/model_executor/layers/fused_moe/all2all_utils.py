@@ -316,6 +316,11 @@ def maybe_make_prepare_finalize(
             if not packed_mx or moe.experts_per_token != 6:
                 raise ValueError("TK300 PCP Hybrid requires packed Humming MX routed MoE")
             all_to_all_args["num_allocated_qps"] = 8
+            # Hybrid uses PCIe within each PIX domain. DeepEP
+            # cannot discover this link or the four CX8 ports.
+            all_to_all_args["sm_estimate_bandwidth"] = dict(
+                rdma_gbs=50.0, nvlink_gbs=47.3
+            )
         handle = all2all_manager.get_handle(all_to_all_args)
         if pcp_hybrid:
             domains = tuple(handle.get_logical_domain_size())
@@ -338,6 +343,7 @@ def maybe_make_prepare_finalize(
             use_cudagraph=use_cudagraph,
             sp_size=moe.moe_parallel_config.sp_size,
             pcp_hybrid=pcp_hybrid,
+            pcp_dispatch_sms=all2all_manager.max_sms_used() if pcp_hybrid else None,
         )
 
     elif moe.use_moonep_kernels:
