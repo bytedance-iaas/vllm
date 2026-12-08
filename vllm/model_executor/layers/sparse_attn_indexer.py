@@ -118,10 +118,24 @@ def _try_paged_fp4_candidate_consumer(
     if compact_width > indexer._row_sel_keys():
         logger.info_once("Paged MXFP4 Prefill fallback: candidate workspace limit")
         return False
-    top_k = topk_indices.shape[1] + 1
+    module = indexer._module()
+    paged_select = getattr(module, "run_prefill_candidates", None)
+    device_select = paged_select is not None
+    if paged_select is None:
+        paged_select = module.run_decode
+    # The legacy selector needs an extra result to detect a tied cutoff.
+    top_k = topk_indices.shape[1] + int(not device_select)
     device = q.device
-    indices = torch.empty((rows, top_k), dtype=torch.int32, device=device)
-    scores = torch.empty((rows, top_k), dtype=torch.float32, device=device)
+    indices = (
+        topk_indices
+        if device_select and topk_indices.is_contiguous()
+        else torch.empty((rows, top_k), dtype=torch.int32, device=device)
+    )
+    scores = (
+        None
+        if device_select
+        else torch.empty((rows, top_k), dtype=torch.float32, device=device)
+    )
     table_columns = (chunk.max_seqlen_k + page_rows - 1) // page_rows
     request_pages = chunk.block_table[:, :table_columns]
     if chunk.num_reqs == 1:
@@ -137,7 +151,7 @@ def _try_paged_fp4_candidate_consumer(
     # Limit scratch to the candidate rows rather than FlashInfer's process
     # cache. Release it before the dense path may need its logits workspace.
     try:
-        indexer._module().run_decode(
+        paged_select(
             q.contiguous(),
             pages,
             weights.contiguous(),
@@ -166,6 +180,13 @@ def _try_paged_fp4_candidate_consumer(
     except TypeError:
         logger.warning_once("Paged MXFP4 candidate consumer requires the candidate ABI")
         return False
+    if device_select:
+        if indices is not topk_indices:
+            topk_indices.copy_(indices)
+        logger.info_once("Selected paged MXFP4 Prefill candidates on device")
+        return True
+
+    assert scores is not None
     # Native and ragged selectors can choose different IDs at a tied cutoff.
     # A single extra result detects the tie without materializing full logits.
     bottom = scores.topk(2, dim=1, largest=False)
