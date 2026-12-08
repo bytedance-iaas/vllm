@@ -1066,6 +1066,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             else 0
         )
         self.indexer_uses_fp4 = dsa_indexer_uses_fp4(self.vllm_config)
+        self.use_ragged_for_paged_rows = (
+            self.indexer_uses_fp4
+            and current_platform.is_device_capability_family(120)
+            and self.vllm_config.is_dsv41_full_prefill_mooncake
+            and not self.use_pcp
+            and self.kv_cache_spec.num_states not in get_paged_mqa_page_sizes()
+        )
 
         next_n = self.num_speculative_tokens + 1
         self.decode_threshold = next_n
@@ -1519,14 +1526,26 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 decode=None,
             )
 
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(
-                common_attn_metadata,
-                decode_threshold=self.decode_threshold,
-                require_uniform=not (self.use_flattening or self.supports_varlen),
-                treat_short_extends_as_decodes=not self.use_pcp,
+        if self.use_ragged_for_paged_rows:
+            # SM120 paged logits cannot score 128-state MXFP4 pages. Splitting
+            # a view would address the wrong scales: values and scales occupy
+            # separate regions of each physical page. The ragged scorer uses
+            # the ordinary gather from the original page layout.
+            logger.info_once(
+                "Using ragged MXFP4 indexer for %d-state SM120 Prefill pages",
+                self.kv_cache_spec.num_states,
             )
-        )
+            num_decodes, num_prefills = 0, num_reqs
+            num_decode_tokens, num_prefill_tokens = 0, num_tokens
+        else:
+            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+                split_decodes_and_prefills(
+                    common_attn_metadata,
+                    decode_threshold=self.decode_threshold,
+                    require_uniform=not (self.use_flattening or self.supports_varlen),
+                    treat_short_extends_as_decodes=not self.use_pcp,
+                )
+            )
 
         assert num_decodes + num_prefills == num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
