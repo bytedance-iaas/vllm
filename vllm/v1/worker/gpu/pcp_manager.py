@@ -987,7 +987,10 @@ class PCPManager:
                     logger.info_once(
                         "PCP sampling restore used %d/%d logical rows and "
                         "%d/%d rows per rank in the collective.",
-                        len(rows), len(restore_idx), width, local_width,
+                        len(rows),
+                        len(restore_idx),
+                        width,
+                        local_width,
                     )
                 return hidden_states, aux_hidden_states, self._global_batch
 

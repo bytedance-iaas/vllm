@@ -73,8 +73,13 @@ def _unpack_mxfp8_scale(
 
 @triton.jit
 def _expanded_global_expert_ids(
-    ends, ids, rows, expert_offset,
-    num_experts: tl.constexpr, steps: tl.constexpr, block: tl.constexpr,
+    ends,
+    ids,
+    rows,
+    expert_offset,
+    num_experts: tl.constexpr,
+    steps: tl.constexpr,
+    block: tl.constexpr,
 ):
     row = tl.program_id(0) * block + tl.arange(0, block)
     lo = tl.full((block,), 0, tl.int32)
@@ -341,9 +346,13 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             if rows:
                 _expanded_global_expert_ids[(cdiv(rows, 128),)](
-                    psum_recv_per_expert, recv_topk_idx, rows,
-                    self.rank_expert_offset, local_experts,
-                    local_experts.bit_length(), 128,
+                    psum_recv_per_expert,
+                    recv_topk_idx,
+                    rows,
+                    self.rank_expert_offset,
+                    local_experts,
+                    local_experts.bit_length(),
+                    128,
                 )
         elif recv_topk_idx is None:
             # do_expand=True (prefill mode): build topk_ids from
@@ -605,7 +614,8 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             assert self.pcp_dispatch_sms is not None
             channels = handle.channel_linked_list.size(0)
             combine_sms = next(
-                sms for sms in range(self.pcp_dispatch_sms, channels + 1)
+                sms
+                for sms in range(self.pcp_dispatch_sms, channels + 1)
                 if channels % sms == 0 and channels // sms <= 4
             )
             combine_geometry = {"num_sms": combine_sms, "num_qps": 8}

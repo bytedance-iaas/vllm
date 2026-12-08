@@ -314,7 +314,9 @@ def maybe_make_prepare_finalize(
         )
         if pcp_hybrid:
             if not packed_mx or moe.experts_per_token != 6:
-                raise ValueError("TK300 PCP Hybrid requires packed Humming MX routed MoE")
+                raise ValueError(
+                    "TK300 PCP Hybrid requires packed Humming MX routed MoE"
+                )
             all_to_all_args["num_allocated_qps"] = 8
             # Hybrid uses PCIe within each PIX domain. DeepEP
             # cannot discover this link or the four CX8 ports.
@@ -328,7 +330,10 @@ def maybe_make_prepare_finalize(
                 raise RuntimeError(f"Expected TK300 Hybrid (2, 4), got {domains}")
             logger.info_once(
                 "PCP Hybrid MR1: rows=%d buffer_bytes=%d domains=%s qps=%d",
-                rows, handle.num_bytes, domains, handle.num_allocated_qps,
+                rows,
+                handle.num_bytes,
+                domains,
+                handle.num_allocated_qps,
             )
         use_cudagraph = not vllm_config.model_config.enforce_eager
 
