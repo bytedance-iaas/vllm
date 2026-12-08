@@ -1037,7 +1037,7 @@ class MoriAll2AllManager(All2AllManagerBase):
         return handle
 
 
-class DeepEPV2All2AllManager(All2AllManagerBase):
+class DeepEPV2All2AllManager(AgRsAll2AllManager):
     """All2All communication based on DeepEP v2 ElasticBuffer (unified API).
     Uses NCCL Gin backend with analytical SM calculation.
     """
@@ -1103,7 +1103,10 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
         import deep_ep  # type: ignore[import-not-found]
 
         num_experts = kwargs.pop("num_experts", 256)
+        num_allocated_qps = kwargs.pop("num_allocated_qps", None)
         buffer_kwargs = self._make_all2all_kwargs(**kwargs)
+        if num_allocated_qps is not None:
+            buffer_kwargs["num_allocated_qps"] = num_allocated_qps
         if not self._gin_checked:
             self._check_gin_support(buffer_kwargs["group"])
             self._gin_checked = True

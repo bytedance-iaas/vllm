@@ -283,7 +283,10 @@ def _use_local_mx_dispatch(
     enabled = (
         current_platform.is_device_capability_family(120)
         and parallel.use_ep
-        and parallel.use_ag_rs_all2all_kernels
+        and (
+            parallel.use_ag_rs_all2all_kernels
+            or (is_pcp_prefill and parallel.use_deepep_v2_kernels)
+        )
         and not parallel.enable_eplb
         and moe_config.in_dtype == torch.bfloat16
         and moe_config.hidden_dim % 128 == 0

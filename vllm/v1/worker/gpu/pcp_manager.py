@@ -24,6 +24,26 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def pcp_rank_token_upper_bound(
+    max_num_tokens: int,
+    max_num_reqs: int,
+    pcp_size: int,
+    dcp_size: int,
+    max_decode_query_len: int,
+) -> int:
+    # Two ceil-rounded chunks add at most (2 * PCP - 1) / PCP rows
+    # per request. A replicated decode can be wider with speculation.
+    overhead = max(2 * pcp_size - 1, (pcp_size - 1) * max_decode_query_len)
+    if dcp_size > 1:
+        # The longest short prefill replicated by this layout has
+        # (2 * PCP - 1)**2 tokens.
+        overhead = max(overhead, (pcp_size - 1) * (2 * pcp_size - 1) ** 2)
+    return min(
+        max_num_tokens,
+        (max_num_tokens + max_num_reqs * overhead) // pcp_size,
+    )
+
+
 @dataclass(frozen=True)
 class PCPBatchMetadata:
     """Per-step metadata of a PCP rank-local batch."""
@@ -448,17 +468,12 @@ class PCPManager:
         self, max_num_tokens: int, max_num_reqs: int, max_decode_query_len: int = 1
     ) -> int:
         """Conservatively bound the largest rank-local target forward."""
-        pcp_size = self.pcp_world_size
-        # Two ceil-rounded chunks add at most (2 * PCP - 1) / PCP rows
-        # per request. A replicated decode can be wider with speculation.
-        overhead = max(2 * pcp_size - 1, (pcp_size - 1) * max_decode_query_len)
-        if self.dcp_world_size > 1:
-            # The longest short prefill replicated by this layout has
-            # (2 * PCP - 1)**2 tokens.
-            overhead = max(overhead, (pcp_size - 1) * (2 * pcp_size - 1) ** 2)
-        return min(
+        return pcp_rank_token_upper_bound(
             max_num_tokens,
-            (max_num_tokens + max_num_reqs * overhead) // pcp_size,
+            max_num_reqs,
+            self.pcp_world_size,
+            self.dcp_world_size,
+            max_decode_query_len,
         )
 
     @staticmethod

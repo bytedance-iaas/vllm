@@ -90,13 +90,21 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         vllm_config.attention_config.backend,
     )
 
+    draft_parallel_config = _get_dspark_parallel_config(
+        vllm_config.parallel_config,
+        speculative_config.draft_parallel_config.tensor_parallel_size,
+        draft_model_config,
+    )
+    if (
+        vllm_config.is_dsv41_full_prefill_pcp_mooncake
+        and draft_parallel_config.all2all_backend == "deepep_v2"
+    ):
+        draft_parallel_config = replace(
+            draft_parallel_config, all2all_backend="allgather_reducescatter"
+        )
     draft_vllm_config = replace(
         vllm_config,
-        parallel_config=_get_dspark_parallel_config(
-            vllm_config.parallel_config,
-            speculative_config.draft_parallel_config.tensor_parallel_size,
-            draft_model_config,
-        ),
+        parallel_config=draft_parallel_config,
         attention_config=replace(
             vllm_config.attention_config,
             use_non_causal=dflash_has_any_non_causal(draft_model_config.hf_config),
