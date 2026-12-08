@@ -149,12 +149,11 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
                 and not prompt.get("multi_modal_uuids")
                 and tagged.cache.applies(text)
             ):
-                ids = tagged.cache.encode(text, tagged.scope)
-                if (
-                    params.max_input_tokens is not None
-                    and len(ids) > params.max_input_tokens
-                ):
-                    ids = None
+                # The common post-tokenization checks enforce the exact token
+                # limit. Keep the verified IDs to avoid a second encode.
+                ids = tagged.cache.encode(
+                    text, tagged.scope, max_tokens=params.max_input_tokens
+                )
         result = (
             self._build_tokens_prompt(ids, prompt)
             if ids is not None

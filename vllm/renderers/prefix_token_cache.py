@@ -156,7 +156,9 @@ class PrefixTokenCache:
     def contains_added_token(self, text: str) -> bool:
         return self._pattern.search(text) is not None
 
-    def encode(self, text: str, scope: CacheScope | None = None) -> list[int]:
+    def encode(
+        self, text: str, scope: CacheScope | None = None, *, max_tokens: int | None = None
+    ) -> list[int]:
         """The ids of `text` encoded without special tokens."""
         started = perf_counter()
         cuts = []
@@ -229,7 +231,11 @@ class PrefixTokenCache:
         inserting = perf_counter()
         with self._lock:
             insert_acquired = perf_counter()
-            if len(ids) > MAX_TOKENS or not self.enabled:
+            if (
+                len(ids) > MAX_TOKENS
+                or (max_tokens is not None and len(ids) > max_tokens)
+                or not self.enabled
+            ):
                 # A verifier returns here only after comparing to a whole encode.
                 return ids.tolist()
             for i in range(best + 1):  # the reused cuts now point at this prompt

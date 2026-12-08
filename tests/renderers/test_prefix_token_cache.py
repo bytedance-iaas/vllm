@@ -71,6 +71,20 @@ def test_character_cap_only_limits_cache_eligibility(monkeypatch):
     assert not cache.applies("a" * 9)
 
 
+def test_rejected_prompt_is_encoded_exactly_but_does_not_displace_the_prefix():
+    tokenizer = _tokenizer()
+    cache = ptc.PrefixTokenCache.maybe_create(tokenizer)
+    assert cache is not None
+    accepted, oversized = _turns(2)
+    expected = tokenizer.encode(accepted, add_special_tokens=False)
+    assert cache.encode(accepted, max_tokens=len(expected)) == expected
+    entry_ids = set(cache._entries)
+    assert cache.encode(oversized, max_tokens=len(expected)) == tokenizer.encode(
+        oversized, add_special_tokens=False
+    )
+    assert set(cache._entries) == entry_ids
+
+
 def test_eviction_keeps_ids_exact(monkeypatch):
     monkeypatch.setattr(ptc, "MAX_TOKENS", 2000)
     tok = _tokenizer()
