@@ -84,8 +84,7 @@ class EplbCommunicator(ABC):
 
     @property
     def needs_profile_buffer_reservation(self) -> bool:
-        """Whether the profile path must run a dummy collective operation to reserve
-        communication buffers."""
+        """Whether profiling must warm up per-peer communication buffers."""
         return True
 
     def set_stream(self, stream: torch.Stream | None) -> None:
@@ -165,6 +164,10 @@ class TorchDistGlooStagedEplbCommunicator(EplbCommunicator):
         self._stream = stream
         self._ops: list[tuple[str, torch.Tensor, int]] = []
         self._log_initialized()
+
+    @property
+    def needs_profile_buffer_reservation(self) -> bool:
+        return False
 
     def add_send(
         self,
