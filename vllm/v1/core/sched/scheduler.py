@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -172,6 +173,12 @@ class Scheduler(SchedulerInterface):
         # KVConnectorBase_V1.requires_kv_delivery.
         self.requires_kv_delivery = False
         kv_transfer_config = self.vllm_config.kv_transfer_config
+        self.pd_timing_epoch = (
+            kv_transfer_config.engine_id
+            if kv_transfer_config is not None
+            and os.getenv("DSV41_PD_STAGE_TIMING") == "1"
+            else None
+        )
         if kv_transfer_config is not None:
             assert not self.is_encoder_decoder, (
                 "Encoder-decoder models are not currently supported with KV connectors"
@@ -1559,6 +1566,8 @@ class Scheduler(SchedulerInterface):
                     )
                 if request.status == RequestStatus.WAITING:
                     scheduled_new_reqs.append(request)
+                    if self.pd_timing_epoch:
+                        self._record_pd_stage(request, "first_scheduled")
                 elif request.status == RequestStatus.PREEMPTED:
                     scheduled_resumed_reqs.append(request)
                 else:
@@ -2415,6 +2424,12 @@ class Scheduler(SchedulerInterface):
                     request.status = RequestStatus.FINISHED_STOPPED
                     stopped = True
             elif new_token_ids:
+                if (
+                    self.pd_timing_epoch
+                    and not output_is_stale
+                    and request.num_output_tokens == 0
+                ):
+                    self._record_pd_stage(request, "first_token")
                 has_output_placeholders = request.num_output_placeholders > 0
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
@@ -2948,6 +2963,22 @@ class Scheduler(SchedulerInterface):
     def has_request(self, request_id: str) -> bool:
         return request_id in self.requests
 
+    def _record_pd_stage(self, request: Request, event: str) -> None:
+        params = request.kv_transfer_params or {}
+        transfer_id = params.get("transfer_id")
+        if not transfer_id:
+            return
+        logger.info(
+            "TK300_PD_ENGINE_TIMING event=%s engine=%s rank=%d transfer=%s "
+            "request=%s monotonic_ns=%d",
+            event,
+            self.pd_timing_epoch,
+            self.parallel_config.data_parallel_index,
+            transfer_id,
+            request.request_id,
+            time.monotonic_ns(),
+        )
+
     def add_request(self, request: Request) -> None:
         existing = self.requests.get(request.request_id)
         if existing is not None:
@@ -2967,6 +2998,8 @@ class Scheduler(SchedulerInterface):
                 request.streaming_queue = deque()
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            if self.pd_timing_epoch:
+                self._record_pd_stage(request, "admitted_to_scheduler")
             if self.spec_decode_metrics_level != "none":
                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
                     self.num_spec_tokens
@@ -3599,6 +3632,10 @@ class Scheduler(SchedulerInterface):
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
+                if self.pd_timing_epoch and req_id not in (
+                    kv_connector_output.failed_recving or ()
+                ):
+                    self._record_pd_stage(req, "rdma_ready_at_scheduler")
             else:
                 assert RequestStatus.is_finished(req.status)
                 self._free_blocks(self.requests[req_id])
