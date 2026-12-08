@@ -101,11 +101,15 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         speculative_config.draft_parallel_config.tensor_parallel_size,
         draft_model_config,
     )
+    # DFlash builds a replicated draft (PCP=1 in its private config).
+    # The draft MoE still uses the initialized target EP communication group.
+    target_parallel = speculative_config.target_parallel_config
     use_agrs_draft = (
-        draft_model_config.hf_config.model_type in ("deepseek_v4", "deepseek_v41")
+        target_parallel is not None
+        and target_parallel.prefill_context_parallel_size == 8
+        and target_parallel.data_parallel_size == 1
+        and draft_model_config.hf_config.model_type in ("deepseek_v4", "deepseek_v41")
         and draft_parallel_config.all2all_backend == "deepep_v2"
-        and draft_parallel_config.prefill_context_parallel_size == 8
-        and draft_parallel_config.data_parallel_size == 1
     )
     if use_agrs_draft:
         draft_parallel_config = replace(
