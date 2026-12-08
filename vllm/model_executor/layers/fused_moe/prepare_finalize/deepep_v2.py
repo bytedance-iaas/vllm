@@ -497,7 +497,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 )
 
         if self.pcp_hybrid:
-            if not defer_input_quant or dbo_enabled():
+            if defer_input_quant or dbo_enabled():
                 raise ValueError("TK300 PCP Hybrid requires eager Humming MX dispatch")
             packed, scales = quant_config.quantize_mx_for_dispatch(a1)
             packed_fp4 = packed.dtype == torch.uint8
