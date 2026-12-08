@@ -119,6 +119,8 @@ class _EicLookup(AsyncLookupManager):
         self, keys: list[OffloadKey], req_context: ReqContext
     ) -> Iterable[bool]:
         tier = self._tier
+        params = req_context.kv_transfer_params if tier._pd_stage_timing else None
+        transfer_id = params.get("transfer_id") if params else None
         length = req_context.prompt_tokens
         if tier._read_recompute_tokens_per_second and length is not None:
             pages = max(0, length - 1) // 128
@@ -133,7 +135,9 @@ class _EicLookup(AsyncLookupManager):
                 tier._early_promotions is not None
                 and length <= tier._early_prompt_limit
             )
+            started_ns = time.monotonic_ns() if transfer_id else 0
             hits = tier.exists(keys, time.monotonic() + budget, retry_transient=early)
+            complete_ns = time.monotonic_ns() if transfer_id else 0
             if early:
                 assert tier._early_promotions is not None
                 ready = [key for key, hit in zip(keys, hits, strict=True) if hit]
@@ -148,8 +152,26 @@ class _EicLookup(AsyncLookupManager):
                     len(keys),
                     sum(hits),
                 )
-            return hits
-        return tier.exists(keys)
+        else:
+            started_ns = time.monotonic_ns() if transfer_id else 0
+            hits = tier.exists(keys)
+            complete_ns = time.monotonic_ns() if transfer_id else 0
+        if transfer_id:
+            logger.info(
+                "EIC lookup timing %s",
+                json.dumps(
+                    {
+                        "engine_id": tier._engine_id,
+                        "transfer_id": transfer_id,
+                        "lookup_start_ns": started_ns,
+                        "lookup_done_ns": complete_ns,
+                        "keys": len(keys),
+                        "hits": sum(hits),
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+        return hits
 
 
 class EicTierManager(SecondaryTierManager):
@@ -278,6 +300,7 @@ class EicTierManager(SecondaryTierManager):
         self._engine_id = config.engine_id
         self._write_receipts = os.getenv("EIC_WRITE_RECEIPTS") == "1"
         self._read_receipts = os.getenv("EIC_READ_RECEIPTS") == "1"
+        self._pd_stage_timing = os.getenv("DSV41_PD_STAGE_TIMING") == "1"
         self._stalled_write: int | None = None
         self._write_resume_at = 0.0
         self._write_probe: int | None = None
