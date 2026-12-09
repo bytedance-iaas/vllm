@@ -348,25 +348,32 @@ def build_offloading_config(
     packed_pcp_single_copy_host = extra_config.get("packed_pcp_single_copy_host", False)
     if not isinstance(packed_pcp_single_copy_host, bool):
         raise ValueError("packed_pcp_single_copy_host must be boolean")
+    secondary_tiers = extra_config.get("secondary_tiers", [])
+    if packed_pcp_single_copy_host and not isinstance(secondary_tiers, list):
+        raise ValueError("Single-copy PCP Host L2 requires a list of secondary tiers")
     eic_tiers = [
         tier
-        for tier in extra_config.get("secondary_tiers", [])
+        for tier in secondary_tiers
         if tier.get("type") == "eic"
     ]
-    if eic_tiers:
+    if eic_tiers or packed_pcp_single_copy_host:
         if (
             canonical_layout
             or replicated_layout
             or parallel_config.pipeline_parallel_size != 1
             or parallel_config.nnodes_within_dp != 1
         ):
-            raise ValueError("EIC requires a single-node direct packed layout")
+            if eic_tiers:
+                raise ValueError("EIC requires a single-node direct packed layout")
+            raise ValueError("Single-copy PCP Host L2 requires a single-node packed layout")
         try:
             packed_ranges = _packed_group_byte_ranges(
                 kv_cache_config, selected_groups, worker_kv_bytes_per_block
             )
         except KeyError as error:
-            raise ValueError("Missing effective packed KV range for EIC") from error
+            if eic_tiers:
+                raise ValueError("Missing effective packed KV range for EIC") from error
+            raise ValueError("Missing effective packed KV range for Host L2") from error
         if (
             (
                 dsv41_full_prefill_pcp
@@ -400,14 +407,17 @@ def build_offloading_config(
                 and set(group.layer_names) == _DSV41_PCP_SOURCE_LAYERS
                 and spans == expected_spans
             )
-    if packed_pcp_single_copy_host and (
-        not packed_pcp_replicated_groups
-        or len(packed_pcp_replicated_groups) != len(groups)
-        or len(eic_tiers) != 1
-        or len(extra_config["secondary_tiers"]) != 1
-        or not eic_tiers[0].get("canonical_replicated_pages")
-    ):
-        raise ValueError("Single-copy PCP Host L2 requires the certified EIC layout")
+    if packed_pcp_single_copy_host:
+        if not packed_pcp_replicated_groups or len(packed_pcp_replicated_groups) != len(
+            groups
+        ):
+            raise ValueError("Single-copy PCP Host L2 requires certified packed KV groups")
+        if secondary_tiers and (
+            len(secondary_tiers) != 1
+            or len(eic_tiers) != 1
+            or not eic_tiers[0].get("canonical_replicated_pages")
+        ):
+            raise ValueError("Single-copy PCP Host L2 requires the certified EIC layout")
 
     kv_events_config = vllm_config.kv_events_config
     cache_dtype = (
