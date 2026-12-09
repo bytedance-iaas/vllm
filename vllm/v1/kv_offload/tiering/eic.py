@@ -118,6 +118,11 @@ class _EicReadProgress:
 
 
 @dataclass
+class _EicDirectReadResult(JobResult):
+    wire_bytes: int = 0
+
+
+@dataclass
 class _EicReadState:
     active_job: int | None = None
     missing: set[OffloadKey] = field(default_factory=set)
@@ -1642,6 +1647,16 @@ class EicTierManager(SecondaryTierManager):
                 successful = []
             elif len(successful) != len(keys):
                 successful = self._verified_prefix(job.req_context, pages, successful)
+        if load and self._direct_pages:
+            return _EicDirectReadResult(
+                job_id=job.job_id,
+                success=len(successful) == len(keys),
+                successful_keys=tuple(successful),
+                transfer_time=time.monotonic() - started,
+                # The direct layout has one certified canonical key per page.
+                transfer_bytes=len(successful) * self._staging_stride,
+                wire_bytes=bytes_transferred,
+            )
         return JobResult(
             job_id=job.job_id,
             success=len(successful) == len(keys),
@@ -2139,17 +2154,10 @@ class EicTierManager(SecondaryTierManager):
                     )
 
     def _record_read_result(self, job: TransferJob, result: JobResult) -> None:
-        if (
-            self._edge_stats is not None
-            and self._direct_pages
-            and not result.success
-            and result.transfer_bytes
-        ):
-            # Direct pages have exactly one canonical key per wire page.
+        if self._edge_stats is not None and isinstance(result, _EicDirectReadResult):
             discarded = (
-                result.transfer_bytes // self._staging_stride
-                - len(result.successful_keys or ())
-            )
+                result.wire_bytes - (result.transfer_bytes or 0)
+            ) // self._staging_stride
             if discarded > 0:
                 self._edge_stats.increase_counter(_WIRE_PAGES_DISCARDED, discarded)
         context = job.req_context
