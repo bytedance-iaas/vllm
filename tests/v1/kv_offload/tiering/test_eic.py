@@ -196,6 +196,7 @@ def fake_eic_transport(monkeypatch, request):
             StringVector=list,
             ExistOption=SimpleNamespace,
             GetOption=SimpleNamespace,
+            SetOption=SimpleNamespace,
         ),
     )
     # The fake SDK uses process memory and does not require CUDA pinning.
@@ -520,11 +521,8 @@ def test_direct_eic_probes_only_the_first_page_after_a_local_hit(
         manager.shutdown()
 
 
-@pytest.mark.parametrize("abort", [False, True])
-def test_transfer_only_slot_remains_reserved_until_its_last_ack(
-    fake_eic_transport, tmp_path, abort
-):
-    started, release = fake_eic_transport
+@pytest.fixture
+def transfer_only_manager(fake_eic_transport, tmp_path):
     eic = {
         "type": "eic",
         "endpoint": "localhost:1",
@@ -540,6 +538,7 @@ def test_transfer_only_slot_remains_reserved_until_its_last_ack(
         "atomic_page_publish": True,
         "canonical_replicated_pages": True,
         "read_lanes": 1,
+        "store_min_prompt_tokens": 4096,
         "host_byte_budget_bytes": 1 << 20,
     }
     config = replace(
@@ -554,6 +553,19 @@ def test_transfer_only_slot_remains_reserved_until_its_last_ack(
         packed_pcp_replicated_groups=(4,),
     )
     manager = TieringOffloadingSpec(config).get_manager()
+    try:
+        yield manager
+    finally:
+        fake_eic_transport[1].set()
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_transfer_only_slot_remains_reserved_until_its_last_ack(
+    fake_eic_transport, transfer_only_manager, abort
+):
+    started, release = fake_eic_transport
+    manager = transfer_only_manager
     ctx = ReqContext(req_id="transfer", prompt_tokens=8_192)
     key = make_offload_key(b"\x01", 4)
     ctx.set_offload_key_position(key, 128)
@@ -607,7 +619,62 @@ def test_transfer_only_slot_remains_reserved_until_its_last_ack(
             assert primary.lookup(key, ctx) is LookupResult.MISS
     finally:
         release.set()
-        manager.shutdown()
+
+
+@pytest.mark.parametrize("eligible", [False, True])
+def test_transfer_only_store_preserves_eic_write_and_skips_ineligible_d2h(
+    monkeypatch, fake_eic_transport, transfer_only_manager, eligible
+):
+    started, release = fake_eic_transport
+    manager = transfer_only_manager
+    tier = manager.secondary_tiers[0]
+    primary = manager.primary_tier
+    initial_free = primary._get_num_free_chunks()
+    ctx = ReqContext(req_id="cascade", prompt_tokens=8192 if eligible else 2048)
+    key = make_offload_key(b"\x01", 4)
+    writes = []
+
+    def mset(keys, buffers, options):
+        assert options.atomic_write
+        writes.extend(
+            (key, ctypes.string_at(address, length))
+            for key, (address, length) in zip(keys, buffers, strict=True)
+        )
+        started[0].set()
+        assert release.wait(5)
+        return 0, SimpleNamespace(status_codes=[0] * len(keys))
+
+    monkeypatch.setattr(tier._write_lane.client.storage, "mset", mset, raising=False)
+    with manager.lock:
+        manager.on_new_request(ctx)
+        prepared = manager.prepare_store([key], ctx)
+        assert prepared is not None
+        if eligible:
+            assert prepared.keys_to_store == [key]
+            [slot] = prepared.store_spec.chunk_ids
+            offset = int(slot) * tier.block_size_bytes
+            tier._data[offset : offset + 8] = b"abcdefgh"
+            manager.complete_store([key], ctx)
+        else:
+            assert not prepared.keys_to_store
+            assert primary._get_num_free_chunks() == initial_free
+        manager.on_request_finished(ctx)
+    if eligible:
+        assert started[0].wait(2)
+        with manager.lock:
+            assert primary._get_num_free_chunks() == initial_free - 1
+            assert writes == [(tier._page_key(b"\x01"), b"abcdefgh")]
+        release.set()
+
+    def slots_released():
+        with manager.lock:
+            manager.poll_tiers()
+            return primary._get_num_free_chunks() == initial_free
+
+    _wait_for(slots_released)
+    with manager.lock:
+        assert primary.lookup(key, ctx) is LookupResult.MISS
+        assert len(writes) == int(eligible)
 
 
 @pytest.mark.parametrize("finished", [False, True])
