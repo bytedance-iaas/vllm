@@ -181,6 +181,12 @@ class Scheduler(SchedulerInterface):
         self.recompute_kv_load_failures = True
         self.defer_block_free = False
         self.defer_async_loads = False
+        self.eic_serial_load_when_full = (
+            os.getenv("VLLM_DSV41_EIC_SERIAL_LOAD_WHEN_FULL") == "1"
+            and vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            and vllm_config.max_concurrent_batches == 1
+            and self.lora_config is None
+        )
         # Whether a preempted request's in-flight output must be dropped; see
         # KVConnectorBase_V1.requires_kv_delivery.
         self.requires_kv_delivery = False
@@ -1081,13 +1087,21 @@ class Scheduler(SchedulerInterface):
                 else:
                     step_skipped_waiting.appendleft(request_to_skip)
 
-            while token_budget > 0:
+            try_full_step_load = (
+                self.eic_serial_load_when_full
+                and self._pause_state == PauseState.UNPAUSED
+                and self.connector is not None
+            )
+            while token_budget > 0 or try_full_step_load:
                 # Requests holding KV blocks are always drained first, and are
                 # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
                 request_queue = self.kv_holding_waiting
                 if not request_queue and self._pause_state == PauseState.UNPAUSED:
                     request_queue = self.waiting
-                if not request_queue or input_budget <= draft_slots:
+                if not request_queue:
+                    break
+                load_only = token_budget == 0 or input_budget <= draft_slots
+                if load_only and not try_full_step_load:
                     break
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1097,6 +1111,18 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+
+                if load_only:
+                    try_full_step_load = False
+                    assert self.connector is not None
+                    if (
+                        request.status != RequestStatus.WAITING
+                        or request.num_computed_tokens
+                        or request.num_stale_output_tokens
+                        or request.has_encoder_inputs
+                        or not self.connector.has_ready_serial_eic_load(request)
+                    ):
+                        break
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
@@ -1259,6 +1285,9 @@ class Scheduler(SchedulerInterface):
                         connector_prefix_cache_hits = 0
                         num_computed_tokens = 0
                         load_kv_async = False
+
+                    if load_only and not load_kv_async:
+                        break
 
                     # Include encoder inputs needed to replay the prefix tail.
                     ec_computed_tokens = num_computed_tokens
@@ -1564,6 +1593,10 @@ class Scheduler(SchedulerInterface):
                     self._inflight_prefills.add(request)
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
                     skip_request(request_queue)
+                    if load_only:
+                        if request.stage_span is not None:
+                            request.stage_span.mark_first(RequestStage.FULL_STEP_ASYNC_LOAD)
+                        break
                     continue
 
                 request = request_queue.pop_request()

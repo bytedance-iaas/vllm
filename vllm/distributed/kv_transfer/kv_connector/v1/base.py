@@ -513,6 +513,10 @@ class KVConnectorBase_V1(ABC):
     def get_request_prefetcher(self) -> KVRequestPrefetcher | None:
         return None
 
+    def has_ready_serial_eic_load(self, request: "Request") -> bool:
+        """Advisory check for one ready EIC load with no competing H2D."""
+        return False
+
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         """KV cache groups restored by this connector's load for ``request``.
 

@@ -6,7 +6,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import chain, islice
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
@@ -65,6 +65,10 @@ from vllm.v1.observability.level import detailed_transfers, edge_counters
 from vllm.v1.observability.request_stages import RequestStage
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_offload.tiering.eic import EicTierManager
+    from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 
 logger = init_logger(__name__)
 _DETAILED_OFFLOAD_METRICS = detailed_transfers()
@@ -1217,6 +1221,24 @@ class OffloadingConnectorScheduler:
         )
         self._req_status[request.request_id] = req_status
         return req_status
+
+    def has_ready_serial_eic_load(self, request: Request, tier: "EicTierManager") -> bool:
+        if (
+            self._chunks_being_loaded is None
+            or self._chunks_being_loaded
+            or self._current_batch_load_jobs
+            or self._reset_fence
+        ):
+            return False
+        context = self._req_status[request.request_id].req_context
+        endpoints = tier.admission_ready_endpoints(context)
+        if endpoints is None:
+            return False
+        # Share the step lock with the normal lookup and slot allocation.
+        # They still validate all interior keys and retain transfer ownership.
+        self._acquire_step()
+        primary = cast("TieringOffloadingManager", self.manager).primary_tier
+        return all(primary.lookup(key, context) is LookupResult.HIT for key in endpoints)
 
     def get_num_new_matched_tokens(
         self,

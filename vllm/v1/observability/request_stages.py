@@ -28,6 +28,7 @@ class RequestStage(IntEnum):
     HOST_TO_DEVICE_SCHEDULED = 12
     EIC_ADMISSION_LOOKUP_START = 13
     EIC_ADMISSION_LOOKUP_DONE = 14
+    FULL_STEP_ASYNC_LOAD = 15
 
 
 class RequestStageSpan:

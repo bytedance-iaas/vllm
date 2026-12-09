@@ -238,6 +238,15 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             ):
                 tier.submit_admission_promotion(state.req_context, keys)
 
+    def has_ready_serial_eic_load(self, request: "Request") -> bool:
+        tier = self._admission_prefix_tier
+        scheduler = self.connector_scheduler
+        return (
+            tier is not None
+            and scheduler is not None
+            and scheduler.has_ready_serial_eic_load(request, tier)
+        )
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:

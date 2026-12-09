@@ -867,8 +867,38 @@ def test_admission_promotion_accepts_only_live_long_verified_prefixes(
         assert promoted == keys[:expected]
     frontier = context.get_state(_EicAdmissionMiss)
     assert frontier == (
-        _EicAdmissionMiss(keys[available]) if expected and confirmed else None
+        _EicAdmissionMiss(keys[available], keys[0], keys[available - 1])
+        if expected and confirmed
+        else None
     )
+
+
+@pytest.mark.parametrize(
+    ("inflight", "last_ready", "expected"),
+    [(False, True, True), (True, True, False), (False, False, False)],
+)
+def test_serial_eic_admission_requires_idle_h2d_and_ready_host_endpoints(
+    inflight, last_ready, expected
+):
+    from unittest.mock import Mock
+
+    stage = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
+    tier = EicTierManager.__new__(EicTierManager)
+    keys = [make_offload_key(bytes([i]) * 32, 4) for i in range(3)]
+    req = SimpleNamespace(request_id="serial-admission")
+    context = ReqContext(req_id=req.request_id)
+    context.set_state(_EicAdmissionMiss(keys[2], keys[0], keys[1]))
+    stage._req_status = {req.request_id: SimpleNamespace(req_context=context)}
+    stage._chunks_being_loaded = set(keys[:1]) if inflight else set()
+    stage._current_batch_load_jobs = {}
+    stage._reset_fence = {}
+    stage._acquire_step = Mock()
+    last = LookupResult.HIT if last_ready else LookupResult.HIT_PENDING
+    stage.manager = SimpleNamespace(
+        primary_tier=SimpleNamespace(lookup=Mock(side_effect=[LookupResult.HIT, last]))
+    )
+    assert stage.has_ready_serial_eic_load(req, tier) is expected
+    assert stage._acquire_step.call_count == int(not inflight)
 
 
 def test_eic_existence_marks_only_explicit_unexpired_misses():

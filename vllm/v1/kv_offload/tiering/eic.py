@@ -181,6 +181,8 @@ class _EicAdvisoryPrefix:
 @dataclass(frozen=True, slots=True)
 class _EicAdmissionMiss:
     key: OffloadKey
+    first: OffloadKey
+    last: OffloadKey
 
 
 class _EicLookup(AsyncLookupManager):
@@ -1913,10 +1915,20 @@ class EicTierManager(SecondaryTierManager):
                 if prefix < len(keys):
                     frontier = keys[prefix]
                     if self._page_key(get_offload_block_hash(frontier)) in absent:
-                        context.set_state(_EicAdmissionMiss(frontier))
+                        context.set_state(
+                            _EicAdmissionMiss(frontier, keys[0], keys[prefix - 1])
+                        )
                 logger.info_once("EIC admission lookup verified a prefix before scheduling")
 
         self.submit_prefix_advisory(verify_prefix)
+
+    def admission_ready_endpoints(
+        self, context: ReqContext
+    ) -> tuple[OffloadKey, OffloadKey] | None:
+        frontier = context.get_state(_EicAdmissionMiss)
+        if frontier is None or context.request_finished:
+            return None
+        return frontier.first, frontier.last
 
     def accepts_prefix_advisory(self, group_id: int) -> bool:
         return (
