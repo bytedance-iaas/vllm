@@ -96,6 +96,9 @@ class ReqContext:
     load_tier_filter: TierFilter = TierFilter.ALL
     prompt_tokens: int | None = None
     local_cache_hit_tokens: int = field(default=0, init=False)
+    # A downstream lookup must confirm its first page before this bulk scan
+    # can issue more work. The prefix scanner clears this before each key.
+    lookup_prefix_blocked: bool = field(default=False, init=False)
     # Known external pages that could not be restored. Bounds are prompt-token
     # positions; the scheduler consumes their intersection with new work.
     eic_recompute_span: tuple[int, int] | None = field(default=None, init=False)

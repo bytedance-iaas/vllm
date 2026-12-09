@@ -1819,11 +1819,14 @@ class EicTierManager(SecondaryTierManager):
             if probe.found is False:
                 return LookupResult.MISS
             if probe.found is None and probe.key != key:
+                req_context.lookup_prefix_blocked = True
                 return LookupResult.RETRY
         found = self._lookup.lookup(key, req_context)
         if probe is not None and probe.key == key:
             probe.found = found
         if found is None:
+            if probe is not None:
+                req_context.lookup_prefix_blocked = True
             if (
                 self._edge_stats is not None
                 and req_context.local_cache_hit_tokens > 0

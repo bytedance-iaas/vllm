@@ -787,6 +787,7 @@ class OffloadingConnectorScheduler:
         hit_count = 0
         defer_lookup = False
         for local_idx, key in enumerate(keys):
+            req_context.lookup_prefix_blocked = False
             result = self.manager.lookup(key, req_context)
             match result:
                 case LookupResult.HIT | LookupResult.HIT_PENDING:
@@ -799,6 +800,8 @@ class OffloadingConnectorScheduler:
                     hit_count += 1
                     defer_lookup |= result is LookupResult.HIT_PENDING
                 case LookupResult.RETRY:
+                    if req_context.lookup_prefix_blocked:
+                        return None
                     # Don't break: keep scanning to let manager kick off
                     # async lookups (until a miss is detected).
                     defer_lookup = True

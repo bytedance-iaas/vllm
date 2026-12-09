@@ -14,6 +14,9 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    OffloadingConnectorScheduler,
+)
 from vllm.v1.kv_offload.base import (
     LookupResult,
     ReqContext,
@@ -499,7 +502,16 @@ def test_direct_eic_probes_only_the_first_page_after_a_local_hit(
     try:
         with manager.lock:
             assert tier.lookup(first, short) is LookupResult.MISS
-            assert tier.lookup(first, long) is LookupResult.RETRY
+            scheduler = object.__new__(OffloadingConnectorScheduler)
+            scheduler.manager = tier
+
+            def long_suffix():
+                yield first
+                pytest.fail("scanned beyond the pending first EIC suffix probe")
+
+            assert scheduler._maximal_prefix_lookup(
+                long_suffix(), long, None, None, 512
+            ) is None
             assert tier.lookup(later, long) is LookupResult.RETRY
             tier.on_schedule_end(_SCHEDULE_END)
 
