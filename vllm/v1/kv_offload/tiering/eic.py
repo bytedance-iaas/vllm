@@ -419,6 +419,14 @@ class EicTierManager(SecondaryTierManager):
         config = offloading_spec.config
         self._engine_id = config.engine_id
         self._edge_stats = OffloadingConnectorStats() if edge_counters() else None
+        if self._edge_stats is not None:
+            for reason in ("key_capacity", "key_capacity_timeout"):
+                self._edge_stats.increase_counter(_LOOKUP_REJECT, 0, (reason,))
+            for reason in ("write_suspended", "queue_full", "host_byte_budget"):
+                self._edge_stats.increase_counter(_STORE_SKIPPED, 0, (reason,))
+            self._edge_stats.increase_counter(_SUFFIX_AFTER_LOCAL_HIT, 0)
+            self._edge_stats.increase_counter(_WIRE_PAGES_DISCARDED, 0)
+            self._edge_stats.set_gauge(_TRANSPORT_RESERVED, 0)
         self._edge_reserved_bytes = 0
         self._write_receipts = legacy_trace_enabled(
             os.getenv("EIC_WRITE_RECEIPTS") == "1"
