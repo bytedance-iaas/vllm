@@ -33,6 +33,8 @@ from vllm.v1.kv_offload.base import (
     LookupResult,
     Medium,
     OffloadingCounterMetadata,
+    OffloadingGaugeMetadata,
+    OffloadingMetricMetadata,
     OffloadingSpec,
     OffloadKey,
     ReqContext,
@@ -75,6 +77,7 @@ _LOOKUP_REJECT = "vllm:eic_lookup_reject"
 _SUFFIX_AFTER_LOCAL_HIT = "vllm:eic_suffix_lookup_after_local_hit"
 _STORE_SKIPPED = "vllm:offload_store_skipped"
 _WIRE_PAGES_DISCARDED = "vllm:eic_wire_pages_discarded"
+_TRANSPORT_RESERVED = "vllm:eic_transport_reserved_bytes"
 
 
 class _EicSuffixObserved:
@@ -318,6 +321,7 @@ class EicTierManager(SecondaryTierManager):
         config = offloading_spec.config
         self._engine_id = config.engine_id
         self._edge_stats = OffloadingConnectorStats() if edge_counters() else None
+        self._edge_reserved_bytes = 0
         self._write_receipts = legacy_trace_enabled(
             os.getenv("EIC_WRITE_RECEIPTS") == "1"
         )
@@ -1837,6 +1841,8 @@ class EicTierManager(SecondaryTierManager):
                 self._reject_job(job, "host_byte_budget")
                 return
             self._budget_leases[job.job_id] = lease
+            if self._edge_stats is not None:
+                self._edge_reserved_bytes += lease.nbytes
         executor = self._read_executor if load else self._write_executor
         progress = _EicReadProgress() if load and self._direct_pages else None
         with self._read_admission_lock:
@@ -1914,6 +1920,8 @@ class EicTierManager(SecondaryTierManager):
         lease = self._budget_leases.pop(job_id, None)
         if lease is not None:
             lease.release()
+            if self._edge_stats is not None:
+                self._edge_reserved_bytes -= lease.nbytes
 
     def _release_read_slot(self) -> None:
         # Transport workers take the same lock when borrowing spare SDK lanes.
@@ -2080,15 +2088,32 @@ class EicTierManager(SecondaryTierManager):
             self._lookup.mark_miss(missing)
             return
         state.missing.update(missing)
+        measure_fallback = self._edge_stats is not None and self._direct_pages
+        first_missing = last_missing = None
         for key in missing:
             position = context.get_offload_key_position(key)
-            if position is not None and (
-                state.first_gap is None or position < state.first_gap
-            ):
+            if position is None:
+                continue
+            if state.first_gap is None or position < state.first_gap:
                 state.first_gap = position
+            if measure_fallback:
+                first_missing = (
+                    position if first_missing is None else min(first_missing, position)
+                )
+                last_missing = (
+                    position if last_missing is None else max(last_missing, position)
+                )
+        # Count only positions proven contiguous and associated with a known
+        # failed load. Unknown lookup misses do not establish a fallback.
+        if first_missing is not None and last_missing is not None:
+            begin = first_missing - 128
+            if last_missing - begin == 128 * len(missing):
+                context.eic_recompute_span = (begin, last_missing)
 
     @classmethod
-    def build_metric_definitions(cls, extra_config):
+    def build_metric_definitions(
+        cls, extra_config: dict[str, Any]
+    ) -> dict[str, OffloadingMetricMetadata]:
         if not edge_counters():
             return {}
         return {
@@ -2104,11 +2129,18 @@ class EicTierManager(SecondaryTierManager):
             _WIRE_PAGES_DISCARDED: OffloadingCounterMetadata(
                 "Acknowledged direct pages unusable after a completed EIC read."
             ),
+            _TRANSPORT_RESERVED: OffloadingGaugeMetadata(
+                "Bytes reserved by active or draining EIC transport operations."
+            ),
         }
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats = self._edge_stats
-        if stats is None or stats.is_empty():
+        if stats is None:
+            return None
+        if self._host_budget is not None:
+            stats.set_gauge(_TRANSPORT_RESERVED, self._edge_reserved_bytes)
+        if stats.is_empty():
             return None
         self._edge_stats = OffloadingConnectorStats()
         return stats

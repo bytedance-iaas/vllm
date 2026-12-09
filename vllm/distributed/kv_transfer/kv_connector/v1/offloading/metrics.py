@@ -55,6 +55,7 @@ class _ConnectorMetricName:
     LOOKUP_SYNC_DELAY = "vllm:kv_offload_lookup_sync_delay_seconds"
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_lookup_async_delay_seconds"
     ALLOCATION_FAILURE = "vllm:kv_offload_allocation_failure"
+    EIC_FALLBACK_RECOMPUTE = "vllm:eic_fallback_recompute_tokens"
 
 
 class _TransferType:
@@ -81,6 +82,10 @@ TRANSFER_SIZE_BUCKETS = (
 
 def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
     return {
+        _ConnectorMetricName.EIC_FALLBACK_RECOMPUTE: OffloadingCounterMetadata(
+            documentation="Prompt tokens recomputed after a failed EIC read.",
+            labelnames=("reason",),
+        ),
         _TransferMetricName.LOAD_BYTES: OffloadingCounterMetadata(
             documentation="Total bytes loaded from offload storage to GPU.",
         ),

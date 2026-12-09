@@ -1516,6 +1516,22 @@ class OffloadingConnectorScheduler:
         for req_id, block_id_groups, is_full_table in yield_req_data(scheduler_output):
             req_status = self._req_status[req_id]
             req_status.update_offload_keys()
+            if _EDGE_COUNTERS and (
+                span := req_status.req_context.eic_recompute_span
+            ) is not None:
+                start = req_status.req.num_computed_tokens
+                end = start + scheduler_output.num_scheduled_tokens.get(req_id, 0)
+                tokens = min(span[1], end) - max(span[0], start)
+                if tokens > 0:
+                    self._connector_stats.increase_counter(
+                        _ConnectorMetricName.EIC_FALLBACK_RECOMPUTE,
+                        tokens,
+                        labelvalues=("read_unavailable",),
+                    )
+                if end > span[0]:
+                    req_status.req_context.eic_recompute_span = (
+                        (end, span[1]) if end < span[1] else None
+                    )
 
             if is_full_table:
                 for group_state in req_status.group_states:
