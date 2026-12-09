@@ -803,6 +803,28 @@ def test_partial_read_patience_preserves_majority_but_abort_retires(
     assert tier._pending_reads == 0
 
 
+@pytest.mark.parametrize(
+    ("total", "verified", "last_progress", "economic_deadline", "expected"),
+    [
+        (6849, 1536, 10.38, 16.0, 10.68),
+        (6849, 1536, 10.01, 16.0, None),
+        (6849, 1536, 10.38, 11.0, None),
+        (6849, 0, 10.38, 16.0, None),
+        (64, 16, 10.38, 16.0, None),
+    ],
+)
+def test_large_read_requires_contiguous_recent_and_economical_progress(
+    total, verified, last_progress, economic_deadline, expected
+):
+    progress = _EicReadProgress(
+        started_at=10.0,
+        economic_deadline=economic_deadline,
+        last_verified_at=last_progress,
+    )
+    result = progress.retry_at(10.40, total, verified)
+    assert result == (pytest.approx(expected) if expected is not None else None)
+
+
 def test_direct_page_accepts_any_single_certified_group() -> None:
     assert _is_certified_direct_page_group({4}, {4})
     assert _is_certified_direct_page_group({8}, {8})

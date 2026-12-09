@@ -74,6 +74,8 @@ _SINGLE_V5_READ_WINDOW_SETUP_SECONDS = 0.01
 _PCP_SINGLE_BATCH_READ_SLACK_SECONDS = 0.05
 _V5_RECOMPUTE_FRACTION = 0.65
 _V5_IO_DEADLINE_MULTIPLIER = 2.75
+_V5_PROGRESS_MIN_KEYS = 2048
+_V5_PROGRESS_STALL_SECONDS = 0.30
 _BOUNDED_REPLAY_TOKENS = 134
 _WRITE_COOLDOWN_SECONDS = 1.0
 
@@ -82,6 +84,7 @@ _SUFFIX_AFTER_LOCAL_HIT = "vllm:eic_suffix_lookup_after_local_hit"
 _STORE_SKIPPED = "vllm:offload_store_skipped"
 _WIRE_PAGES_DISCARDED = "vllm:eic_wire_pages_discarded"
 _TRANSPORT_RESERVED = "vllm:eic_transport_reserved_bytes"
+_READ_PROGRESS_DECISION = "vllm:eic_read_progress_decision"
 
 
 class _EicSuffixObserved:
@@ -119,6 +122,25 @@ class _EicLane:
 class _EicReadProgress:
     keys: list[OffloadKey] = field(default_factory=list)
     lock: LockType = field(default_factory=threading.Lock)
+    started_at: float = 0.0
+    economic_deadline: float | None = None
+    last_verified_at: float = 0.0
+
+    def retry_at(self, now: float, total: int, verified: int) -> float | None:
+        """Allow a progressing large read to finish inside its original budget."""
+        if (
+            self.economic_deadline is None
+            or total < _V5_PROGRESS_MIN_KEYS
+            or not verified
+            or now - self.last_verified_at >= _V5_PROGRESS_STALL_SECONDS
+        ):
+            return None
+        remaining_seconds = (now - self.started_at) * (total - verified) / verified
+        if now + remaining_seconds >= self.economic_deadline:
+            return None
+        return min(
+            self.economic_deadline, self.last_verified_at + _V5_PROGRESS_STALL_SECONDS
+        )
 
 
 @dataclass
@@ -1687,9 +1709,11 @@ class EicTierManager(SecondaryTierManager):
                     ):
                         successful.extend(accepted)
                         bytes_transferred += count
-                        if progress is not None:
+                        if progress is not None and accepted:
                             with progress.lock:
                                 progress.keys.extend(accepted)
+                                if progress.economic_deadline is not None:
+                                    progress.last_verified_at = time.monotonic()
                 else:
                     for page_batch in batched(pages, self._batch_chunks):
                         self._remaining_ms(deadline)
@@ -2103,7 +2127,12 @@ class EicTierManager(SecondaryTierManager):
             if self._edge_stats is not None:
                 self._edge_reserved_bytes += lease.nbytes
         executor = self._read_executor if load else self._write_executor
-        progress = _EicReadProgress() if load and self._direct_pages else None
+        progress = None
+        if load and self._direct_pages:
+            progress = _EicReadProgress()
+            if deadline is not None and len(job.keys) >= _V5_PROGRESS_MIN_KEYS:
+                progress.started_at = time.monotonic()
+                progress.economic_deadline = deadline
         with self._read_admission_lock:
             self._pending_reads += int(load)
             try:
@@ -2221,11 +2250,32 @@ class EicTierManager(SecondaryTierManager):
                         self._page_layout.partition(job.keys, job.chunk_ids).items()
                     )
                     prefix = self._verified_prefix(job.req_context, pages, loaded)
-                    if 2 * len(prefix) > len(job.keys):
+                    with progress.lock:
+                        retry_at = progress.retry_at(
+                            time.monotonic(), len(job.keys), len(prefix)
+                        )
+                    if retry_at is not None:
+                        self._pending[job_id] = job, future, retry_at
+                        if self._edge_stats is not None:
+                            self._edge_stats.increase_counter(
+                                _READ_PROGRESS_DECISION, labelvalues=("continue",)
+                            )
+                        continue
+                    if (
+                        progress.economic_deadline is None
+                        and 2 * len(prefix) > len(job.keys)
+                    ):
                         # Most of the useful prefix is ready. The SDK retains
                         # the economic deadline and the writer retains its slots.
                         self._pending[job_id] = job, future, None
                         continue
+                    if (
+                        progress.economic_deadline is not None
+                        and self._edge_stats is not None
+                    ):
+                        self._edge_stats.increase_counter(
+                            _READ_PROGRESS_DECISION, labelvalues=("retire",)
+                        )
                 del self._pending[job_id]
                 self._read_progress.pop(job_id, None)
                 releasable = None
