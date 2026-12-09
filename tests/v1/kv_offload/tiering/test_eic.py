@@ -243,11 +243,12 @@ def test_pcp_single_batch_read_allows_retry_within_economic_budget(
 
 @pytest.mark.parametrize("saturate_queue", [False, True])
 @pytest.mark.parametrize("fake_eic_transport", [False, True], indirect=True)
+@pytest.mark.parametrize("prefix_start", [0, 16_384])
 def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
-    fake_eic_transport, monkeypatch, tmp_path, saturate_queue
+    fake_eic_transport, monkeypatch, tmp_path, saturate_queue, prefix_start
 ):
     started, release = fake_eic_transport
-    monkeypatch.setenv("EIC_EARLY_PROMOTE_MAX_PROMPT_TOKENS", "16384")
+    monkeypatch.setenv("EIC_EARLY_PROMOTE_MAX_PROMPT_TOKENS", "0")
     options = {
         "type": "eic",
         "endpoint": "localhost:1",
@@ -280,10 +281,10 @@ def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
     )
     manager = TieringOffloadingSpec(config).get_manager()
     assert isinstance(manager, TieringOffloadingManager)
-    context = ReqContext(req_id="prefetch", prompt_tokens=8192)
+    context = ReqContext(req_id="prefetch", prompt_tokens=prefix_start + 8192)
     keys = [make_offload_key(bytes([i]), 4) for i in range(3)]
     for key, end in zip(keys, (128, 256, 512), strict=True):
-        context.set_offload_key_position(key, end)
+        context.set_offload_key_position(key, prefix_start + end)
     other = ReqContext(req_id="next", prompt_tokens=8192)
     other_keys = [make_offload_key(bytes([i]), 4) for i in (4, 5)]
     for key, end in zip(other_keys, (128, 256), strict=True):

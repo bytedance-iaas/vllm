@@ -197,14 +197,28 @@ class _EicLookup(AsyncLookupManager):
             # usable when the scheduler observes them after a model step.
             early = (
                 tier._early_promotions is not None
-                and length <= tier._early_prompt_limit
+                and (not tier._early_prompt_limit or length <= tier._early_prompt_limit)
             )
             started_ns = time.monotonic_ns() if transfer_id else 0
             hits = tier.exists(keys, time.monotonic() + budget, retry_transient=early)
             complete_ns = time.monotonic_ns() if transfer_id else 0
             if early:
                 assert tier._early_promotions is not None
-                ready = [key for key, hit in zip(keys, hits, strict=True) if hit]
+                by_end = {
+                    position: (key, hit)
+                    for key, hit in zip(keys, hits, strict=True)
+                    if get_offload_group_idx(key) in tier._canonical_groups
+                    and (position := req_context.get_offload_key_position(key))
+                    is not None
+                }
+                ready = []
+                if by_end:
+                    begin = min(by_end)
+                    for end in range(begin, begin + 128 * len(by_end), 128):
+                        match = by_end.get(end)
+                        if match is None or not match[1]:
+                            break
+                        ready.append(match[0])
                 if ready:
                     # A full queue leaves the probe result for foreground lookup.
                     with suppress(Full):
@@ -625,13 +639,16 @@ class EicTierManager(SecondaryTierManager):
         self._budget_leases: dict[int, HostByteLease | RankByteLease] = {}
         self._rejected: list[tuple[TransferJob, JobResult]] = []
         self._pending_reads = 0
+        self._borrowed_read_lanes = 0
         self._read_deadlines: dict[str, float] = {}
-        self._early_prompt_limit = int(
-            os.getenv("EIC_EARLY_PROMOTE_MAX_PROMPT_TOKENS", "0")
-        )
+        early_limit = os.getenv("EIC_EARLY_PROMOTE_MAX_PROMPT_TOKENS")
+        self._early_prompt_limit = int(early_limit) if early_limit is not None else 0
         self._early_promotions: Queue[tuple[ReqContext, list[OffloadKey]]] | None = (
-            Queue(maxsize=self._max_pending_reads)
-            if direct_pages and self._early_prompt_limit > 0 and read_lanes
+            Queue(maxsize=max(16, 2 * read_lanes))
+            if direct_pages
+            and early_limit is not None
+            and self._early_prompt_limit >= 0
+            and read_lanes
             else None
         )
         self._lookup = _EicLookup(self, max_lookup_keys)
@@ -1420,13 +1437,20 @@ class EicTierManager(SecondaryTierManager):
         if not (self._read_borrow_executor or self._read_batch_executor):
             return None
         with self._read_admission_lock:
-            # A second admitted job takes priority even before its worker runs.
-            if self._pending_reads != 1:
+            # Reserve one lane per admitted job even before its worker runs.
+            if self._pending_reads + self._borrowed_read_lanes >= self._read_lane_count:
                 return None
             try:
-                return self._read_lanes.get_nowait()
+                lane = self._read_lanes.get_nowait()
             except Empty:
                 return None
+            self._borrowed_read_lanes += 1
+            return lane
+
+    def _return_borrowed_read_lane(self, lane: _EicLane) -> None:
+        with self._read_admission_lock:
+            self._read_lanes.put(lane)
+            self._borrowed_read_lanes -= 1
 
     def _load_page_batches(
         self,
@@ -1474,7 +1498,7 @@ class EicTierManager(SecondaryTierManager):
                 yield primary
                 yield borrowed.result()
             finally:
-                self._read_lanes.put(spare)
+                self._return_borrowed_read_lane(spare)
             current = next(batches, None)
 
     def _load_page_window(
@@ -1518,13 +1542,13 @@ class EicTierManager(SecondaryTierManager):
                         try:
                             schedule(lane)
                         except BaseException:
-                            self._read_lanes.put(lane)
+                            self._return_borrowed_read_lane(lane)
                             raise
                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
                     lane = pending.pop(future)
                     if lane is not primary_lane:
-                        self._read_lanes.put(lane)
+                        self._return_borrowed_read_lane(lane)
                     try:
                         result = future.result()
                     except Exception as exc:
@@ -1537,7 +1561,7 @@ class EicTierManager(SecondaryTierManager):
             wait(pending)
             for lane in pending.values():
                 if lane is not primary_lane:
-                    self._read_lanes.put(lane)
+                    self._return_borrowed_read_lane(lane)
 
     def _transfer_on_lane(
         self,
@@ -1784,7 +1808,7 @@ class EicTierManager(SecondaryTierManager):
             return
         while self.can_stage_promotion(staged_jobs):
             try:
-                context, keys = queue.get_nowait()
+                context, prefix = queue.get_nowait()
             except Empty:
                 break
             if context.request_finished:
@@ -1792,18 +1816,7 @@ class EicTierManager(SecondaryTierManager):
             state = context.get_state(_EicReadState)
             if state is not None and (state.active_job is not None or state.missing):
                 continue
-            by_end = {
-                context.get_offload_key_position(key): key
-                for key in keys
-                if get_offload_group_idx(key) in self._canonical_groups
-            }
-            prefix = []
-            for end in range(128, 128 * (len(by_end) + 1), 128):
-                if end not in by_end:
-                    break
-                prefix.append(by_end[end])
-            if prefix:
-                yield context, prefix
+            yield context, prefix
         if not queue.empty():
             logger.info_once(
                 "Retaining EIC prefix promotions while the read queue is full"
