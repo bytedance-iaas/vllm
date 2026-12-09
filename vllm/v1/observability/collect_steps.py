@@ -9,12 +9,16 @@ from dataclasses import asdict
 from pathlib import Path
 
 from vllm.v1.observability.step_ring import ForwardStepRecord, read_forward_step_ring
+from vllm.v1.observability.transfer_ring import SendStageRecord, read_send_stage_ring
 
 
 def capture(
     directory: Path, ranks: list[int], seconds: int
-) -> dict[int, dict[int, ForwardStepRecord]]:
+) -> tuple[
+    dict[int, dict[int, ForwardStepRecord]], dict[int, dict[int, SendStageRecord]]
+]:
     observed: dict[int, dict[int, ForwardStepRecord]] = {rank: {} for rank in ranks}
+    sends: dict[int, dict[int, SendStageRecord]] = {rank: {} for rank in ranks}
     begin_ns = time.monotonic_ns()
     deadline_ns = begin_ns + seconds * 1_000_000_000
     while True:
@@ -29,13 +33,25 @@ def capture(
                 for step, row in samples.items()
                 if begin_ns <= row.start_ns <= deadline_ns
             )
+            try:
+                stages = read_send_stage_ring(directory / f"vllm_pd_send_r{rank}.bin")
+            except FileNotFoundError:
+                continue
+            sends[rank].update(
+                (seq, row)
+                for seq, row in stages.items()
+                if begin_ns <= row.done_ns <= deadline_ns
+            )
         pending_ns = deadline_ns - time.monotonic_ns()
         if pending_ns <= 0:
-            return observed
+            return observed, sends
         time.sleep(min(1, pending_ns / 1_000_000_000))
 
 
-def trace(samples: dict[int, dict[int, ForwardStepRecord]]) -> dict:
+def trace(
+    samples: dict[int, dict[int, ForwardStepRecord]],
+    sends: dict[int, dict[int, SendStageRecord]] | None = None,
+) -> dict:
     def forward_duration(rank, step):
         return samples[rank][step].gpu_forward_ns
 
@@ -80,11 +96,41 @@ def trace(samples: dict[int, dict[int, ForwardStepRecord]]) -> dict:
                     "args": args,
                 }
             )
+        if sends and sends.get(rank):
+            events.append(
+                {
+                    "name": "thread_name",
+                    "ph": "M",
+                    "pid": rank,
+                    "tid": 1,
+                    "args": {"name": "Mooncake send"},
+                }
+            )
+            for row in sorted(sends[rank].values(), key=lambda row: row.submit_ns):
+                for name, start, end in (
+                    ("P ready to RDMA submit", row.ready_ns, row.submit_ns),
+                    ("P RDMA executor", row.submit_ns, row.done_ns),
+                ):
+                    events.append(
+                        {
+                            "name": name,
+                            "cat": "mooncake",
+                            "ph": "X",
+                            "pid": rank,
+                            "tid": 1,
+                            "ts": start / 1000,
+                            "dur": (end - start) / 1000,
+                            "args": {"transfer_digest": row.transfer_digest},
+                        }
+                    )
     return {
         "traceEvents": events,
         "displayTimeUnit": "ms",
         "otherData": {
             "samples_by_rank": {rank: len(rows) for rank, rows in samples.items()},
+            "send_samples_by_rank": (
+                {rank: len(rows) for rank, rows in sends.items()} if sends else {}
+            ),
             "complete_steps": len(complete_steps),
             "mean_rank_gpu_forward_spread_ns": (
                 sum(spreads.values()) / len(spreads) if spreads else None
@@ -102,11 +148,11 @@ def main() -> None:
     args = parser.parse_args()
     if len(set(args.ranks)) != len(args.ranks) or min(args.ranks) < 0:
         parser.error("--ranks requires distinct, nonnegative rank indices")
-    data = capture(args.directory, args.ranks, args.seconds)
+    data, sends = capture(args.directory, args.ranks, args.seconds)
     if not any(data.values()):
         raise SystemExit("No forward step records collected")
     with args.output.open("x") as output:
-        json.dump(trace(data), output, separators=(",", ":"))
+        json.dump(trace(data, sends), output, separators=(",", ":"))
         output.write("\n")
 
 

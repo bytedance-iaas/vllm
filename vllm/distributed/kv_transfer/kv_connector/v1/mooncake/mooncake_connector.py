@@ -96,6 +96,7 @@ from vllm.v1.observability.level import (
     edge_counters,
     legacy_trace_enabled,
 )
+from vllm.v1.observability.transfer_ring import MooncakeSendStageRing
 from vllm.v1.request import RequestStatus
 from vllm.v1.worker.utils import select_common_block_size
 
@@ -804,6 +805,7 @@ class SendBlockMeta:
     notify_scheduler: bool = True
     awaiting_gpu_writes: bool = False
     pinned_at: float | None = None
+    ready_ns: int = 0
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -1501,6 +1503,7 @@ class MooncakeConnectorScheduler:
 
 
 class MooncakeConnectorWorker:
+    _send_stage_ring: MooncakeSendStageRing | None = None
     """Implementation of Worker side methods."""
 
     def __init__(
@@ -1729,6 +1732,13 @@ class MooncakeConnectorWorker:
         self._encoder = msgspec.msgpack.Encoder()
         self._xfer_meta_decoder = msgspec.msgpack.Decoder(MooncakeXferMetadata)
         self._xfer_resp_decoder = msgspec.msgpack.Decoder(MooncakeXferResponse)
+        if (
+            ENGINE_LEVEL is not None
+            and ENGINE_LEVEL >= ObsLevel.L1_STEP
+            and self.is_sender_worker
+            and vllm_config.is_dsv41_full_prefill_mooncake
+        ):
+            self._send_stage_ring = MooncakeSendStageRing(parallel_config.rank)
 
     def _sync_block_size_with_kernel(self) -> None:
         # When speculative decoding (e.g. Eagle) is enabled, the main model
@@ -1774,6 +1784,9 @@ class MooncakeConnectorWorker:
         if not self.is_kv_producer and self.receiver_loop.is_running():
             self.receiver_loop.call_soon_threadsafe(self.receiver_loop.stop)
             self._mooncake_receiver_t.join()
+        if self._send_stage_ring is not None:
+            self._send_stage_ring.close()
+            self._send_stage_ring = None
 
     async def register_worker_with_bootstrap(self):
         if not self.is_sender_worker or self.pcp_rank != 0:
@@ -2348,7 +2361,12 @@ class MooncakeConnectorWorker:
 
             if src_ptrs:
                 remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
-                submitted_ns = time.monotonic_ns() if slot_sample is not None else 0
+                send_stages = self._send_stage_ring
+                submitted_ns = (
+                    time.monotonic_ns()
+                    if slot_sample is not None or send_stages is not None
+                    else 0
+                )
                 transfer = self.sender_loop.run_in_executor(
                     self._sender_executor,
                     self._send_blocks,
@@ -2372,6 +2390,14 @@ class MooncakeConnectorWorker:
                             raise
                 if cancelled:
                     raise asyncio.CancelledError
+
+                if ret_value == 0 and send_stages is not None:
+                    done_ns = time.monotonic_ns()
+                    for _, send in ok_ready_reqs:
+                        if send.ready_ns:
+                            send_stages.record(
+                                send.transfer_id, send.ready_ns, submitted_ns, done_ns
+                            )
 
                 if ret_value == 0 and slot_sample is not None:
                     logger.info(
@@ -3467,6 +3493,8 @@ class MooncakeConnectorWorker:
                     send_meta.expire_time = (
                         time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
                     )
+                    if self._send_stage_ring is not None and send_meta.notify_scheduler:
+                        send_meta.ready_ns = time.monotonic_ns()
                     send_meta.ready.set()
             else:
                 # From update_state_after_alloc(),
@@ -3500,6 +3528,8 @@ class MooncakeConnectorWorker:
                 send_meta.expire_time = (
                     time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
                 )
+                if self._send_stage_ring is not None:
+                    send_meta.ready_ns = time.monotonic_ns()
                 send_meta.ready.set()
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):

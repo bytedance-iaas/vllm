@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import hashlib
 import struct
 from dataclasses import replace
 
@@ -11,6 +12,10 @@ from vllm.v1.observability.step_ring import (
     ForwardStepRecord,
     ForwardStepRing,
     read_forward_step_ring,
+)
+from vllm.v1.observability.transfer_ring import (
+    MooncakeSendStageRing,
+    read_send_stage_ring,
 )
 
 
@@ -122,3 +127,22 @@ def test_perfetto_uses_cpu_clock_and_only_compares_complete_steps():
     events = [event for event in data["traceEvents"] if event["ph"] == "X"]
     assert all(event["dur"] == 1 for event in events)
     assert [event["args"].get("slowest_rank_id") for event in events] == [1, None, 1]
+
+
+def test_terminal_mooncake_send_has_two_joinable_intervals(tmp_path):
+    ring = MooncakeSendStageRing(0, tmp_path)
+    path = tmp_path / "vllm_pd_send_r0.bin"
+    try:
+        ring.record("pd-test", 5_000, 15_000, 30_000)
+        samples = read_send_stage_ring(path)
+        assert list(samples) == [2]
+        assert samples[2].transfer_digest == hashlib.blake2b(
+            b"pd-test", digest_size=16
+        ).hexdigest()
+        result = trace({0: {}}, {0: samples})
+        sends = [event for event in result["traceEvents"] if event["ph"] == "X"]
+        assert [(event["ts"], event["dur"]) for event in sends] == [(5, 10), (15, 15)]
+        assert result["otherData"]["send_samples_by_rank"] == {0: 1}
+    finally:
+        ring.close()
+    assert not path.exists()
