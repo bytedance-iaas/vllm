@@ -83,6 +83,11 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+from vllm.v1.observability.level import (
+    ENGINE_LEVEL,
+    ObsLevel,
+    legacy_trace_enabled,
+)
 from vllm.v1.request import RequestStatus
 from vllm.v1.worker.utils import select_common_block_size
 
@@ -1506,6 +1511,8 @@ class MooncakeConnectorWorker:
         self._collect_pcp_send = kv_transfer_config.get_from_extra_config(
             "observe_pcp_sender", False
         )
+        if ENGINE_LEVEL is not None and ENGINE_LEVEL < ObsLevel.L3_CANARY:
+            self._collect_pcp_send = False
         if type(self._collect_pcp_send) is not bool or (
             self._collect_pcp_send
             and not vllm_config.is_dsv41_full_prefill_mooncake
@@ -1517,7 +1524,8 @@ class MooncakeConnectorWorker:
         self.is_kv_producer: bool = kv_transfer_config.kv_role == "kv_producer"
         self.is_kv_consumer: bool = kv_transfer_config.kv_role == "kv_consumer"
         self._observe_d_ready = (
-            self.is_kv_consumer and os.getenv("DSV41_OBSERVE_D_READY") == "1"
+            self.is_kv_consumer
+            and legacy_trace_enabled(os.getenv("DSV41_OBSERVE_D_READY") == "1")
         )
         self.num_sender_workers = kv_transfer_config.kv_connector_extra_config.get(
             "num_workers", 10

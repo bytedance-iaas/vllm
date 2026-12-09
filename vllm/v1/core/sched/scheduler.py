@@ -73,6 +73,7 @@ from vllm.v1.metrics.stats import (
     RequestSpecDecodeMetrics,
     SchedulerStats,
 )
+from vllm.v1.observability.level import legacy_trace_enabled
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
@@ -176,7 +177,7 @@ class Scheduler(SchedulerInterface):
         self.pd_timing_epoch = (
             kv_transfer_config.engine_id
             if kv_transfer_config is not None
-            and os.getenv("DSV41_PD_STAGE_TIMING") == "1"
+            and legacy_trace_enabled(os.getenv("DSV41_PD_STAGE_TIMING") == "1")
             else None
         )
         if kv_transfer_config is not None:

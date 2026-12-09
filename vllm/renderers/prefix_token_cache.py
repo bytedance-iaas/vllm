@@ -35,11 +35,14 @@ from time import perf_counter
 import regex as re
 
 from vllm.logger import init_logger
+from vllm.v1.observability.level import legacy_trace_enabled
 
 logger = init_logger(__name__)
 
 PREFIX_TOKEN_CACHE_ENABLED = os.getenv("DSV41_PREFIX_TOKEN_CACHE") == "1"
-LOG_PREFIX_TOKEN_CACHE_TIMING = os.getenv("DSV41_PREFIX_TOKEN_CACHE_TIMING") == "1"
+LOG_PREFIX_TOKEN_CACHE_TIMING = legacy_trace_enabled(
+    os.getenv("DSV41_PREFIX_TOKEN_CACHE_TIMING") == "1", ingress=True
+)
 # Set only at the authenticated dedicated render endpoint. Each cache also
 # belongs to one tokenizer/backend instance.
 CachePrincipal = tuple[bytes, str | None]
@@ -157,10 +160,14 @@ class PrefixTokenCache:
         return self._pattern.search(text) is not None
 
     def encode(
-        self, text: str, scope: CacheScope | None = None, *, max_tokens: int | None = None
+        self,
+        text: str,
+        scope: CacheScope | None = None,
+        *,
+        max_tokens: int | None = None,
     ) -> list[int]:
         """The ids of `text` encoded without special tokens."""
-        started = perf_counter()
+        started = perf_counter() if LOG_PREFIX_TOKEN_CACHE_TIMING else 0.0
         cuts = []
         for match in self._pattern.finditer(text):
             cuts.append(match.end())
@@ -175,9 +182,9 @@ class PrefixTokenCache:
         best, head = -1, None
         hit_id: int | None = None  # the entry this prompt extends
         hit_n = 0
-        lookup = perf_counter()
+        lookup = perf_counter() if LOG_PREFIX_TOKEN_CACHE_TIMING else 0.0
         with self._lock:
-            acquired = perf_counter()
+            acquired = perf_counter() if LOG_PREFIX_TOKEN_CACHE_TIMING else 0.0
             for i in range(len(digests) - 1, -1, -1):
                 hit = self._by_digest.get(digests[i])
                 if hit is not None:
@@ -185,7 +192,7 @@ class PrefixTokenCache:
                     self._entries.move_to_end(hit[0])
                     head = self._entries[hit[0]][0][: hit[1]]
                     break
-        lookup_done = perf_counter()
+        lookup_done = perf_counter() if LOG_PREFIX_TOKEN_CACHE_TIMING else 0.0
         ids = head if head is not None else array.array("i")
         start = cuts[best] if best >= 0 else 0
         pieces, ends, p = [], [], start
@@ -228,9 +235,9 @@ class PrefixTokenCache:
                     self._verifying -= 1
                     self._verify_left -= int(matches)
                     self.enabled &= matches
-        inserting = perf_counter()
+        inserting = perf_counter() if LOG_PREFIX_TOKEN_CACHE_TIMING else 0.0
         with self._lock:
-            insert_acquired = perf_counter()
+            insert_acquired = perf_counter() if LOG_PREFIX_TOKEN_CACHE_TIMING else 0.0
             if (
                 len(ids) > MAX_TOKENS
                 or (max_tokens is not None and len(ids) > max_tokens)

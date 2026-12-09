@@ -52,6 +52,7 @@ from vllm.v1.kv_offload.tiering.host_budget import (
     RankByteBudget,
     RankByteLease,
 )
+from vllm.v1.observability.level import legacy_trace_enabled
 
 logger = init_logger(__name__)
 
@@ -298,9 +299,15 @@ class EicTierManager(SecondaryTierManager):
             raise ValueError("EIC direct layout requires one GPU block per chunk")
         config = offloading_spec.config
         self._engine_id = config.engine_id
-        self._write_receipts = os.getenv("EIC_WRITE_RECEIPTS") == "1"
-        self._read_receipts = os.getenv("EIC_READ_RECEIPTS") == "1"
-        self._pd_stage_timing = os.getenv("DSV41_PD_STAGE_TIMING") == "1"
+        self._write_receipts = legacy_trace_enabled(
+            os.getenv("EIC_WRITE_RECEIPTS") == "1"
+        )
+        self._read_receipts = legacy_trace_enabled(
+            os.getenv("EIC_READ_RECEIPTS") == "1"
+        )
+        self._pd_stage_timing = legacy_trace_enabled(
+            os.getenv("DSV41_PD_STAGE_TIMING") == "1"
+        )
         self._stalled_write: int | None = None
         self._write_resume_at = 0.0
         self._write_probe: int | None = None
@@ -1320,7 +1327,7 @@ class EicTierManager(SecondaryTierManager):
     ) -> JobResult:
         pooled = load and self._read_lane_count > 0
         if pooled and (self._read_borrow_executor or self._read_batch_executor):
-            started = time.monotonic_ns()
+            started = time.monotonic_ns() if self._read_receipts else 0
             try:
                 remaining = self._remaining_ms(deadline)
                 lane = self._read_lanes.get(

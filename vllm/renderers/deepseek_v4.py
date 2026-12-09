@@ -119,15 +119,18 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
             self._apply_chat_template_async = self._submit_chat_template
 
     def _submit_chat_template(self, **kwargs):
-        queued = perf_counter()
+        apply = partial(self._apply_chat_template, **kwargs)
+        if LOG_PREFIX_TOKEN_CACHE_TIMING:
+            queued = perf_counter()
 
-        def apply():
-            if LOG_PREFIX_TOKEN_CACHE_TIMING:
+            def timed_apply():
                 logger.info(
                     "DSV41 render executor wait_ms=%.3f",
                     (perf_counter() - queued) * 1_000,
                 )
-            return self._apply_chat_template(**kwargs)
+                return self._apply_chat_template(**kwargs)
+
+            apply = timed_apply
 
         run = partial(copy_context().run, apply)
         return asyncio.get_running_loop().run_in_executor(self._executor, run)
@@ -135,7 +138,7 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
     def _tokenize_prompt(
         self, prompt: TextPrompt, params: TokenizeParams
     ) -> TokensPrompt:
-        started = perf_counter()
+        started = perf_counter() if LOG_PREFIX_TOKEN_CACHE_TIMING else 0.0
         tagged = prompt["prompt"]
         ids = None
         if isinstance(tagged, PrefixCacheText):
