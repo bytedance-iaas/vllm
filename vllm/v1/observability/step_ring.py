@@ -149,3 +149,64 @@ class ForwardStepRing:
     def close(self) -> None:
         self._ring.close()
         self._path.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True, slots=True)
+class ForwardStepRecord:
+    step_id: int
+    start_ns: int
+    launch_ns: int
+    gpu_forward_ns: int
+    num_tokens_actual: int
+    num_tokens_padded: int
+    pcp_pad_tokens: int | None
+    cudagraph_num_paddings: int | None
+    num_reqs: int
+    cudagraph_mode: int
+    inter_forward_gap_gpu_ns: int | None
+
+
+def read_forward_step_ring(path: Path) -> dict[int, ForwardStepRecord]:
+    """Read the records whose writer sequence remained stable during the copy."""
+    records = {}
+    with (
+        path.open("rb") as fd,
+        mmap.mmap(fd.fileno(), 0, access=mmap.ACCESS_READ) as ring,
+    ):
+        if len(ring) != _RECORDS * _RECORD_BYTES:
+            raise ValueError(f"Invalid forward step ring size for {path}")
+        for offset in range(0, len(ring), _RECORD_BYTES):
+            (before,) = _SEQUENCE.unpack_from(ring, offset)
+            if not before or before & 1:
+                continue
+            payload = ring[offset + _SEQUENCE.size : offset + _RECORD_BYTES]
+            (after,) = _SEQUENCE.unpack_from(ring, offset)
+            if before != after:
+                continue
+            (
+                start_ns,
+                launch_ns,
+                gpu_forward_ns,
+                actual_tokens,
+                padded_tokens,
+                pcp_padding,
+                graph_padding,
+                num_reqs,
+                graph_mode,
+                gap_ns,
+            ) = _PAYLOAD.unpack(payload)
+            step_id = before // 2
+            records[step_id] = ForwardStepRecord(
+                step_id,
+                start_ns,
+                launch_ns,
+                gpu_forward_ns,
+                actual_tokens,
+                padded_tokens,
+                None if pcp_padding == _UNKNOWN_PADDING else pcp_padding,
+                None if graph_padding == _UNKNOWN_PADDING else graph_padding,
+                num_reqs,
+                graph_mode,
+                None if gap_ns < 0 else gap_ns,
+            )
+    return records

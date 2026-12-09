@@ -5,7 +5,7 @@ import struct
 
 import torch
 
-from vllm.v1.observability.step_ring import ForwardStepRing
+from vllm.v1.observability.step_ring import ForwardStepRing, read_forward_step_ring
 
 
 class FakeEvent:
@@ -65,5 +65,28 @@ def test_forward_ring_drops_when_all_events_are_in_flight(monkeypatch, tmp_path)
         assert ring.begin(8, 8, 1, 0, pcp=False) is None
         assert len(ring._pending) == 15
         assert ring._previous.step == 1
+    finally:
+        ring.close()
+
+
+
+def test_forward_ring_reader_skips_uncommitted_and_preserves_unknown(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    ring = ForwardStepRing(0, tmp_path)
+    path = tmp_path / "vllm_step_ring_r0.bin"
+    try:
+        for _ in range(4):
+            ring.end(ring.begin(15, 16, 2, 2, pcp=True))
+        records = read_forward_step_ring(path)
+        assert list(records) == [1, 2]
+        assert records[1].pcp_pad_tokens is None
+        assert records[2].cudagraph_num_paddings is None
+        assert records[2].num_tokens_actual == 15
+        assert records[2].cudagraph_mode == 2
+        assert records[1].inter_forward_gap_gpu_ns is None
+        struct.pack_into("<Q", ring._ring, 128, 5)
+        assert list(read_forward_step_ring(path)) == [1]
     finally:
         ring.close()
