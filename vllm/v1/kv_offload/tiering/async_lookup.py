@@ -30,8 +30,9 @@ lookup() accumulates new keys in _lookup_batch without touching the queue.
 flush() is called once per step from the tier's on_schedule_end(), posting
 the entire batch as a single queue item so the background thread sees one
 batch per step.
-Results are drained on the first lookup after each flush, at flush(), and
-after worker shutdown. In-flight lookups with no remaining request references
+Results are posted after each backend batch and drained on the first lookup
+after a flush, when lookup credits run out, at flush(), and after shutdown.
+In-flight lookups with no remaining request references
 are retained until their results are drained, allowing new requests to share
 the same probe.
 """
@@ -163,13 +164,22 @@ class AsyncLookupManager(ABC):
             self._need_to_drain = False
         req_id = req_context.req_id
         state = self._lookup_state.get(key)
+        if state is None and (
+            self._max_outstanding_keys is not None
+            and self._outstanding_keys >= self._max_outstanding_keys
+            and not self._pending_results.empty()
+        ):
+            # The worker has posted completions since this step started.
+            # Drain on the owner thread to return credits without racing
+            # key cleanup or allowing obsolete generations to release them.
+            self.drain_results()
+            state = self._lookup_state.get(key)
         if state is None:
             if (
                 self._max_outstanding_keys is not None
                 and self._outstanding_keys >= self._max_outstanding_keys
             ):
-                self.on_capacity_rejected()
-                return False
+                return self.on_capacity_rejected(req_context)
             state = LookupState(generation=self._next_generation)
             self._next_generation += 1
             self._outstanding_keys += 1
@@ -179,9 +189,9 @@ class AsyncLookupManager(ABC):
         self._req_keys.setdefault(req_id, set()).add(key)
         return state.result
 
-    def on_capacity_rejected(self) -> None:
-        """Handle a rejected lookup on the owner thread."""
-        return None
+    def on_capacity_rejected(self, req_context: ReqContext) -> bool | None:
+        """Return the tier's policy when a new key has no lookup credit."""
+        return False
 
     def flush(self) -> None:
         """Post this step's accumulated keys to the worker thread.
@@ -291,7 +301,6 @@ class AsyncLookupManager(ABC):
             if not batches:
                 continue
 
-            results: list[tuple[OffloadKey, int, bool]] = []
             for req_context, entries in batches.values():
                 keys = [key for key, _ in entries]
                 try:
@@ -307,9 +316,11 @@ class AsyncLookupManager(ABC):
                     )
                     hits = [False] * len(keys)
 
-                for (key, generation), hit in zip(entries, hits):
-                    results.append((key, generation, hit))
-
-            # Post the entire batch as one item — no lock needed.
-            if results:
-                self._pending_results.put(results)
+                # Publish this backend call's completions before starting
+                # the next request. A slow batch must not hold earlier credits.
+                self._pending_results.put(
+                    [
+                        (key, generation, hit)
+                        for (key, generation), hit in zip(entries, hits)
+                    ]
+                )

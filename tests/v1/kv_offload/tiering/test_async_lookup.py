@@ -134,6 +134,41 @@ class TestAsyncLookupManager:
             release_probe.set()
             mgr.shutdown()
 
+    def test_completed_batch_returns_credit_while_next_request_is_still_in_io(self):
+        first, slow, later = (_key(i) for i in range(1, 4))
+        slow_started = threading.Event()
+        release_slow = threading.Event()
+
+        class BlockingLookupManager(InMemoryLookupManager):
+            def batch_lookup(self, keys, req_context):
+                if req_context.req_id == "slow":
+                    slow_started.set()
+                    assert release_slow.wait(timeout=5)
+                return super().batch_lookup(keys, req_context)
+
+            def on_capacity_rejected(self, req_context):
+                return None
+
+        mgr = BlockingLookupManager({first, slow, later}, max_outstanding_keys=2)
+        first_ctx, slow_ctx, later_ctx = _ctx("first"), _ctx("slow"), _ctx("later")
+        try:
+            assert mgr.lookup(first, first_ctx) is None
+            assert mgr.lookup(slow, slow_ctx) is None
+            # This request is deferred, with no negative verdict or queued work.
+            assert mgr.lookup(later, later_ctx) is None
+            assert later not in mgr._lookup_state
+            mgr.flush()
+            assert slow_started.wait(timeout=5)
+            assert mgr.lookup(later, later_ctx) is None
+            assert mgr._lookup_state[later].phase is LookupPhase.PENDING
+            assert mgr.lookup(first, first_ctx) is True
+            mgr.flush()
+        finally:
+            release_slow.set()
+            mgr.shutdown()
+        assert mgr.lookup(slow, slow_ctx) is True
+        assert mgr.lookup(later, later_ctx) is True
+
     def test_context_independent_tier_merges_distinct_requests(self):
         key_a, key_b = _key(1), _key(2)
         mgr = InMemoryLookupManager({key_a}, context_independent=True)

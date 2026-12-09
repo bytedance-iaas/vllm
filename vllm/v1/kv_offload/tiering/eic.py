@@ -124,6 +124,12 @@ class _EicReadState:
     first_gap: int | None = None
 
 
+@dataclass(slots=True)
+class _EicLookupQuotaWait:
+    deadline: float
+    expired: bool = False
+
+
 class _EicLookup(AsyncLookupManager):
     def __init__(self, tier: EicTierManager, max_outstanding_keys: int):
         self._tier = tier
@@ -133,9 +139,29 @@ class _EicLookup(AsyncLookupManager):
             context_independent=not tier._read_recompute_tokens_per_second,
         )
 
-    def on_capacity_rejected(self) -> None:
-        if (stats := self._tier._edge_stats) is not None:
-            stats.increase_counter(_LOOKUP_REJECT, labelvalues=("key_capacity",))
+    def on_capacity_rejected(self, req_context: ReqContext) -> bool | None:
+        tier = self._tier
+        now = time.monotonic()
+        wait = req_context.get_state(_EicLookupQuotaWait)
+        if wait is None:
+            seconds = tier._read_timeout_ms / 1_000 or 60.0
+            wait = _EicLookupQuotaWait(now + seconds)
+            req_context.set_state(wait)
+            if tier._edge_stats is not None:
+                tier._edge_stats.increase_counter(
+                    _LOOKUP_REJECT, labelvalues=("key_capacity",)
+                )
+        if now < wait.deadline:
+            return None
+        if not wait.expired:
+            wait.expired = True
+            if tier._edge_stats is not None:
+                tier._edge_stats.increase_counter(
+                    _LOOKUP_REJECT, labelvalues=("key_capacity_timeout",)
+                )
+        # Abandon the lookup for this request only. Shared entries still
+        # receive their backend verdict and can serve other requests.
+        return False
 
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
@@ -1660,6 +1686,9 @@ class EicTierManager(SecondaryTierManager):
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
         if req_context.request_finished:
+            return LookupResult.MISS
+        quota_wait = req_context.get_state(_EicLookupQuotaWait)
+        if quota_wait is not None and quota_wait.expired:
             return LookupResult.MISS
         state = req_context.get_state(_EicReadState)
         if state is not None:
