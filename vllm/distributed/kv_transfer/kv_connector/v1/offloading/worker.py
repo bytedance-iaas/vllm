@@ -300,10 +300,7 @@ class OffloadingConnectorWorker:
             job_id = transfer_result.job_id
             assert transfer_result.success
             is_load = job_id in self._load_jobs
-            if (
-                transfer_result.transfer_time is not None
-                and transfer_result.transfer_size is not None
-            ):
+            if transfer_result.transfer_size is not None:
                 if is_load:
                     stats = self._connector_worker_meta.transfer_stats.load
                 else:

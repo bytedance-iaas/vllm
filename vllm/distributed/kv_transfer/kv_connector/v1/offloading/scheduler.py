@@ -61,10 +61,12 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+from vllm.v1.observability.level import detailed_transfers
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
+_DETAILED_OFFLOAD_METRICS = detailed_transfers()
 
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
@@ -1259,17 +1261,18 @@ class OffloadingConnectorScheduler:
         if request.skip_reading_prefix_cache:
             num_hit_tokens = 0
         else:
-            lookup_start = time.monotonic()
+            lookup_start = time.monotonic() if _DETAILED_OFFLOAD_METRICS else None
             num_hit_tokens = self._lookup(req_status, max_num_new_tokens)
-            self._connector_stats.observe_histogram(
-                _ConnectorMetricName.LOOKUP_SYNC_DELAY,
-                time.monotonic() - lookup_start,
-            )
-            if num_hit_tokens is None:
-                if req_status.deferred_lookup_start_time is None:
-                    req_status.deferred_lookup_start_time = lookup_start
-            else:
-                self._maybe_observe_lookup_async_delay(req_status)
+            if lookup_start is not None:
+                self._connector_stats.observe_histogram(
+                    _ConnectorMetricName.LOOKUP_SYNC_DELAY,
+                    time.monotonic() - lookup_start,
+                )
+                if num_hit_tokens is None:
+                    if req_status.deferred_lookup_start_time is None:
+                        req_status.deferred_lookup_start_time = lookup_start
+                else:
+                    self._maybe_observe_lookup_async_delay(req_status)
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
 
         sync_load = self._reserve_sync_load(
@@ -2239,10 +2242,11 @@ class OffloadingConnectorScheduler:
                     _TransferMetricName.LOAD_BYTES,
                     meta.transfer_stats.load.bytes,
                 )
-                transfer_stats.increase_counter(
-                    _TransferMetricName.LOAD_TIME,
-                    meta.transfer_stats.load.time,
-                )
+                if _DETAILED_OFFLOAD_METRICS:
+                    transfer_stats.increase_counter(
+                        _TransferMetricName.LOAD_TIME,
+                        meta.transfer_stats.load.time,
+                    )
                 for size in meta.transfer_stats.load.sizes:
                     transfer_stats.observe_histogram(
                         _TransferMetricName.LOAD_SIZE, size
@@ -2252,10 +2256,11 @@ class OffloadingConnectorScheduler:
                     _TransferMetricName.STORE_BYTES,
                     meta.transfer_stats.store.bytes,
                 )
-                transfer_stats.increase_counter(
-                    _TransferMetricName.STORE_TIME,
-                    meta.transfer_stats.store.time,
-                )
+                if _DETAILED_OFFLOAD_METRICS:
+                    transfer_stats.increase_counter(
+                        _TransferMetricName.STORE_TIME,
+                        meta.transfer_stats.store.time,
+                    )
                 for size in meta.transfer_stats.store.sizes:
                     transfer_stats.observe_histogram(
                         _TransferMetricName.STORE_SIZE, size

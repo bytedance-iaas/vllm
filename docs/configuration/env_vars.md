@@ -28,3 +28,10 @@ step still touches them. It applies to DP32 and single-host DP16 consumers
 with the DeepEP v2 PCIe adapter;
 the default is `0`. Async output copies can still overlap the proposal. Measure
 request latency and repeated stability before adopting this candidate.
+
+The optional startup setting `VLLM_OBS_LEVEL` accepts `off`, `l0_edge`,
+`l1_step`, `l2_stage`, and `l3_canary`. The engine preserves its legacy
+metrics policy when this setting is unset. At `off` and `l0_edge`, CPU KV
+offloads use an untimed completion fence and publish transferred bytes without
+transfer-size histograms. Startup calibration for adaptive speculative
+verification is independent of serving observability.

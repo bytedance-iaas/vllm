@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Startup observability policy for v1 engine components."""
+
+import os
+from enum import IntEnum
+
+
+class ObsLevel(IntEnum):
+    OFF = 0
+    L0_EDGE = 1
+    L1_STEP = 2
+    L2_STAGE = 3
+    L3_CANARY = 4
+
+
+def read_level(*, ingress: bool = False) -> ObsLevel | None:
+    """Read the explicit level, falling back to legacy policy when unset."""
+    variables = ("DSV41_OBS_LEVEL", "VLLM_OBS_LEVEL")
+    if not ingress:
+        variables = variables[::-1]
+    for variable in variables:
+        if (value := os.environ.get(variable)) is not None:
+            try:
+                return ObsLevel[value.upper()]
+            except KeyError as exc:
+                valid = ", ".join(level.name.lower() for level in ObsLevel)
+                raise ValueError(f"{variable} must be one of {valid}") from exc
+    return None
+
+
+ENGINE_LEVEL = read_level()
+
+
+def detailed_transfers() -> bool:
+    return ENGINE_LEVEL is None or ENGINE_LEVEL >= ObsLevel.L1_STEP
+
+
+def legacy_trace_enabled(legacy: bool, *, ingress: bool = False) -> bool:
+    level = read_level(ingress=True) if ingress else ENGINE_LEVEL
+    return legacy if level is None else level == ObsLevel.L3_CANARY

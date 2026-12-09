@@ -32,6 +32,7 @@ from vllm.v1.kv_offload.cpu.swap_blocks_triton import (
     THRESHOLD_BYTES,
     swap_blocks_batch,
 )
+from vllm.v1.observability.level import detailed_transfers
 
 logger = init_logger(__name__)
 
@@ -69,7 +70,7 @@ def _select_swap_blocks_fn(
 class Transfer:
     job_id: int
     stream: torch.cuda.Stream
-    start_event: torch.Event
+    start_event: torch.Event | None
     end_event: torch.Event
     num_bytes: int
     batch_src: torch.Tensor
@@ -388,6 +389,7 @@ class SingleDirectionOffloadingHandler:
         self._stream_pool: list[torch.cuda.Stream] = []
         # list of CUDA events available for re-use
         self._event_pool: list[torch.Event] = []
+        self._time_transfers = detailed_transfers()
         # list of pinned descriptor buffer sets available for re-use
         self._buffer_pool: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
@@ -680,15 +682,17 @@ class SingleDirectionOffloadingHandler:
         stream = (
             self._stream_pool.pop() if self._stream_pool else current_platform.Stream()
         )
-        start_event = (
-            self._event_pool.pop()
-            if self._event_pool
-            else torch.Event(enable_timing=True)
-        )
+        start_event = None
+        if self._time_transfers:
+            start_event = (
+                self._event_pool.pop()
+                if self._event_pool
+                else torch.Event(enable_timing=True)
+            )
         end_event = (
             self._event_pool.pop()
             if self._event_pool
-            else torch.Event(enable_timing=True)
+            else torch.Event(enable_timing=self._time_transfers)
         )
 
         # Stores must wait for the model to finish writing the KV they read.
@@ -711,7 +715,8 @@ class SingleDirectionOffloadingHandler:
         # by the transfer stream's wait_stream(compute) barrier.
         is_src_access_order_any = not self.gpu_to_cpu
         with current_platform.stream(stream):
-            start_event.record(stream)
+            if start_event is not None:
+                start_event.record(stream)
             if op_idx > 0:
                 self._swap_blocks_batch(
                     src,
@@ -742,9 +747,11 @@ class SingleDirectionOffloadingHandler:
         results: list[TransferResult] = []
         while self._transfers and self._transfers[0].end_event.query():
             transfer = self._transfers.popleft()
-            transfer_time = (
-                transfer.start_event.elapsed_time(transfer.end_event) * 1e-3
-            )  # elapsed_time is in milliseconds
+            transfer_time = None
+            if transfer.start_event is not None:
+                transfer_time = (
+                    transfer.start_event.elapsed_time(transfer.end_event) * 1e-3
+                )
             result = TransferResult(
                 job_id=transfer.job_id,
                 success=True,
@@ -755,7 +762,8 @@ class SingleDirectionOffloadingHandler:
             results.append(result)
             self._stream_pool.append(transfer.stream)
             self._event_pool.append(transfer.end_event)
-            self._event_pool.append(transfer.start_event)
+            if transfer.start_event is not None:
+                self._event_pool.append(transfer.start_event)
             self._buffer_pool.append(
                 (transfer.batch_src, transfer.batch_dst, transfer.batch_sizes)
             )

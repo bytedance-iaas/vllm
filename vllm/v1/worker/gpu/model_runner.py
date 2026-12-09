@@ -339,7 +339,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.is_pooling_model = self.model_config.runner_type == "pooling"
         self.pooling_runner: PoolingRunner | None = None
 
-        self.step_timing = StepTimingCollector()
+        self.step_timing: StepTimingCollector | None = None
         self.adaptive_verification: AdaptiveVerificationManager | None = None
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
@@ -996,7 +996,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         dp_sync_state = self.execute_model_state.dp_sync_state
         self.execute_model_state = None
 
-        self.step_timing.forward_end()
+        if self.step_timing is not None:
+            self.step_timing.forward_end()
 
         if pcp_profile_tokens is not None:
             assert self.pcp_manager is not None and hidden_states is not None
@@ -1018,7 +1019,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # dummy run the eagle speculator's propose to ensure DP/EP sync.
         if self.speculator is not None:
             assert self.sampler is not None
-            self.step_timing.drafter_start()
+            if self.step_timing is not None:
+                self.step_timing.drafter_start()
             mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
             if self.speculator.supports_mm_inputs:
                 all_false = torch.zeros(
@@ -1059,7 +1061,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         else None
                     ),
                 )
-            self.step_timing.drafter_end()
+            if self.step_timing is not None:
+                self.step_timing.drafter_end()
 
         assert hidden_states is not None  # Last PP rank always has hidden_states
         sample_hidden_states = hidden_states[input_batch.logits_indices]
@@ -1219,11 +1222,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         with use_workspace_lane(self._draft_workspace_lane):
                             self.speculator.capture()
                     if self.adaptive_verification is not None and not profile_only:
-                        with self.step_timing.collect() as timings:
-                            for batch in self.adaptive_verification.batches_to_profile(
-                                self.cudagraph_manager.captured_token_counts()
-                            ):
-                                self._dummy_run(**batch)
+                        # These samples drive verification policy; they are
+                        # calibration data independent of serving observability.
+                        batches = self.adaptive_verification.batches_to_profile(
+                            self.cudagraph_manager.captured_token_counts()
+                        )
+                        self.step_timing = StepTimingCollector()
+                        try:
+                            with self.step_timing.collect() as timings:
+                                for batch in batches:
+                                    self._dummy_run(**batch)
+                        finally:
+                            self.step_timing = None
                         self.adaptive_verification.set_initial_cost_curves(timings)
                         # Release the profiling runs' activations, or the
                         # allocator cache is counted as graph memory below.
@@ -2239,10 +2249,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.model_config, input_batch.num_tokens, ubatch_slices
         )
 
-        self.step_timing.record_batch(
-            input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
-        )
-        self.step_timing.forward_start()
+        if self.step_timing is not None:
+            self.step_timing.record_batch(
+                input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
+            )
+            self.step_timing.forward_start()
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:

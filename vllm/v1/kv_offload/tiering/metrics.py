@@ -16,6 +16,9 @@ from vllm.v1.kv_offload.tiering.base import (
     TieringOffloadingMetrics,
     TransferJob,
 )
+from vllm.v1.observability.level import detailed_transfers
+
+_RECORD_TIMING = detailed_transfers()
 
 TierLabel = tuple[str]
 PRIMARY_TIER_LABEL: TierLabel = ("0:primary",)
@@ -85,7 +88,7 @@ class TieringMetricsTracker:
         key: OffloadKey,
         tier_label: TierLabel,
         result: LookupResult,
-        lookup_duration: float,
+        lookup_duration: float | None,
     ) -> None:
         state = self._request_states.get(req_context.req_id)
         if state is None:
@@ -106,7 +109,11 @@ class TieringMetricsTracker:
                     lookup_duration,
                     start_time,
                 )
-        elif result is LookupResult.RETRY and state.observed_lookups is not None:
+        elif (
+            lookup_duration is not None
+            and result is LookupResult.RETRY
+            and state.observed_lookups is not None
+        ):
             observed = state.observed_lookups.setdefault(tier_label, {})
             observed.setdefault(key, time.monotonic() - lookup_duration)
 
@@ -125,7 +132,7 @@ class TieringMetricsTracker:
         self, job_metadata: _JobMetadataLike, result: JobResult
     ) -> None:
         self._observe_finished_job_stats(job_metadata, result)
-        if job_metadata.transfer_job.is_promotion:
+        if _RECORD_TIMING and job_metadata.transfer_job.is_promotion:
             self._observe_promotion_latency(job_metadata, result)
         self._decrement_tier_state(job_metadata)
 
@@ -325,7 +332,7 @@ class TieringMetricsTracker:
         self,
         tier_label: TierLabel,
         result: LookupResult,
-        lookup_duration: float,
+        lookup_duration: float | None,
         async_start_time: float | None,
     ) -> None:
         self._stats.increase_counter(
@@ -337,6 +344,8 @@ class TieringMetricsTracker:
                 TieringOffloadingMetrics.CHUNK_HITS,
                 labelvalues=tier_label,
             )
+        if lookup_duration is None:
+            return
         self._stats.observe_histogram(
             TieringOffloadingMetrics.LOOKUP_SYNC_DELAY,
             lookup_duration,

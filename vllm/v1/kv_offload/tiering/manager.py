@@ -58,8 +58,10 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+from vllm.v1.observability.level import detailed_transfers
 
 logger = init_logger(__name__)
+_RECORD_LOOKUP_TIMING = detailed_transfers()
 
 
 # Default pause between tier-poll rounds; the user-facing default of the
@@ -761,9 +763,9 @@ class TieringOffloadingManager(OffloadingManager):
         # in time for a promotion this lookup may initiate.
         self._maybe_process_finished_jobs()
 
-        start_time = time.monotonic()
+        start_time = time.monotonic() if _RECORD_LOOKUP_TIMING else None
         primary_hit = self.primary_tier.lookup(key, req_context)
-        lookup_duration = time.monotonic() - start_time
+        lookup_duration = None if start_time is None else time.monotonic() - start_time
         self._metrics.on_lookup(
             req_context,
             key,
@@ -785,9 +787,11 @@ class TieringOffloadingManager(OffloadingManager):
             if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
                 continue
             labelvalues = self._metrics.tier_label(i)
-            start_time = time.monotonic()
+            start_time = time.monotonic() if _RECORD_LOOKUP_TIMING else None
             result = tier.lookup(key, req_context)
-            lookup_duration = time.monotonic() - start_time
+            lookup_duration = (
+                None if start_time is None else time.monotonic() - start_time
+            )
             self._metrics.on_lookup(
                 req_context,
                 key,
