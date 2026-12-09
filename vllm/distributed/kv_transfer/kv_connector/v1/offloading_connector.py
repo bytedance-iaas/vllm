@@ -99,13 +99,6 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             dsv41_full_prefill_pcp=dsv41_full_prefill_pcp,
         )
         self._canonical_layout = offloading_config.canonical_layout
-        tiers = offloading_config.extra_config.get("secondary_tiers", ())
-        self._prefill_async_load_at_bind = (
-            vllm_config.is_dsv41_full_prefill_pcp_mooncake
-            and offloading_config.packed_pcp_single_copy_host
-            and len(tiers) == 1
-            and tiers[0].get("type") == "eic"
-        )
         spec = OffloadingSpecFactory.create_spec(offloading_config)
 
         self.connector_scheduler: OffloadingConnectorScheduler | None = None
@@ -169,16 +162,6 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         assert isinstance(kv_connector_metadata, OffloadingConnectorMetadata)
         self.connector_worker.handle_preemptions(kv_connector_metadata)
-
-    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
-        super().bind_connector_metadata(connector_metadata)
-        if self._prefill_async_load_at_bind:
-            assert self.connector_worker is not None
-            assert isinstance(connector_metadata, OffloadingConnectorMetadata)
-            # The destinations are allocated to waiting requests and remain
-            # fenced until all ranks ACK. Start their copies before enqueuing
-            # unrelated forward kernels on the compute stream.
-            self.connector_worker.start_prefill_async_loads(connector_metadata)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None

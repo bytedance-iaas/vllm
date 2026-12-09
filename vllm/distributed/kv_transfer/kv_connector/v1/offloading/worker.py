@@ -13,7 +13,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     ReqId,
-    TransferJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
@@ -253,31 +252,22 @@ class OffloadingConnectorWorker:
 
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
-            if job_id in self._load_jobs:
-                # Already queued before forward in the single-copy EIC path.
-                assert not entry.sync
-                continue
-            self._submit_load(job_id, entry)
+            assert isinstance(entry.dst_spec, GPULoadStoreSpec)
             if entry.sync:
                 # Its request already runs this step: no finished_recving.
                 sync_job_ids.add(job_id)
+                self._load_jobs[job_id] = None
+                success = self.worker.submit_load(
+                    job_id, entry.src_spec, entry.dst_spec, expedited=True
+                )
+            else:
+                self._load_jobs[job_id] = entry.req_id
+                success = self.worker.submit_load(
+                    job_id, entry.src_spec, entry.dst_spec
+                )
+            assert success
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
-
-    def start_prefill_async_loads(self, metadata: OffloadingConnectorMetadata) -> None:
-        for job_id, entry in metadata.load_jobs.items():
-            if not entry.sync:
-                self._submit_load(job_id, entry)
-
-    def _submit_load(self, job_id: int, entry: TransferJob) -> None:
-        assert self.worker is not None
-        assert job_id not in self._load_jobs
-        assert isinstance(entry.dst_spec, GPULoadStoreSpec)
-        success = self.worker.submit_load(
-            job_id, entry.src_spec, entry.dst_spec, expedited=entry.sync
-        )
-        assert success
-        self._load_jobs[job_id] = None if entry.sync else entry.req_id
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for job_id, entry in metadata.store_jobs.items():

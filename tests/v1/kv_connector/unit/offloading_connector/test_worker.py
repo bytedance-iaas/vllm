@@ -279,22 +279,6 @@ def test_start_kv_transfers_non_writer_still_submits_load():
     assert worker.build_connector_worker_meta() is None
 
 
-def test_eic_prefill_loads_submit_before_forward_only_once():
-    worker, _ = _make_worker(
-        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
-    )
-    metadata = _load_metadata(10)
-    metadata.load_jobs.update(_load_metadata(11, sync=True).load_jobs)
-    worker.start_prefill_async_loads(metadata)
-    assert worker.worker is not None
-    assert [call.args[0] for call in worker.worker.submit_load.call_args_list] == [10]
-    worker.worker.wait.assert_not_called()
-    worker.start_kv_transfers(metadata)
-    assert [call.args[0] for call in worker.worker.submit_load.call_args_list] == [10, 11]
-    worker.worker.wait.assert_called_once_with({11})
-    assert metadata.load_jobs.keys() == {10, 11}
-
-
 @pytest.mark.parametrize("sync", [False, True])
 def test_load_completion(sync: bool):
     """Sync loads are submitted expedited and waited on, skip
