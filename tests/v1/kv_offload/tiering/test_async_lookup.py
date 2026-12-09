@@ -146,7 +146,7 @@ class TestAsyncLookupManager:
                     assert release_slow.wait(timeout=5)
                 return super().batch_lookup(keys, req_context)
 
-            def on_capacity_rejected(self, req_context):
+            def on_capacity_rejected(self, req_context=None):
                 return None
 
         mgr = BlockingLookupManager({first, slow, later}, max_outstanding_keys=2)

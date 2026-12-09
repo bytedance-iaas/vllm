@@ -130,6 +130,14 @@ class _EicLookupQuotaWait:
     expired: bool = False
 
 
+@dataclass(slots=True)
+class _EicSuffixProbe:
+    key: OffloadKey
+    position: int
+    local_tokens: int
+    found: bool | None = None
+
+
 class _EicLookup(AsyncLookupManager):
     def __init__(self, tier: EicTierManager, max_outstanding_keys: int):
         self._tier = tier
@@ -172,8 +180,16 @@ class _EicLookup(AsyncLookupManager):
         length = req_context.prompt_tokens
         if tier._read_recompute_tokens_per_second and length is not None:
             pages = len(keys)
+            reusable = 128 * pages
+            if pages == 1 and req_context.local_cache_hit_tokens > 0:
+                # A single existence probe may unlock a much longer suffix.
+                # Charge one page to discovery; read admission still uses
+                # the actual verified span rather than this potential reuse.
+                position = req_context.get_offload_key_position(keys[0])
+                if position is not None:
+                    reusable = max(reusable, length - position + 127)
             budget = tier._read_budget_seconds(
-                pages, 128 * pages, pages * tier._staging_stride
+                pages, reusable, pages * tier._staging_stride
             )
             if not budget:
                 return [False] * len(keys)
@@ -1712,7 +1728,30 @@ class EicTierManager(SecondaryTierManager):
             deadline = self._fixed_read_deadline(req_context)
             if deadline is not None and time.monotonic() >= deadline:
                 return LookupResult.MISS
+        probe = None
+        local_tokens = req_context.local_cache_hit_tokens
+        if (
+            self._direct_pages
+            and local_tokens > 0
+            and get_offload_group_idx(key) in self._canonical_groups
+            and (position := req_context.get_offload_key_position(key)) is not None
+            and position > local_tokens
+        ):
+            probe = req_context.get_state(_EicSuffixProbe)
+            if (
+                probe is None
+                or local_tokens != probe.local_tokens
+                or position < probe.position
+            ):
+                probe = _EicSuffixProbe(key, position, local_tokens)
+                req_context.set_state(probe)
+            if probe.found is False:
+                return LookupResult.MISS
+            if probe.found is None and probe.key != key:
+                return LookupResult.RETRY
         found = self._lookup.lookup(key, req_context)
+        if probe is not None and probe.key == key:
+            probe.found = found
         if found is None:
             if (
                 self._edge_stats is not None

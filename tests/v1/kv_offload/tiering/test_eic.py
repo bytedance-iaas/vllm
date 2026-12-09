@@ -432,6 +432,71 @@ def test_eic_promotions_reap_between_steps(fake_eic_transport, tmp_path, queue_d
         manager.shutdown()
 
 
+def test_direct_eic_probes_only_the_first_page_after_a_local_hit(
+    fake_eic_transport, tmp_path
+):
+    options = {
+        "type": "eic",
+        "endpoint": "localhost:1",
+        "instance": "test",
+        "namespace": "",
+        "domain": "test",
+        "model_digest": "a" * 64,
+        "layout_digest": "b" * 64,
+        "flags_file": str(tmp_path / "client.flags"),
+        "log_dir": str(tmp_path),
+        "ttl_seconds": 1,
+        "protocol_version": "v5",
+        "atomic_page_publish": True,
+        "canonical_replicated_pages": True,
+        "read_min_prompt_tokens": 16_384,
+        "read_recompute_tokens_per_second": 1_000,
+    }
+    config = replace(
+        make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            engine_id=tmp_path.name,
+            tokens_per_hash=128,
+            groups=(OffloadingGroupConfig(128, ("layer",), 4),),
+            extra_config={"secondary_tiers": [options]},
+        ),
+        packed_group_byte_ranges=((4, ((0, 8),)),),
+        packed_pcp_replicated_groups=(4,),
+    )
+    manager = TieringOffloadingSpec(config).get_manager()
+    first, later = (make_offload_key(bytes([i]), 4) for i in (1, 2))
+    short = ReqContext(req_id="short", prompt_tokens=32_768)
+    short.local_cache_hit_tokens = 30_720
+    long = ReqContext(req_id="long", prompt_tokens=131_072)
+    long.local_cache_hit_tokens = 65_536
+    long.set_offload_key_position(first, 65_664)
+    long.set_offload_key_position(later, 65_792)
+    tier = manager.secondary_tiers[0]
+    try:
+        with manager.lock:
+            assert tier.lookup(first, short) is LookupResult.MISS
+            assert tier.lookup(first, long) is LookupResult.RETRY
+            assert tier.lookup(later, long) is LookupResult.RETRY
+            tier.on_schedule_end(_SCHEDULE_END)
+
+        def first_ready():
+            with manager.lock:
+                return tier.lookup(first, long) is LookupResult.HIT
+
+        _wait_for(first_ready)
+        with manager.lock:
+            assert tier.lookup(later, long) is LookupResult.RETRY
+            tier.on_schedule_end(_SCHEDULE_END)
+
+        def later_ready():
+            with manager.lock:
+                return tier.lookup(later, long) is LookupResult.HIT
+
+        _wait_for(later_ready)
+    finally:
+        manager.shutdown()
+
+
 def test_direct_page_accepts_any_single_certified_group() -> None:
     assert _is_certified_direct_page_group({4}, {4})
     assert _is_certified_direct_page_group({8}, {8})
