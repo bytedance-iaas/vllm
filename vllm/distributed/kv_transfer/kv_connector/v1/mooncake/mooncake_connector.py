@@ -1738,7 +1738,10 @@ class MooncakeConnectorWorker:
             and self.is_sender_worker
             and vllm_config.is_dsv41_full_prefill_mooncake
         ):
-            self._send_stage_ring = MooncakeSendStageRing(parallel_config.rank)
+            try:
+                self._send_stage_ring = MooncakeSendStageRing(parallel_config.rank)
+            except OSError:
+                logger.exception("Unable to initialize the Mooncake send ring")
 
     def _sync_block_size_with_kernel(self) -> None:
         # When speculative decoding (e.g. Eagle) is enabled, the main model

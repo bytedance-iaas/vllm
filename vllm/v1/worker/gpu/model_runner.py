@@ -82,6 +82,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.observability.eager_stages import EagerStageSampler
 from vllm.v1.observability.level import ENGINE_LEVEL, ObsLevel
 from vllm.v1.observability.step_ring import ForwardStepRing
 from vllm.v1.outputs import (
@@ -207,6 +208,7 @@ logger = init_logger(__name__)
 
 class GPUModelRunner(LoRAModelRunnerMixin):
     forward_step_ring: ForwardStepRing | None = None
+    eager_stage_sampler: EagerStageSampler | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
@@ -353,6 +355,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.forward_step_ring = ForwardStepRing(get_world_group().rank)
             except OSError:
                 logger.exception("Unable to initialize the forward step ring")
+            if (
+                ENGINE_LEVEL >= ObsLevel.L2_STAGE
+                and vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            ):
+                try:
+                    self.eager_stage_sampler = EagerStageSampler(get_world_group().rank)
+                except OSError:
+                    logger.exception("Unable to initialize the eager stage sampler")
         self.adaptive_verification: AdaptiveVerificationManager | None = None
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
@@ -2072,6 +2082,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             empty_output = self.kv_connector.no_forward(scheduler_output)
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
 
+        eager_sampler = self.eager_stage_sampler if not dummy_run else None
+        if eager_sampler is not None:
+            eager_sampler.begin(eager=batch_desc.cg_mode == CUDAGraphMode.NONE)
         cudagraph_stats = None
         if not dummy_run:
             # Common case.
@@ -2283,6 +2296,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 ),
             )
 
+        if eager_sampler is not None:
+            eager_sampler.forward_start()
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
@@ -2333,6 +2348,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        if eager_sampler is not None:
+            eager_sampler.forward_end()
         if forward_step_ring is not None:
             forward_step_ring.end(forward_sample)
 
@@ -2554,6 +2571,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             )
 
+        eager_sampler = self.eager_stage_sampler
+        if eager_sampler is not None:
+            eager_sampler.sampler_end()
         # Prepare the model runner output.
         model_runner_output = ModelRunnerOutput(
             req_ids=input_batch.req_ids,
@@ -2680,6 +2700,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if defer_kv_finalize:
             self.kv_connector.finalize_step()
+        if eager_sampler is not None:
+            eager_sampler.end()
         model_runner_output.ec_connector_output = ec_connector_output
 
         if (
@@ -2770,6 +2792,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.forward_step_ring is not None:
             self.forward_step_ring.close()
             self.forward_step_ring = None
+        if self.eager_stage_sampler is not None:
+            self.eager_stage_sampler.close()
+            self.eager_stage_sampler = None
         set_offloader(None)
         self.cudagraph_manager = None
         self.fast_prefill = None

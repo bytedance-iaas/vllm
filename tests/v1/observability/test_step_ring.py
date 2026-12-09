@@ -8,6 +8,7 @@ from dataclasses import replace
 import torch
 
 from vllm.v1.observability.collect_steps import trace
+from vllm.v1.observability.eager_stages import EagerStageSampler, read_eager_stage_ring
 from vllm.v1.observability.step_ring import (
     ForwardStepRecord,
     ForwardStepRing,
@@ -146,3 +147,35 @@ def test_terminal_mooncake_send_has_two_joinable_intervals(tmp_path):
     finally:
         ring.close()
     assert not path.exists()
+
+
+def test_eager_stage_sampling_excludes_graph_and_waits_two_eager_steps(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    sampler = EagerStageSampler(0, tmp_path)
+    path = tmp_path / "vllm_eager_stage_r0.bin"
+    try:
+        for _ in range(96):
+            sampler.begin(eager=False)
+            sampler.end()
+        assert not read_eager_stage_ring(path)
+        for _ in range(64):
+            sampler.begin(eager=True)
+            sampler.forward_start()
+            sampler.forward_end()
+            sampler.sampler_end()
+            sampler.end()
+        assert not read_eager_stage_ring(path)
+        sampler.begin(eager=True)
+        assert not read_eager_stage_ring(path)
+        sampler.begin(eager=True)
+        records = read_eager_stage_ring(path)
+        assert list(records) == [64]
+        entry = records[64]
+        assert entry.input_gpu_ns == entry.forward_gpu_ns == 1_000_000
+        assert entry.sampler_gpu_ns == entry.draft_gpu_ns == 1_000_000
+        result = trace({0: {}}, eager={0: records})
+        assert result["otherData"]["eager_samples_by_rank"] == {0: 1}
+    finally:
+        sampler.close()

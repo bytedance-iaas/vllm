@@ -8,6 +8,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
+from vllm.v1.observability.eager_stages import EagerStageRecord, read_eager_stage_ring
 from vllm.v1.observability.step_ring import ForwardStepRecord, read_forward_step_ring
 from vllm.v1.observability.transfer_ring import SendStageRecord, read_send_stage_ring
 
@@ -15,10 +16,13 @@ from vllm.v1.observability.transfer_ring import SendStageRecord, read_send_stage
 def capture(
     directory: Path, ranks: list[int], seconds: int
 ) -> tuple[
-    dict[int, dict[int, ForwardStepRecord]], dict[int, dict[int, SendStageRecord]]
+    dict[int, dict[int, ForwardStepRecord]],
+    dict[int, dict[int, SendStageRecord]],
+    dict[int, dict[int, EagerStageRecord]],
 ]:
     observed: dict[int, dict[int, ForwardStepRecord]] = {rank: {} for rank in ranks}
     sends: dict[int, dict[int, SendStageRecord]] = {rank: {} for rank in ranks}
+    eager: dict[int, dict[int, EagerStageRecord]] = {rank: {} for rank in ranks}
     begin_ns = time.monotonic_ns()
     deadline_ns = begin_ns + seconds * 1_000_000_000
     while True:
@@ -36,21 +40,33 @@ def capture(
             try:
                 stages = read_send_stage_ring(directory / f"vllm_pd_send_r{rank}.bin")
             except FileNotFoundError:
-                continue
+                stages = {}
             sends[rank].update(
                 (seq, row)
                 for seq, row in stages.items()
                 if begin_ns <= row.done_ns <= deadline_ns
             )
+            try:
+                stages = read_eager_stage_ring(
+                    directory / f"vllm_eager_stage_r{rank}.bin"
+                )
+            except FileNotFoundError:
+                continue
+            eager[rank].update(
+                (step, row)
+                for step, row in stages.items()
+                if begin_ns <= row.cpu_begin_ns <= deadline_ns
+            )
         pending_ns = deadline_ns - time.monotonic_ns()
         if pending_ns <= 0:
-            return observed, sends
+            return observed, sends, eager
         time.sleep(min(1, pending_ns / 1_000_000_000))
 
 
 def trace(
     samples: dict[int, dict[int, ForwardStepRecord]],
     sends: dict[int, dict[int, SendStageRecord]] | None = None,
+    eager: dict[int, dict[int, EagerStageRecord]] | None = None,
 ) -> dict:
     def forward_duration(rank, step):
         return samples[rank][step].gpu_forward_ns
@@ -123,6 +139,20 @@ def trace(
                             "args": {"transfer_digest": row.transfer_digest},
                         }
                     )
+        if eager and eager.get(rank):
+            for row in sorted(eager[rank].values(), key=lambda row: row.cpu_begin_ns):
+                events.append(
+                    {
+                        "name": "Eager step stage sample",
+                        "cat": "vllm",
+                        "ph": "X",
+                        "pid": rank,
+                        "tid": 2,
+                        "ts": row.cpu_begin_ns / 1000,
+                        "dur": row.cpu_submit_ns / 1000,
+                        "args": asdict(row),
+                    }
+                )
     return {
         "traceEvents": events,
         "displayTimeUnit": "ms",
@@ -130,6 +160,9 @@ def trace(
             "samples_by_rank": {rank: len(rows) for rank, rows in samples.items()},
             "send_samples_by_rank": (
                 {rank: len(rows) for rank, rows in sends.items()} if sends else {}
+            ),
+            "eager_samples_by_rank": (
+                {rank: len(rows) for rank, rows in eager.items()} if eager else {}
             ),
             "complete_steps": len(complete_steps),
             "mean_rank_gpu_forward_spread_ns": (
@@ -148,11 +181,11 @@ def main() -> None:
     args = parser.parse_args()
     if len(set(args.ranks)) != len(args.ranks) or min(args.ranks) < 0:
         parser.error("--ranks requires distinct, nonnegative rank indices")
-    data, sends = capture(args.directory, args.ranks, args.seconds)
+    data, sends, eager = capture(args.directory, args.ranks, args.seconds)
     if not any(data.values()):
         raise SystemExit("No forward step records collected")
     with args.output.open("x") as output:
-        json.dump(trace(data, sends), output, separators=(",", ":"))
+        json.dump(trace(data, sends, eager), output, separators=(",", ":"))
         output.write("\n")
 
 
