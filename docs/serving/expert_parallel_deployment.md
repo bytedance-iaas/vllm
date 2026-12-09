@@ -322,6 +322,19 @@ except Exception as e:
 
 ### DeepSeek V4.1 Decode on SM120 PCIe GPUs
 
+On SM120, set `--kv-cache-dtype nvfp4_ds_mla` on both Prefill and Decode to
+store DeepSeek V4.1 compressed KV as inline 288-byte NVFP4 records. The sliding
+window uses inline 528-byte MXFP8 records. With this dtype, the
+`FLASHINFER_MLA_SPARSE_DSV41` backend uses FlashInfer Cake for attention over
+both caches on Decode and standalone engines. Cake reads the packed caches and
+dequantizes them to BF16 on chip. This path requires a FlashInfer build with
+SM120 DeepSeek V4.1 mixed-cache Cake attention.
+
+A producer-only Prefill engine uses FlashInfer for sliding-window attention
+and SM120 NVFP4 tensor cores for compressed attention. This path requires
+Triton with SM120 NVFP4 `dot_scaled` support. Use the same KV cache and indexer
+cache formats on both engines for P/D KV transfer.
+
 For a single-node, TP1 DP8/EP8 DeepSeek-V4.1 Decode group, build the
 [DeepEP v2 PCIe Magic extension](../../tools/ep_kernels/deepep_sm120_pcie)
 against the serving image's CUDA, PyTorch and NCCL. Select

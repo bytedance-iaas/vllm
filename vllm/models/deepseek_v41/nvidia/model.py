@@ -213,6 +213,17 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
     backend = vllm_config.attention_config.backend
     device_capability = current_platform.get_device_capability()
     is_sm120 = device_capability is not None and device_capability.major == 12
+    if is_sm120 and vllm_config.cache_config.cache_dtype == "nvfp4_ds_mla":
+        if backend not in (
+            None,
+            AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV4,
+            AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41,
+        ):
+            raise ValueError(
+                "DeepSeek V4.1 nvfp4_ds_mla on SM120 requires "
+                "FLASHINFER_MLA_SPARSE_DSV41."
+            )
+        return DeepseekV4FlashInferSM120Attention
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         if is_sm120:
             if backend in (
