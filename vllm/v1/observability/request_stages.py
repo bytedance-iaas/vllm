@@ -25,6 +25,7 @@ class RequestStage(IntEnum):
     RDMA_DONE = 9
     HOST_TO_DEVICE_ACK = 10
     EIC_HOST_READY = 11
+    HOST_TO_DEVICE_SCHEDULED = 12
 
 
 class RequestStageSpan:

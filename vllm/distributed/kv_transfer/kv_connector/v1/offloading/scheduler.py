@@ -1495,6 +1495,8 @@ class OffloadingConnectorScheduler:
             dst_spec=dst_spec,
             sync=sync_load,
         )
+        if (span := req_status.req_context.stage_span) is not None:
+            span.mark_first(RequestStage.HOST_TO_DEVICE_SCHEDULED)
         # a load can only be issued when no other jobs are pending.
         assert not req_status.transfer_jobs
         req_status.transfer_jobs.add(load_job_id)
