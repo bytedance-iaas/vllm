@@ -211,6 +211,33 @@ def test_eager_stage_samples_grouped_expert_offsets(monkeypatch, tmp_path):
         sampler.close()
 
 
+def test_eager_stage_exports_full_local_expert_counts(monkeypatch, tmp_path):
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    sampler = EagerStageSampler(0, tmp_path)
+    sampler._moe_offsets = torch.zeros((40, 49), dtype=torch.int32)
+    sampler._host_moe_offsets = torch.zeros_like(sampler._moe_offsets)
+    try:
+        for _ in range(64):
+            sampler.begin(eager=True)
+        for layer in range(40):
+            sampler.capture_moe_padding(torch.arange(49) * (layer + 1), 4, 8)
+        sampler.forward_start()
+        sampler.forward_end()
+        sampler.sampler_end()
+        sampler.end()
+        sampler.begin(eager=True)
+        sampler.begin(eager=True)
+        path = tmp_path / "vllm_eager_stage_r0.bin"
+        record = read_eager_stage_ring(path)[64]
+        assert record.has_full_local_expert_counts
+        assert record.moe_expert_counts_by_layer == tuple(
+            (layer + 1,) * 48 for layer in range(40)
+        )
+        assert record.moe_valid_routes == sum(range(1, 41)) * 48
+    finally:
+        sampler.close()
+
+
 def test_request_and_mooncake_stage_intervals_share_transfer_identity(tmp_path):
     scheduler = RequestStageRing(0, tmp_path)
     sender = MooncakeSendStageRing(0, tmp_path)

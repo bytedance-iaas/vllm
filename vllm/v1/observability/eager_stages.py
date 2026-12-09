@@ -17,10 +17,12 @@ import torch
 _SAMPLE_INTERVAL = 64
 _RECORDS = 256
 _SEQUENCE = struct.Struct("<Q")
-_PAYLOAD = struct.Struct("<QQQQQQIIII")
-_STRIDE = _SEQUENCE.size + _PAYLOAD.size
 _MAX_MOE_LAYERS = 40
 _MAX_MOE_OFFSETS = 513
+_EXPORTED_EXPERTS_PER_RANK = 48
+_PAYLOAD = struct.Struct("<QQQQQQIIIII")
+_EXPERT_COUNTS = struct.Struct(f"<{_MAX_MOE_LAYERS * _EXPORTED_EXPERTS_PER_RANK}I")
+_STRIDE = _SEQUENCE.size + _PAYLOAD.size + _EXPERT_COUNTS.size
 active_moe_padding_sample: ContextVar[EagerStageSampler | None] = ContextVar(
     "active_moe_padding_sample", default=None
 )
@@ -39,6 +41,8 @@ class EagerStageRecord:
     moe_valid_routes: int
     moe_w13_tile_rows: int
     moe_w2_tile_rows: int
+    has_full_local_expert_counts: int
+    moe_expert_counts_by_layer: tuple[tuple[int, ...], ...]
 
 
 class EagerStageSampler:
@@ -120,20 +124,26 @@ class EagerStageSampler:
         self._moe_offsets[row, :width].copy_(offsets.view(-1))
         self._moe_shapes.append((width, w13, w2))
 
-    def _moe_padding(self) -> tuple[int, int, int, int]:
+    def _moe_padding(self) -> tuple[int, int, int, int, list[int]]:
         """Calculate per-expert M-tile geometry from completed host offsets."""
         if not self._moe_shapes:
-            return 0, 0, 0, 0
+            return 0, 0, 0, 0, []
         assert self._host_moe_offsets is not None
         valid_routes = w13_rows = w2_rows = 0
+        export_counts = len(self._moe_shapes) == _MAX_MOE_LAYERS and all(
+            width == _EXPORTED_EXPERTS_PER_RANK + 1 for width, _, _ in self._moe_shapes
+        )
+        counts = []
         for row, (width, w13, w2) in enumerate(self._moe_shapes):
             offsets = self._host_moe_offsets[row, :width].tolist()
             valid_routes += offsets[-1] - offsets[0]
             for start, end in zip(offsets[:-1], offsets[1:], strict=True):
                 routes = end - start
+                if export_counts:
+                    counts.append(routes)
                 w13_rows += (routes + w13 - 1) // w13 * w13
                 w2_rows += (routes + w2 - 1) // w2 * w2
-        return len(self._moe_shapes), valid_routes, w13_rows, w2_rows
+        return len(self._moe_shapes), valid_routes, w13_rows, w2_rows, counts
 
     def run_eager(self, model, model_inputs):
         if not self._active or self._moe_offsets is None:
@@ -164,6 +174,7 @@ class EagerStageSampler:
         )
         offset = (self._sample_step // _SAMPLE_INTERVAL % _RECORDS) * _STRIDE
         sequence = self._sample_step * 2
+        layers, routes, w13, w2, counts = self._moe_padding()
         _SEQUENCE.pack_into(self._ring, offset, sequence | 1)
         _PAYLOAD.pack_into(
             self._ring,
@@ -171,8 +182,16 @@ class EagerStageSampler:
             self._cpu_begin_ns,
             *elapsed,
             self._cpu_submit_ns,
-            *self._moe_padding(),
+            layers,
+            routes,
+            w13,
+            w2,
+            bool(counts),
         )
+        if counts:
+            _EXPERT_COUNTS.pack_into(
+                self._ring, offset + _SEQUENCE.size + _PAYLOAD.size, *counts
+            )
         _SEQUENCE.pack_into(self._ring, offset, sequence)
         self._pending = False
 
@@ -192,5 +211,13 @@ def read_eager_stage_ring(path: Path) -> dict[int, EagerStageRecord]:
                 continue
             payload = ring[offset + _SEQUENCE.size : offset + _STRIDE]
             if _SEQUENCE.unpack_from(ring, offset)[0] == seq:
-                results[seq // 2] = EagerStageRecord(seq // 2, *_PAYLOAD.unpack(payload))
+                fields = _PAYLOAD.unpack_from(payload)
+                counts = ()
+                if fields[-1]:
+                    flat = _EXPERT_COUNTS.unpack_from(payload, _PAYLOAD.size)
+                    counts = tuple(
+                        flat[i : i + _EXPORTED_EXPERTS_PER_RANK]
+                        for i in range(0, len(flat), _EXPORTED_EXPERTS_PER_RANK)
+                    )
+                results[seq // 2] = EagerStageRecord(seq // 2, *fields, counts)
     return results
