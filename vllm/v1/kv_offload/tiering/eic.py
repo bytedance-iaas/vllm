@@ -449,6 +449,10 @@ class EicTierManager(SecondaryTierManager):
         if self._edge_stats is not None:
             for reason in ("key_capacity", "key_capacity_timeout"):
                 self._edge_stats.increase_counter(_LOOKUP_REJECT, 0, (reason,))
+            for decision in ("continue", "retire"):
+                self._edge_stats.increase_counter(
+                    _READ_PROGRESS_DECISION, 0, (decision,)
+                )
             for reason in ("write_suspended", "queue_full", "host_byte_budget"):
                 self._edge_stats.increase_counter(_STORE_SKIPPED, 0, (reason,))
             self._edge_stats.increase_counter(_SUFFIX_AFTER_LOCAL_HIT, 0)
@@ -2444,6 +2448,10 @@ class EicTierManager(SecondaryTierManager):
             ),
             _TRANSPORT_RESERVED: OffloadingGaugeMetadata(
                 "Bytes reserved by active or draining EIC transport operations."
+            ),
+            _READ_PROGRESS_DECISION: OffloadingCounterMetadata(
+                "Scheduler decisions at an EIC large-read patience deadline.",
+                ("decision",),
             ),
         }
 
