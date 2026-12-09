@@ -9,6 +9,7 @@ import torch
 
 from vllm.v1.observability.collect_steps import trace
 from vllm.v1.observability.eager_stages import EagerStageSampler, read_eager_stage_ring
+from vllm.v1.observability.request_stages import RequestStage, RequestStageSpan
 from vllm.v1.observability.step_ring import (
     ForwardStepRecord,
     ForwardStepRing,
@@ -16,6 +17,8 @@ from vllm.v1.observability.step_ring import (
 )
 from vllm.v1.observability.transfer_ring import (
     MooncakeSendStageRing,
+    RequestStageRing,
+    read_request_stage_ring,
     read_send_stage_ring,
 )
 
@@ -179,3 +182,28 @@ def test_eager_stage_sampling_excludes_graph_and_waits_two_eager_steps(
         assert result["otherData"]["eager_samples_by_rank"] == {0: 1}
     finally:
         sampler.close()
+
+
+def test_request_and_mooncake_stage_intervals_share_transfer_identity(tmp_path):
+    scheduler = RequestStageRing(0, tmp_path)
+    sender = MooncakeSendStageRing(0, tmp_path)
+    try:
+        span = RequestStageSpan()
+        span.mark(RequestStage.ADMITTED, 1_000)
+        span.mark(RequestStage.FIRST_TOKEN, 2_000)
+        scheduler.record("pd-test", span.snapshot())
+        sender.record("pd-test", 3_000, 4_000, 5_000)
+        request = read_request_stage_ring(tmp_path / "vllm_request_r0.bin")
+        completed = read_send_stage_ring(tmp_path / "vllm_pd_send_r0.bin")
+        result = trace({0: {}}, {0: completed}, requests={0: request})
+        spans = [row for row in result["traceEvents"] if row["ph"] in ("i", "X")]
+        assert [(row["name"], row["ts"]) for row in spans] == [
+            ("P ready to RDMA submit", 3),
+            ("P RDMA executor", 4),
+            ("ADMITTED", 1),
+            ("FIRST_TOKEN", 2),
+        ]
+        assert len({row["args"]["transfer_digest"] for row in spans}) == 1
+    finally:
+        sender.close()
+        scheduler.close()

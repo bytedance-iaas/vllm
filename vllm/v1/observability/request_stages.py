@@ -8,7 +8,7 @@ from time import monotonic_ns
 
 from vllm.v1.observability.level import ENGINE_LEVEL, ObsLevel
 
-_STAGE_SLOTS = 16
+REQUEST_STAGE_SLOTS = 16
 RECORD_REQUEST_STAGES = ENGINE_LEVEL is not None and ENGINE_LEVEL >= ObsLevel.L1_STEP
 
 
@@ -31,7 +31,7 @@ class RequestStageSpan:
     __slots__ = ("_values",)
 
     def __init__(self) -> None:
-        self._values = array("Q", [0]) * _STAGE_SLOTS
+        self._values = array("Q", [0]) * REQUEST_STAGE_SLOTS
 
     def mark(self, stage: RequestStage, timestamp_ns: int | None = None) -> None:
         self._values[stage] = monotonic_ns() if timestamp_ns is None else timestamp_ns

@@ -74,7 +74,8 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.observability.level import legacy_trace_enabled
-from vllm.v1.observability.request_stages import RequestStage
+from vllm.v1.observability.request_stages import RECORD_REQUEST_STAGES, RequestStage
+from vllm.v1.observability.transfer_ring import RequestStageRing
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
@@ -87,6 +88,8 @@ logger = init_logger(__name__)
 
 
 class Scheduler(SchedulerInterface):
+    request_stage_ring: RequestStageRing | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -106,6 +109,13 @@ class Scheduler(SchedulerInterface):
         self.kv_cache_config = kv_cache_config
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
+        if RECORD_REQUEST_STAGES and vllm_config.is_dsv41_full_prefill_pcp_mooncake:
+            try:
+                self.request_stage_ring = RequestStageRing(
+                    self.parallel_config.data_parallel_index
+                )
+            except OSError:
+                logger.exception("Unable to initialize the request stage ring")
         self.log_stats = log_stats
         self.observability_config = vllm_config.observability_config
         self.spec_decode_metrics_level = (
@@ -2540,6 +2550,16 @@ class Scheduler(SchedulerInterface):
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
             prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
             if should_emit_output:
+                request_stages = None
+                if request.stage_span is not None and finish_reason is not None:
+                    request_stages = request.stage_span.snapshot()
+                    if (
+                        self.request_stage_ring is not None
+                        and request.kv_transfer_params
+                    ):
+                        transfer_id = request.kv_transfer_params.get("transfer_id")
+                        if isinstance(transfer_id, str):
+                            self.request_stage_ring.record(transfer_id, request_stages)
                 # Add EngineCoreOutput for this Request.
                 outputs[request.client_index].append(
                     EngineCoreOutput(
@@ -2564,11 +2584,7 @@ class Scheduler(SchedulerInterface):
                         trace_headers=request.trace_headers,
                         routed_experts=routed_experts,
                         num_nans_in_logits=request.num_nans_in_logits,
-                        request_stage_ns=(
-                            request.stage_span.snapshot()
-                            if request.stage_span is not None and finish_reason is not None
-                            else None
-                        ),
+                        request_stage_ns=request_stages,
                     )
                 )
             else:
@@ -3392,6 +3408,9 @@ class Scheduler(SchedulerInterface):
 
     def shutdown(self) -> None:
         logger.debug_once("[shutdown] Scheduler: start")
+        if self.request_stage_ring is not None:
+            self.request_stage_ring.close()
+            self.request_stage_ring = None
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.connector is not None:
