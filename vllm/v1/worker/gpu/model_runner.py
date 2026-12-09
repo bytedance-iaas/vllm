@@ -360,8 +360,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 and vllm_config.is_dsv41_full_prefill_pcp_mooncake
             ):
                 try:
-                    self.eager_stage_sampler = EagerStageSampler(get_world_group().rank)
-                except OSError:
+                    self.eager_stage_sampler = EagerStageSampler(
+                        get_world_group().rank, padding_device=self.device
+                    )
+                except (OSError, RuntimeError):
                     logger.exception("Unable to initialize the eager stage sampler")
         self.adaptive_verification: AdaptiveVerificationManager | None = None
         self.input_buffers = InputBuffers(
@@ -2343,6 +2345,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.cudagraph_manager.run_pw_graph(
                         self.model, model_inputs
                     )
+                elif eager_sampler is not None:
+                    model_output = eager_sampler.run_eager(self.model, model_inputs)
                 else:
                     # Eager (NONE): call the raw model directly.
                     model_output = self.model(**model_inputs)

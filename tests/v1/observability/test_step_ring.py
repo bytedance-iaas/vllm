@@ -184,6 +184,33 @@ def test_eager_stage_sampling_excludes_graph_and_waits_two_eager_steps(
         sampler.close()
 
 
+def test_eager_stage_samples_grouped_expert_offsets(monkeypatch, tmp_path):
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    sampler = EagerStageSampler(0, tmp_path)
+    sampler._moe_offsets = torch.zeros((2, 4), dtype=torch.int32)
+    sampler._host_moe_offsets = torch.zeros_like(sampler._moe_offsets)
+    try:
+        for _ in range(63):
+            sampler.begin(eager=True)
+        sampler.begin(eager=True)
+        sampler.capture_moe_padding(torch.tensor([0, 3, 3, 8]), 4, 8)
+        sampler.capture_moe_padding(torch.tensor([0, 1, 2, 4]), 2, 4)
+        sampler.forward_start()
+        sampler.forward_end()
+        sampler.sampler_end()
+        sampler.end()
+        sampler.begin(eager=True)
+        sampler.begin(eager=True)
+        path = tmp_path / "vllm_eager_stage_r0.bin"
+        record = read_eager_stage_ring(path)[64]
+        assert record.sampled_moe_layers == 2
+        assert record.moe_valid_routes == 12
+        assert record.moe_w13_tile_rows == 18
+        assert record.moe_w2_tile_rows == 28
+    finally:
+        sampler.close()
+
+
 def test_request_and_mooncake_stage_intervals_share_transfer_identity(tmp_path):
     scheduler = RequestStageRing(0, tmp_path)
     sender = MooncakeSendStageRing(0, tmp_path)

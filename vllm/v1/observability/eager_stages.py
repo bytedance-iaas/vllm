@@ -8,6 +8,7 @@ import mmap
 import os
 import struct
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,8 +17,13 @@ import torch
 _SAMPLE_INTERVAL = 64
 _RECORDS = 256
 _SEQUENCE = struct.Struct("<Q")
-_PAYLOAD = struct.Struct("<QQQQQQ")
+_PAYLOAD = struct.Struct("<QQQQQQIIII")
 _STRIDE = _SEQUENCE.size + _PAYLOAD.size
+_MAX_MOE_LAYERS = 40
+_MAX_MOE_OFFSETS = 513
+active_moe_padding_sample: ContextVar[EagerStageSampler | None] = ContextVar(
+    "active_moe_padding_sample", default=None
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,14 +35,35 @@ class EagerStageRecord:
     sampler_gpu_ns: int
     draft_gpu_ns: int
     cpu_submit_ns: int
+    sampled_moe_layers: int
+    moe_valid_routes: int
+    moe_w13_tile_rows: int
+    moe_w2_tile_rows: int
 
 
 class EagerStageSampler:
     """Sample one in 64 eager steps without waiting on any CUDA event."""
 
-    def __init__(self, rank: int, directory: Path = Path("/dev/shm")) -> None:
+    def __init__(
+        self,
+        rank: int,
+        directory: Path = Path("/dev/shm"),
+        *,
+        padding_device: torch.device | None = None,
+    ) -> None:
         self._path = directory / f"vllm_eager_stage_r{rank}.bin"
         self._events = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
+        self._moe_offsets = None
+        self._host_moe_offsets = None
+        self._moe_shapes: list[tuple[int, int, int]] = []
+        if padding_device is not None:
+            shape = (_MAX_MOE_LAYERS, _MAX_MOE_OFFSETS)
+            self._moe_offsets = torch.empty(
+                shape, dtype=torch.int32, device=padding_device
+            )
+            self._host_moe_offsets = torch.empty(
+                shape, dtype=torch.int32, pin_memory=True
+            )
         fd = os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             try:
@@ -65,6 +92,7 @@ class EagerStageSampler:
             return
         self._sample_step = self._eligible_steps
         self._active = True
+        self._moe_shapes.clear()
         self._cpu_begin_ns = time.monotonic_ns()
         self._events[0].record()
 
@@ -75,6 +103,46 @@ class EagerStageSampler:
     def forward_end(self) -> None:
         if self._active:
             self._events[2].record()
+            if self._moe_shapes:
+                assert self._moe_offsets is not None
+                assert self._host_moe_offsets is not None
+                rows = len(self._moe_shapes)
+                self._host_moe_offsets[:rows].copy_(
+                    self._moe_offsets[:rows], non_blocking=True
+                )
+
+    def capture_moe_padding(self, offsets: torch.Tensor, w13: int, w2: int) -> None:
+        if self._moe_offsets is None:
+            return
+        row, width = len(self._moe_shapes), offsets.numel()
+        if row >= _MAX_MOE_LAYERS or not 1 < width <= _MAX_MOE_OFFSETS:
+            return
+        self._moe_offsets[row, :width].copy_(offsets.view(-1))
+        self._moe_shapes.append((width, w13, w2))
+
+    def _moe_padding(self) -> tuple[int, int, int, int]:
+        """Calculate per-expert M-tile geometry from completed host offsets."""
+        if not self._moe_shapes:
+            return 0, 0, 0, 0
+        assert self._host_moe_offsets is not None
+        valid_routes = w13_rows = w2_rows = 0
+        for row, (width, w13, w2) in enumerate(self._moe_shapes):
+            offsets = self._host_moe_offsets[row, :width].tolist()
+            valid_routes += offsets[-1] - offsets[0]
+            for start, end in zip(offsets[:-1], offsets[1:], strict=True):
+                routes = end - start
+                w13_rows += (routes + w13 - 1) // w13 * w13
+                w2_rows += (routes + w2 - 1) // w2 * w2
+        return len(self._moe_shapes), valid_routes, w13_rows, w2_rows
+
+    def run_eager(self, model, model_inputs):
+        if not self._active or self._moe_offsets is None:
+            return model(**model_inputs)
+        token = active_moe_padding_sample.set(self)
+        try:
+            return model(**model_inputs)
+        finally:
+            active_moe_padding_sample.reset(token)
 
     def sampler_end(self) -> None:
         if self._active:
@@ -103,6 +171,7 @@ class EagerStageSampler:
             self._cpu_begin_ns,
             *elapsed,
             self._cpu_submit_ns,
+            *self._moe_padding(),
         )
         _SEQUENCE.pack_into(self._ring, offset, sequence)
         self._pending = False
