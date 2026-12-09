@@ -366,6 +366,28 @@ export TK300_HUMMING_MEGA_MOE_MAX_SOURCE_ROWS=96
 # FULL_DECODE_ONLY, DEP32, and EPLB num_redundant_experts=32.
 ```
 
+The DEP32/13-slot build can also be distributed as a standalone
+`humming-mega-moe` asset wheel:
+
+```bash
+.venv/bin/python tools/ep_kernels/humming-mega-moe/build_wheel.py \
+  --assets "$MEGA_MOE_ASSET_DIR" --output "$MEGA_MOE_WHEEL_DIR"
+uv pip install --python .venv/bin/python --no-deps \
+  "$MEGA_MOE_WHEEL_DIR"/humming_mega_moe-*.whl
+export TK300_HUMMING_MEGA_MOE_ASSETS=$(
+  .venv/bin/python -c 'from humming_mega_moe import asset_dir; print(asset_dir())'
+)
+.venv/bin/python -c 'from humming_mega_moe import verify; verify()'
+```
+
+The wheel requires CPython 3.12 on Linux x86_64, Torch `2.14.0+cu130`,
+CUDA 13 and SM120. Packaging checks the pinned sources, DEP32 geometry,
+ABI and binary hashes. `verify()` checks the installed hashes and ABI
+without allocating CUDA tensors. It contains the four cubins and private
+native0 extension; the vLLM integration, Humming, stock DeepEP and NCCL
+remain separate serving-image dependencies. A different ABI requires
+rebuilding the binaries and updating the wheel target.
+
 The historical `TK300_R35_MEGAMOE`, `TK300_R35_ASSETS` and
 `TK300_R35_MAX_SOURCE_ROWS` settings remain accepted as aliases. Each canonical
 setting takes precedence over its alias, including an explicit disable with `0`.

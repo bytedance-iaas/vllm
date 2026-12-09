@@ -45,6 +45,30 @@ The native source includes historical code behind compile-time switches;
 the builder explicitly sets `EP_MAGIC_NATIVE_SIDECAR=0`. Only native0
 Dispatch/Combine is used by humming-mega-moe.
 
+## Standalone wheel
+
+Package a validated build without recompiling or replacing stock DeepEP:
+
+```bash
+.venv/bin/python tools/ep_kernels/humming-mega-moe/build_wheel.py \
+  --assets "$MEGA_MOE_ASSET_DIR" --output "$MEGA_MOE_WHEEL_DIR"
+uv pip install --python .venv/bin/python --no-deps \
+  "$MEGA_MOE_WHEEL_DIR"/humming_mega_moe-*.whl
+export TK300_HUMMING_MEGA_MOE_ASSETS=$(
+  .venv/bin/python -c 'from humming_mega_moe import asset_dir; print(asset_dir())'
+)
+.venv/bin/python -c 'from humming_mega_moe import verify; verify()'
+```
+
+The wheel targets CPython 3.12 on Linux x86_64, Torch `2.14.0+cu130`,
+CUDA 13 and SM120. It contains four cubins, private native0, the original
+build manifest, source provenance and license. `build_wheel.py` checks source,
+geometry, ABI and all binary hashes before packaging. `verify()` checks the
+installed bundle and ABI without allocating CUDA tensors. This is an asset
+wheel; the pinned vLLM hooks, Humming, stock DeepEP and NCCL still come from
+the serving image. Changing the ABI requires rebuilding and updating the
+wheel target. Use the `asset_dir()` path with the existing opt-in flags.
+
 ## Runtime
 
 See [the serving guide](../../../docs/serving/expert_parallel_deployment.md#humming-mega-moe)
