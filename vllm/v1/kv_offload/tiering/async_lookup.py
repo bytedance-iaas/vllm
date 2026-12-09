@@ -164,6 +164,13 @@ class AsyncLookupManager(ABC):
             self._need_to_drain = False
         req_id = req_context.req_id
         state = self._lookup_state.get(key)
+        if (
+            state is not None
+            and state.phase is LookupPhase.IN_FLIGHT
+            and not self._pending_results.empty()
+        ):
+            self.drain_results()
+            state = self._lookup_state.get(key)
         if state is None and (
             self._max_outstanding_keys is not None
             and self._outstanding_keys >= self._max_outstanding_keys
