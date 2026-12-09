@@ -159,8 +159,10 @@ class TestAsyncLookupManager:
             assert later not in mgr._lookup_state
             mgr.flush()
             assert slow_started.wait(timeout=5)
+            mgr._need_to_drain = False
             assert mgr.lookup(later, later_ctx) is None
             assert mgr._lookup_state[later].phase is LookupPhase.PENDING
+            assert mgr._lookup_state[first].phase is LookupPhase.IN_FLIGHT
             assert mgr.lookup(first, first_ctx) is True
             mgr.flush()
         finally:

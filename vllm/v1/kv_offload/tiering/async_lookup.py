@@ -26,12 +26,18 @@ There is no explicit lock.  Thread safety is achieved by ownership:
   the scheduler (get_nowait inside drain_results).  queue.SimpleQueue is
   thread-safe by design.
 
+* Lookup credit accounting uses a single writer for each counter. The owner
+  records accepted keys and cancellations before submission. The worker
+  records completed keys after each backend batch. In-flight keys retain
+  their credit through cleanup until their worker call completes.
+
 lookup() accumulates new keys in _lookup_batch without touching the queue.
 flush() is called once per step from the tier's on_schedule_end(), posting
 the entire batch as a single queue item so the background thread sees one
 batch per step.
 Results are posted after each backend batch and drained on the first lookup
-after a flush, when lookup credits run out, at flush(), and after shutdown.
+after a flush, when an in-flight key is revisited, at flush(), and after
+shutdown.
 In-flight lookups with no remaining request references
 are retained until their results are drained, allowing new requests to share
 the same probe.
@@ -97,7 +103,8 @@ class AsyncLookupManager(ABC):
             raise ValueError("max_outstanding_keys must be positive")
         self._tier_type = tier_type
         self._max_outstanding_keys = max_outstanding_keys
-        self._outstanding_keys = 0
+        self._accepted_keys = 0
+        self._completed_keys = 0
         self._context_independent = context_independent
 
         # key → LookupState; scheduler-owned, no lock needed.
@@ -171,25 +178,13 @@ class AsyncLookupManager(ABC):
         ):
             self.drain_results()
             state = self._lookup_state.get(key)
-        if state is None and (
-            self._max_outstanding_keys is not None
-            and self._outstanding_keys >= self._max_outstanding_keys
-            and not self._pending_results.empty()
-        ):
-            # The worker has posted completions since this step started.
-            # Drain on the owner thread to return credits without racing
-            # key cleanup or allowing obsolete generations to release them.
-            self.drain_results()
-            state = self._lookup_state.get(key)
         if state is None:
-            if (
-                self._max_outstanding_keys is not None
-                and self._outstanding_keys >= self._max_outstanding_keys
-            ):
-                return self.on_capacity_rejected(req_context)
+            if (limit := self._max_outstanding_keys) is not None:
+                if self._accepted_keys - self._completed_keys >= limit:
+                    return self.on_capacity_rejected(req_context)
+                self._accepted_keys += 1
             state = LookupState(generation=self._next_generation)
             self._next_generation += 1
-            self._outstanding_keys += 1
             self._lookup_state[key] = state
             self._lookup_batch.append((key, req_context, state.generation))
         state.request_ids.add(req_id)
@@ -239,7 +234,6 @@ class AsyncLookupManager(ABC):
                 if state is None or state.generation != generation:
                     continue
                 assert state.phase is LookupPhase.IN_FLIGHT
-                self._outstanding_keys -= 1
                 if not state.request_ids:
                     del self._lookup_state[key]
                     continue
@@ -276,8 +270,11 @@ class AsyncLookupManager(ABC):
             state = self._lookup_state[key]
             state.request_ids.discard(req_id)
             if not state.request_ids and state.phase is not LookupPhase.IN_FLIGHT:
-                if state.phase is LookupPhase.PENDING:
-                    self._outstanding_keys -= 1
+                if (
+                    state.phase is LookupPhase.PENDING
+                    and self._max_outstanding_keys is not None
+                ):
+                    self._accepted_keys -= 1
                 del self._lookup_state[key]
 
     def shutdown(self) -> None:
@@ -323,8 +320,10 @@ class AsyncLookupManager(ABC):
                     )
                     hits = [False] * len(keys)
 
-                # Publish this backend call's completions before starting
-                # the next request. A slow batch must not hold earlier credits.
+                # Return capacity on the worker, independently of when the
+                # owner consumes the verdicts.
+                if self._max_outstanding_keys is not None:
+                    self._completed_keys += len(entries)
                 self._pending_results.put(
                     [
                         (key, generation, hit)
