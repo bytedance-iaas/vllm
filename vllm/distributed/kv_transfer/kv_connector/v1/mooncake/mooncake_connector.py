@@ -86,12 +86,16 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.observability.level import (
     ENGINE_LEVEL,
     ObsLevel,
+    detailed_transfers,
+    edge_counters,
     legacy_trace_enabled,
 )
 from vllm.v1.request import RequestStatus
 from vllm.v1.worker.utils import select_common_block_size
 
 logger = init_logger(__name__)
+_EDGE_PINS = edge_counters()
+_TIME_TRANSFERS = detailed_transfers()
 
 _BOOTSTRAP_MAX_ATTEMPTS: Final[int] = 3
 
@@ -793,6 +797,7 @@ class SendBlockMeta:
     sending: int = 0
     notify_scheduler: bool = True
     awaiting_gpu_writes: bool = False
+    pinned_at: float | None = None
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -1664,6 +1669,9 @@ class MooncakeConnectorWorker:
         self._failed_recv_reqs: queue.Queue[ReqId] = queue.Queue()
 
         self.xfer_stats = MooncakeKVConnectorStats()
+        if _EDGE_PINS and self.is_sender_worker:
+            self._pin_rank = parallel_config.rank
+            self._next_pin_sample = 0.0
 
         self.block_size = vllm_config.cache_config.block_size
         self.model_config = vllm_config.model_config
@@ -2724,18 +2732,19 @@ class MooncakeConnectorWorker:
         dst_ptrs: list[int],
         lengths: list[int],
     ) -> int:
-        start_time = time.perf_counter()
+        start_time = time.perf_counter() if _TIME_TRANSFERS else None
         ret_value = self.engine.batch_transfer_sync_write(
             remote_session, src_ptrs, dst_ptrs, lengths
         )
-        duration = time.perf_counter() - start_time
+        duration = None if start_time is None else time.perf_counter() - start_time
         if ret_value == 0:
-            self.xfer_stats.record_transfer(
-                duration_s=duration,
-                total_bytes=sum(lengths),
-                num_descs=len(src_ptrs),
-            )
-            logger.debug("Sending to %s done, took %s", remote_session, duration)
+            if duration is not None:
+                self.xfer_stats.record_transfer(
+                    duration_s=duration,
+                    total_bytes=sum(lengths),
+                    num_descs=len(src_ptrs),
+                )
+                logger.debug("Sending to %s done, took %s", remote_session, duration)
         else:
             self.xfer_stats.record_failed_transfer()
             logger.warning(
@@ -3026,6 +3035,19 @@ class MooncakeConnectorWorker:
         for transfer_id in expired_transfer_id:
             del self.reqs_need_send[transfer_id]
 
+        if _EDGE_PINS and now >= self._next_pin_sample:
+            self._next_pin_sample = now + 10
+            active = aged = 0
+            for meta in self.reqs_need_send.values():
+                if meta.pinned_at is not None and meta.notify_scheduler:
+                    active += 1
+                    if (
+                        meta.ready.is_set()
+                        and not meta.sending
+                        and now - meta.pinned_at >= 30
+                    ):
+                        aged += 1
+            self.xfer_stats.record_pin_snapshot(self._pin_rank, active, aged)
         return finished_sending_reqs
 
     def get_finished(self) -> tuple[set[str] | None, set[str] | None]:
@@ -3408,6 +3430,12 @@ class MooncakeConnectorWorker:
                     ]
                 else:
                     send_meta.local_block_ids = block_ids
+                if (
+                    _EDGE_PINS
+                    and send_meta.notify_scheduler
+                    and send_meta.pinned_at is None
+                ):
+                    send_meta.pinned_at = time.perf_counter()
                 if kv_ready is not None and send_meta.notify_scheduler:
                     group_ids = self.kv_cache_config.transfer_group_ids
                     if metadata.scheduler_transfer_group_ids != group_ids or len(
