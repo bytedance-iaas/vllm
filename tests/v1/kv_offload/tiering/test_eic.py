@@ -635,6 +635,7 @@ def test_partial_read_patience_preserves_majority_but_abort_retires(
     tier._pending_reads = 1
     tier._read_admission_lock = threading.Lock()
     tier._budget_leases = {}
+    tier._stalled_write = tier._write_probe = None
     tier._record_read_result = lambda job, result: None
     context.request_finished = finished
 

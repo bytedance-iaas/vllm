@@ -196,7 +196,7 @@ class _EicLookup(AsyncLookupManager):
                 position = req_context.get_offload_key_position(keys[0])
                 if position is not None:
                     reusable = max(reusable, length - position + 127)
-            budget = tier._read_budget_seconds(
+            _, budget = tier._read_budgets_seconds(
                 pages, reusable, pages * tier._staging_stride
             )
             if not budget:
