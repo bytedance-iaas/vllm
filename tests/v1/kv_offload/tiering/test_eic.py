@@ -160,6 +160,9 @@ def fake_eic_transport(monkeypatch, request):
                 started[int(key.rsplit(":", 1)[-1], 16)].set()
             assert release.wait(5), "EIC test transport was never released"
             for address, length in buffers:
+                assert address % 4096 == 0
+                # In this synthetic layout, only the 8-byte v5 payload travels.
+                assert length == 8
                 ctypes.memset(address, 0x47, length)
             return status.SUCCESS, None, SimpleNamespace(status_codes=[0] * len(keys))
 

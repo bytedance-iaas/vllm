@@ -65,6 +65,7 @@ logger = init_logger(__name__)
 _CHECKSUM_BYTES = hashlib.sha256().digest_size
 _EMPTY_CHECKSUM = bytes(_CHECKSUM_BYTES)
 _COMMIT_BYTES = 2 * _CHECKSUM_BYTES
+_STAGING_ALIGNMENT = 4096
 _READ_BYTES_PER_SECOND = 900_000_000
 _H2D_BYTES_PER_SECOND = 40_000_000_000
 _READ_SETUP_SECONDS = 0.10
@@ -577,11 +578,27 @@ class EicTierManager(SecondaryTierManager):
             self._resources.callback(self._deinit, storage)
             return _EicClient(storage)
 
+        self._staging_pitch = self._staging_stride
+        if self._direct_pages:
+            self._staging_pitch = (
+                (self._staging_stride + _STAGING_ALIGNMENT - 1)
+                // _STAGING_ALIGNMENT
+                * _STAGING_ALIGNMENT
+            )
+
         def open_lane() -> _EicLane:
             client = open_client()
-            staging = torch.empty(
-                (batch_chunks, self._staging_stride), dtype=torch.uint8, pin_memory=True
-            )
+            staging_bytes = batch_chunks * self._staging_pitch
+            if self._direct_pages:
+                backing = torch.empty(
+                    staging_bytes + _STAGING_ALIGNMENT - 1,
+                    dtype=torch.uint8,
+                    pin_memory=True,
+                )
+                offset = -backing.data_ptr() % _STAGING_ALIGNMENT
+                staging = backing.narrow(0, offset, staging_bytes)
+            else:
+                staging = torch.empty(staging_bytes, dtype=torch.uint8, pin_memory=True)
             view = memoryview(staging.numpy()).cast("B")
             self._resources.callback(view.release)
             registered = sdk.IOBuffers()
@@ -675,7 +692,7 @@ class EicTierManager(SecondaryTierManager):
             self._data.nbytes // self.block_size_bytes,
             self.block_size_bytes,
             read_lanes,
-            (1 + read_lanes) * batch_chunks * self._staging_stride,
+            (1 + read_lanes) * batch_chunks * self._staging_pitch,
             read_timeout_ms,
             write_timeout_ms,
         )
@@ -1305,7 +1322,7 @@ class EicTierManager(SecondaryTierManager):
         for token_hash, chunks in pages:
             if not load and chunks.keys() != layout.offsets.keys():
                 continue
-            start = len(rows) * self._staging_stride
+            start = len(rows) * self._staging_pitch
             rows.append((self._page_key(token_hash), start, self._staging_stride))
             entries.append(chunks)
             if load:
