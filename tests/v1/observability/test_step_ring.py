@@ -2,10 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import struct
+from dataclasses import replace
 
 import torch
 
-from vllm.v1.observability.step_ring import ForwardStepRing, read_forward_step_ring
+from vllm.v1.observability.collect_steps import trace
+from vllm.v1.observability.step_ring import (
+    ForwardStepRecord,
+    ForwardStepRing,
+    read_forward_step_ring,
+)
 
 
 class FakeEvent:
@@ -90,3 +96,16 @@ def test_forward_ring_reader_skips_uncommitted_and_preserves_unknown(
         assert list(read_forward_step_ring(path)) == [1]
     finally:
         ring.close()
+
+
+
+def test_perfetto_uses_cpu_clock_and_only_compares_complete_steps():
+    left = ForwardStepRecord(1, 1000, 1000, 10_000, 8, 8, 0, 0, 1, 0, None)
+    right = replace(left, gpu_forward_ns=14_000)
+    incomplete = replace(left, step_id=2)
+    data = trace({0: {1: left, 2: incomplete}, 1: {1: right}})
+    assert data["otherData"]["complete_steps"] == 1
+    assert data["otherData"]["mean_rank_gpu_forward_spread_ns"] == 4_000
+    events = [event for event in data["traceEvents"] if event["ph"] == "X"]
+    assert all(event["dur"] == 1 for event in events)
+    assert [event["args"].get("slowest_rank_id") for event in events] == [1, None, 1]
