@@ -41,7 +41,11 @@ from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
     get_aux_output_connector,
 )
-from vllm.distributed.parallel_state import get_dcp_group, get_pp_group
+from vllm.distributed.parallel_state import (
+    get_dcp_group,
+    get_pp_group,
+    get_world_group,
+)
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
@@ -78,6 +82,8 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.observability.level import ENGINE_LEVEL, ObsLevel
+from vllm.v1.observability.step_ring import ForwardStepRing
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
@@ -200,6 +206,8 @@ logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    forward_step_ring: ForwardStepRing | None = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         skip_pcp_intermediate_sampler = (
@@ -340,6 +348,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner: PoolingRunner | None = None
 
         self.step_timing: StepTimingCollector | None = None
+        if ENGINE_LEVEL is not None and ENGINE_LEVEL >= ObsLevel.L1_STEP:
+            try:
+                self.forward_step_ring = ForwardStepRing(get_world_group().rank)
+            except OSError:
+                logger.exception("Unable to initialize the forward step ring")
         self.adaptive_verification: AdaptiveVerificationManager | None = None
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
@@ -2255,6 +2268,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             self.step_timing.forward_start()
 
+        forward_step_ring = self.forward_step_ring if not dummy_run else None
+        if forward_step_ring is not None:
+            forward_sample = forward_step_ring.begin(
+                input_batch.num_tokens,
+                input_batch.num_tokens_after_padding,
+                input_batch.num_reqs,
+                batch_desc.cg_mode.value,
+                pcp=self.pcp_manager is not None,
+            )
+
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
@@ -2305,6 +2328,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        if forward_step_ring is not None:
+            forward_step_ring.end(forward_sample)
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2737,6 +2762,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             BreakableCUDAGraphWrapper.clear_all_graphs()
         if self.aux_output_connector is not None:
             self.aux_output_connector.close()
+        if self.forward_step_ring is not None:
+            self.forward_step_ring.close()
+            self.forward_step_ring = None
         set_offloader(None)
         self.cudagraph_manager = None
         self.fast_prefill = None
