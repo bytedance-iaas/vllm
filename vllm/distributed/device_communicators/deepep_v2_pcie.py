@@ -154,6 +154,10 @@ class DeepEPV2PCIeBuffer:
         return output, None, deep_ep.EventOverlap(event)
 
     def destroy(self) -> None:
+        mega_moe = getattr(self, "humming_mega_moe_session", None)
+        if mega_moe is not None:
+            mega_moe.destroy()
+            self.humming_mega_moe_session = None
         if self.runtime is not None:
             self.runtime.destroy()
             self.runtime = None

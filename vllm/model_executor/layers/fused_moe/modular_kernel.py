@@ -1122,6 +1122,15 @@ class FusedMoEKernelModularImpl:
                     if packer is not None:
                         packer(fused_experts.process_input)
         self.shared_experts: SharedExperts | None = None
+        self.humming_mega_moe_helper = None
+        if current_platform.is_cuda() and isinstance(
+            fused_experts, HummingIndexedExperts
+        ):
+            from vllm.model_executor.layers.fused_moe.humming_mega_moe import (
+                make_helper,
+            )
+
+            self.humming_mega_moe_helper = make_helper(prepare_finalize, fused_experts)
         moe_parallel_config = fused_experts.moe_config.moe_parallel_config
         self.moe_parallel_config = moe_parallel_config
         self.is_dp_ep = (
@@ -1552,6 +1561,26 @@ class FusedMoEKernelModularImpl:
         local_num_experts = w1.shape[0]
         if global_num_experts == -1:
             global_num_experts = local_num_experts
+
+        if (
+            self.humming_mega_moe_helper is not None
+            and self.humming_mega_moe_helper.apply(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_ids,
+                topk_weights,
+                activation,
+                global_num_experts,
+                expert_map,
+                apply_router_weight_on_input,
+                lambda: self._maybe_apply_shared_experts(
+                    shared_experts, shared_experts_input
+                ),
+            )
+        ):
+            return output
 
         a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
             hidden_states,
