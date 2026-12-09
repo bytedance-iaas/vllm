@@ -60,6 +60,7 @@ from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
 from vllm.v1.kv_offload.tiering.transfer_slots import TransferSlotIndex
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.observability.level import detailed_transfers, edge_counters
+from vllm.v1.observability.request_stages import RequestStage
 
 logger = init_logger(__name__)
 _RECORD_LOOKUP_TIMING = detailed_transfers()
@@ -644,6 +645,11 @@ class TieringOffloadingManager(OffloadingManager):
                 transfer_job.req_context,
                 True,
             )
+            if (
+                (span := transfer_job.req_context.stage_span) is not None
+                and self.secondary_tiers[job_metadata.tier_idx].tier_type == "eic"
+            ):
+                span.mark(RequestStage.EIC_HOST_READY)
             if (
                 self.primary_tier.transfer_only
                 and transfer_job.req_context.request_finished

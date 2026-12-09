@@ -74,6 +74,7 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.observability.level import legacy_trace_enabled
+from vllm.v1.observability.request_stages import RequestStage
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
@@ -1567,6 +1568,8 @@ class Scheduler(SchedulerInterface):
                     )
                 if request.status == RequestStatus.WAITING:
                     scheduled_new_reqs.append(request)
+                    if request.stage_span is not None:
+                        request.stage_span.mark_first(RequestStage.FIRST_SCHEDULED)
                     if self.pd_timing_epoch:
                         self._record_pd_stage(request, "first_scheduled")
                 elif request.status == RequestStatus.PREEMPTED:
@@ -2425,12 +2428,11 @@ class Scheduler(SchedulerInterface):
                     request.status = RequestStatus.FINISHED_STOPPED
                     stopped = True
             elif new_token_ids:
-                if (
-                    self.pd_timing_epoch
-                    and not output_is_stale
-                    and request.num_output_tokens == 0
-                ):
-                    self._record_pd_stage(request, "first_token")
+                if not output_is_stale and request.num_output_tokens == 0:
+                    if request.stage_span is not None:
+                        request.stage_span.mark_first(RequestStage.FIRST_TOKEN)
+                    if self.pd_timing_epoch:
+                        self._record_pd_stage(request, "first_token")
                 has_output_placeholders = request.num_output_placeholders > 0
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
@@ -2562,6 +2564,11 @@ class Scheduler(SchedulerInterface):
                         trace_headers=request.trace_headers,
                         routed_experts=routed_experts,
                         num_nans_in_logits=request.num_nans_in_logits,
+                        request_stage_ns=(
+                            request.stage_span.snapshot()
+                            if request.stage_span is not None and finish_reason is not None
+                            else None
+                        ),
                     )
                 )
             else:
@@ -2999,6 +3006,8 @@ class Scheduler(SchedulerInterface):
                 request.streaming_queue = deque()
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            if request.stage_span is not None:
+                request.stage_span.mark_first(RequestStage.ADMITTED)
             if self.pd_timing_epoch:
                 self._record_pd_stage(request, "admitted_to_scheduler")
             if self.spec_decode_metrics_level != "none":

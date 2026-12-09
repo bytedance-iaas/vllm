@@ -62,6 +62,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.observability.level import detailed_transfers, edge_counters
+from vllm.v1.observability.request_stages import RequestStage
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
@@ -553,6 +554,7 @@ def _create_req_context(req: Request) -> ReqContext:
         kv_hints=req.kv_hints,
         load_tier_filter=load_filter,
         prompt_tokens=req.num_prompt_tokens,
+        stage_span=req.stage_span,
     )
 
 
@@ -2318,6 +2320,8 @@ class OffloadingConnectorScheduler:
                 self.manager.complete_store(job_status.keys, req_status.req_context)
             else:
                 self.manager.complete_load(job_status.keys, req_status.req_context)
+                if (span := req_status.req_context.stage_span) is not None:
+                    span.mark(RequestStage.HOST_TO_DEVICE_ACK)
                 if self._chunks_being_loaded:
                     self._chunks_being_loaded.difference_update(job_status.keys)
             if self._block_id_to_pending_jobs:

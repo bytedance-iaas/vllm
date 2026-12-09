@@ -59,6 +59,7 @@ from vllm.v1.kv_offload.tiering.host_budget import (
     RankByteLease,
 )
 from vllm.v1.observability.level import edge_counters, legacy_trace_enabled
+from vllm.v1.observability.request_stages import RequestStage
 
 logger = init_logger(__name__)
 
@@ -123,6 +124,7 @@ class _EicReadProgress:
 @dataclass
 class _EicDirectReadResult(JobResult):
     wire_bytes: int = 0
+    copy_done_ns: int | None = None
 
 
 @dataclass
@@ -183,6 +185,7 @@ class _EicLookup(AsyncLookupManager):
         self, keys: list[OffloadKey], req_context: ReqContext
     ) -> Iterable[bool]:
         tier = self._tier
+        span = req_context.stage_span
         params = req_context.kv_transfer_params if tier._pd_stage_timing else None
         transfer_id = params.get("transfer_id") if params else None
         length = req_context.prompt_tokens
@@ -208,7 +211,11 @@ class _EicLookup(AsyncLookupManager):
                 and (not tier._early_prompt_limit or length <= tier._early_prompt_limit)
             )
             started_ns = time.monotonic_ns() if transfer_id else 0
+            if span is not None:
+                span.mark_first(RequestStage.EIC_LOOKUP_START)
             hits = tier.exists(keys, time.monotonic() + budget, retry_transient=early)
+            if span is not None:
+                span.mark(RequestStage.EIC_LOOKUP_DONE)
             complete_ns = time.monotonic_ns() if transfer_id else 0
             if early:
                 assert tier._early_promotions is not None
@@ -240,7 +247,11 @@ class _EicLookup(AsyncLookupManager):
                 )
         else:
             started_ns = time.monotonic_ns() if transfer_id else 0
+            if span is not None:
+                span.mark_first(RequestStage.EIC_LOOKUP_START)
             hits = tier.exists(keys)
+            if span is not None:
+                span.mark(RequestStage.EIC_LOOKUP_DONE)
             complete_ns = time.monotonic_ns() if transfer_id else 0
         if transfer_id:
             logger.info(
@@ -1602,6 +1613,9 @@ class EicTierManager(SecondaryTierManager):
         progress: _EicReadProgress | None = None,
     ) -> JobResult:
         started = time.monotonic()
+        span = job.req_context.stage_span if load else None
+        if span is not None:
+            span.mark_first(RequestStage.EIC_READ_START)
         successful = []
         bytes_transferred = 0
         write_ack_unknown = False
@@ -1680,6 +1694,9 @@ class EicTierManager(SecondaryTierManager):
                 # The direct layout has one certified canonical key per page.
                 transfer_bytes=len(successful) * self._staging_stride,
                 wire_bytes=bytes_transferred,
+                copy_done_ns=(
+                    time.monotonic_ns() if span is not None and successful else None
+                ),
             )
         return JobResult(
             job_id=job.job_id,
@@ -2201,6 +2218,12 @@ class EicTierManager(SecondaryTierManager):
             if discarded > 0:
                 self._edge_stats.increase_counter(_WIRE_PAGES_DISCARDED, discarded)
         context = job.req_context
+        if (
+            isinstance(result, _EicDirectReadResult)
+            and result.copy_done_ns is not None
+            and context.stage_span is not None
+        ):
+            context.stage_span.mark(RequestStage.EIC_COPY_DONE, result.copy_done_ns)
         state = context.get_state(_EicReadState)
         if state is not None and state.active_job == job.job_id:
             state.active_job = None

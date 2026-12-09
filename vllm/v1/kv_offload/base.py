@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+from vllm.v1.observability.request_stages import RequestStageSpan
 
 # `OffloadKey` identifies an offloaded block. It combines a block hash with
 # its KV cache group index, encoded as raw bytes to avoid tuple GC overhead.
@@ -95,6 +96,7 @@ class ReqContext:
     kv_hints: KvHintsEnvelope | None = None
     load_tier_filter: TierFilter = TierFilter.ALL
     prompt_tokens: int | None = None
+    stage_span: RequestStageSpan | None = None
     local_cache_hit_tokens: int = field(default=0, init=False)
     # A downstream lookup must confirm its first page before this bulk scan
     # can issue more work. The prefix scanner clears this before each key.
