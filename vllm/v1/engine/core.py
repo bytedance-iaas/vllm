@@ -1379,6 +1379,10 @@ class EngineCoreProc(EngineCore):
             # and to overlap some serialization/deserialization with the
             # model forward pass.
             # Threads handle Socket <-> Queues and core_busy_loop uses Queue.
+            connector = self.scheduler.get_kv_connector()
+            self._kv_request_prefetcher = (
+                connector.get_request_prefetcher() if connector is not None else None
+            )
             ready_event = threading.Event()
             input_thread = threading.Thread(
                 target=self.process_input_sockets,
@@ -2126,6 +2130,7 @@ class EngineCoreProc(EngineCore):
 
                     # Deserialize the request data.
                     request: Any
+                    prefetch = self._kv_request_prefetcher
                     if request_type == EngineCoreRequestType.ADD:
                         req: EngineCoreRequest = add_request_decoder.decode(data_frames)
                         try:
@@ -2145,6 +2150,8 @@ class EngineCoreProc(EngineCore):
                         except Exception:
                             self._handle_request_preproc_error(req)
                             continue
+                        if prefetch is not None:
+                            prefetch.submit(request[0])
                     elif request_type == EngineCoreRequestType.UTILITY:
                         request = generic_decoder.decode(data_frames)
                         client_idx, call_id, method, args = request
@@ -2162,6 +2169,8 @@ class EngineCoreProc(EngineCore):
                             # queue to avoid leaking requests. This is ok because
                             # aborting in the scheduler is idempotent.
                             self.aborts_queue.put_nowait(request)
+                            if prefetch is not None:
+                                prefetch.cancel(request)
 
                     # Push to input queue for core busy loop.
                     self.input_queue.put_nowait((request_type, request))

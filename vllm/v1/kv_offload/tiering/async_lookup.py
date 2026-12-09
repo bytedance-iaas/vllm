@@ -46,7 +46,7 @@ the same probe.
 import queue
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
@@ -122,8 +122,9 @@ class AsyncLookupManager(ABC):
         # Scheduler → worker: one full step's batch per item.
         # None is used as a shutdown sentinel.
         self._lookup_queue: queue.SimpleQueue[
-            list[tuple[OffloadKey, ReqContext, int]] | None
+            list[tuple[OffloadKey, ReqContext, int]] | Callable[[], None] | None
         ] = queue.SimpleQueue()
+        self._prefetch_slot = threading.BoundedSemaphore(1)
 
         # Worker → scheduler: completed result batches.
         # Each item is a list of (key, generation, found) triples.
@@ -283,6 +284,13 @@ class AsyncLookupManager(ABC):
         self._thread.join()
         self.drain_results()
 
+    def submit_prefetch(self, probe: Callable[[], None]) -> bool:
+        """Run one advisory probe with the same SDK owner as normal lookups."""
+        if not self._prefetch_slot.acquire(blocking=False):
+            return False
+        self._lookup_queue.put(probe)
+        return True
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -292,6 +300,16 @@ class AsyncLookupManager(ABC):
             pending = self._lookup_queue.get()
             if pending is None:
                 break
+            if callable(pending):
+                try:
+                    pending()
+                except Exception:
+                    logger.debug(
+                        "Speculative %s lookup failed", self._tier_type, exc_info=True
+                    )
+                finally:
+                    self._prefetch_slot.release()
+                continue
 
             batches: dict[
                 str | None, tuple[ReqContext, list[tuple[OffloadKey, int]]]

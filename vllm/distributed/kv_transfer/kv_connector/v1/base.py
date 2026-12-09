@@ -41,10 +41,10 @@ The class provides the following primitives:
 
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import torch
 
@@ -176,6 +176,14 @@ class KVConnectorWorkerMetadata(ABC):
     ) -> "KVConnectorWorkerMetadata":
         """Aggregate metadata with another `KVConnectorWorkerMetadata` object."""
         pass
+
+
+class KVRequestPrefetcher(Protocol):
+    """Optional, nonblocking connector hook for the engine input thread."""
+
+    def submit(self, request: "Request") -> None: ...
+
+    def cancel(self, request_ids: Sequence[str]) -> None: ...
 
 
 class KVConnectorBase_V1(ABC):
@@ -501,6 +509,9 @@ class KVConnectorBase_V1(ABC):
 
         """
         return
+
+    def get_request_prefetcher(self) -> KVRequestPrefetcher | None:
+        return None
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         """KV cache groups restored by this connector's load for ``request``.

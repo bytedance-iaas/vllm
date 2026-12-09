@@ -151,6 +151,11 @@ class _EicSuffixProbe:
     discovery_complete: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _EicAdvisoryPrefix:
+    keys: frozenset[OffloadKey]
+
+
 class _EicLookup(AsyncLookupManager):
     def __init__(self, tier: EicTierManager, max_outstanding_keys: int):
         self._tier = tier
@@ -1831,6 +1836,31 @@ class EicTierManager(SecondaryTierManager):
             self._read_deadlines[req_id] = deadline
         return deadline
 
+    def accepts_prefix_advisory(self, group_id: int) -> bool:
+        return (
+            self._direct_pages
+            and self._host_rank_count == 1
+            and self._ranks > 1
+            and self._canonical_groups == {group_id}
+            and self._read_recompute_tokens_per_second > 0
+        )
+
+    def submit_prefix_advisory(self, probe: Callable[[], None]) -> bool:
+        return self._lookup.submit_prefetch(probe)
+
+    def lookup_prefix_advisory(
+        self, keys: list[OffloadKey], budget: float
+    ) -> frozenset[OffloadKey]:
+        keys = keys[: self._lookup_batch_keys]
+        if len(keys) < 2 or len(keys) * 128 < self._read_min_prompt_tokens:
+            return frozenset()
+        hits = self.exists(keys, time.monotonic() + budget)
+        prefix = hits.index(False) if False in hits else len(hits)
+        _, read_budget = self._read_budgets_seconds(
+            prefix, prefix * 128, prefix * self._staging_stride
+        )
+        return frozenset(keys[:prefix]) if read_budget else frozenset()
+
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
         if req_context.request_finished:
             return LookupResult.MISS
@@ -1861,6 +1891,14 @@ class EicTierManager(SecondaryTierManager):
                 return LookupResult.MISS
         probe = None
         local_tokens = req_context.local_cache_hit_tokens
+        if (ticket := req_context.eic_prefetch_ticket) is not None:
+            req_context.eic_prefetch_ticket = None
+            if local_tokens == 0 and (verified := ticket.consume()):
+                req_context.set_state(_EicAdvisoryPrefix(verified))
+        if local_tokens == 0:
+            advisory = req_context.get_state(_EicAdvisoryPrefix)
+            if advisory is not None and key in advisory.keys:
+                return LookupResult.HIT
         if (
             self._direct_pages
             and local_tokens > 0

@@ -83,6 +83,10 @@ class BlockHashToBlockMap:
         self._unexpected_blocks_type(blocks)
         return False
 
+    def has_hash(self, key: BlockHashWithGroupId) -> bool:
+        """A presence hint that does not read or retain a mutable block."""
+        return key in self._cache
+
     def insert(self, key: BlockHashWithGroupId, block: KVCacheBlock) -> None:
         """Inserts the KVCacheBlock to the cache"""
         blocks = self._cache.get(key)

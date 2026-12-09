@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
         OffloadingConnectorStats,
     )
+    from vllm.v1.kv_offload.tiering.eic_prefetch import EicPrefetchTicket
 
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.config import OffloadingConfig
@@ -97,6 +98,7 @@ class ReqContext:
     load_tier_filter: TierFilter = TierFilter.ALL
     prompt_tokens: int | None = None
     stage_span: RequestStageSpan | None = None
+    eic_prefetch_ticket: "EicPrefetchTicket | None" = None
     local_cache_hit_tokens: int = field(default=0, init=False)
     # A downstream lookup must confirm its first page before this bulk scan
     # can issue more work. The prefix scanner clears this before each key.

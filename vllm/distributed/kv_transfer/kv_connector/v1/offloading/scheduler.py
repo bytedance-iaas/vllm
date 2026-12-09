@@ -555,6 +555,7 @@ def _create_req_context(req: Request) -> ReqContext:
         load_tier_filter=load_filter,
         prompt_tokens=req.num_prompt_tokens,
         stage_span=req.stage_span,
+        eic_prefetch_ticket=req.eic_prefetch_ticket,
     )
 
 

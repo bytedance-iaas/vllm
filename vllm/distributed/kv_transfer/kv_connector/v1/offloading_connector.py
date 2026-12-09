@@ -13,7 +13,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorRole,
     SupportsHMA,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorMetadata,
+    KVRequestPrefetcher,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
     KVConnectorStats,
@@ -40,11 +43,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 )
 from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+from vllm.v1.kv_offload.tiering.eic import EicTierManager
+from vllm.v1.kv_offload.tiering.eic_prefetch import EicPrefetchIntake
+from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
@@ -96,6 +103,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
         self.connector_scheduler: OffloadingConnectorScheduler | None = None
         self.connector_worker: OffloadingConnectorWorker | None = None
+        self._request_prefetcher: KVRequestPrefetcher | None = None
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = OffloadingConnectorScheduler(
                 spec, vllm_config, kv_cache_config
@@ -104,6 +112,41 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_worker = OffloadingConnectorWorker(
                 spec, vllm_config, kv_cache_config
             )
+
+    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
+        scheduler = self.connector_scheduler
+        if scheduler is None:
+            return
+        manager = scheduler.manager
+        if (
+            not isinstance(manager, TieringOffloadingManager)
+            or not manager.primary_tier.transfer_only
+            or len(manager.secondary_tiers) != 1
+            or len(scheduler.config.kv_group_configs) != 1
+        ):
+            return
+        tier = manager.secondary_tiers[0]
+        group = scheduler.config.kv_group_configs[0]
+        if (
+            not isinstance(tier, EicTierManager)
+            or group.tokens_per_chunk != 128
+            or group.sliding_window_size_in_chunks is not None
+            or not tier.accepts_prefix_advisory(group.group_idx)
+        ):
+            return
+
+        def eligible(request: Request) -> bool:
+            params = request.kv_transfer_params
+            return not params or (
+                "kv_load_tiers" not in params and "max_load_tokens" not in params
+            )
+
+        self._request_prefetcher = EicPrefetchIntake(
+            tier, gpu_block_pool, group.group_idx, group.hashes_per_chunk, eligible
+        )
+
+    def get_request_prefetcher(self) -> KVRequestPrefetcher | None:
+        return self._request_prefetcher
 
     def shutdown(self) -> None:
         if self.connector_worker is not None:

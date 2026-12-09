@@ -20,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
     KVConnectorWorkerMetadata,
+    KVRequestPrefetcher,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -365,6 +366,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         for c in self._connectors:
             c.bind_gpu_block_pool(gpu_block_pool)
+
+    def get_request_prefetcher(self) -> KVRequestPrefetcher | None:
+        for connector in self._connectors:
+            prefetcher = connector.get_request_prefetcher()
+            if prefetcher is not None:
+                return prefetcher
+        return None
 
     # We must override the base class method here because we need to bind
     # the metadata to each connector in the order of the connectors in the

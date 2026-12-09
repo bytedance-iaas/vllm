@@ -17,6 +17,8 @@ from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
 )
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
 from vllm.v1.kv_offload.base import (
     LookupResult,
     ReqContext,
@@ -30,6 +32,7 @@ from vllm.v1.kv_offload.tiering.eic import (
     _EicReadProgress,
     _is_certified_direct_page_group,
 )
+from vllm.v1.kv_offload.tiering.eic_prefetch import EicPrefetchIntake
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
@@ -550,6 +553,50 @@ def test_direct_eic_probes_only_the_first_page_after_a_local_hit(
     finally:
         release.set()
         manager.shutdown()
+
+
+@pytest.mark.parametrize("cancel,resident", [(False, False), (True, False), (False, True)])
+def test_input_prefetch_respects_abort_and_a_local_prefix(cancel, resident):
+    pending = []
+    probes = []
+
+    def submit(run):
+        pending.append(run)
+        return True
+
+    def exists(keys, budget):
+        assert budget > 0
+        probes.extend(keys)
+        return frozenset(keys)
+
+    tier = SimpleNamespace(
+        submit_prefix_advisory=submit, lookup_prefix_advisory=exists
+    )
+    pool = BlockPool(2, enable_caching=True, hash_block_size=128)
+    request = SimpleNamespace(
+        request_id="read-ahead",
+        num_prompt_tokens=385,
+        block_hashes=[b"one", b"two", b"three"],
+        resumable=False,
+        skip_reading_prefix_cache=False,
+        eic_prefetch_ticket=None,
+    )
+    if resident:
+        pool.cached_block_hash_to_block.insert(
+            make_block_hash_with_group_id(request.block_hashes[0], 4), pool.blocks[1]
+        )
+    intake = EicPrefetchIntake(tier, pool, 4, 1, lambda request: True)
+    intake.submit(request)
+    assert len(pending) == 1 and not probes
+    if cancel:
+        intake.cancel([request.request_id])
+    pending[0]()
+    keys = [make_offload_key(block_hash, 4) for block_hash in request.block_hashes]
+    if cancel or resident:
+        assert not probes and not request.eic_prefetch_ticket.consume()
+    else:
+        assert probes == keys
+        assert request.eic_prefetch_ticket.consume() == frozenset(keys)
 
 
 @pytest.fixture
