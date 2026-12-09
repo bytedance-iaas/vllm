@@ -146,6 +146,9 @@ class _EicSuffixProbe:
     position: int
     local_tokens: int
     found: bool | None = None
+    scan_started: bool = False
+    pending_tail: OffloadKey | None = None
+    discovery_complete: bool = False
 
 
 class _EicLookup(AsyncLookupManager):
@@ -192,13 +195,24 @@ class _EicLookup(AsyncLookupManager):
         if tier._read_recompute_tokens_per_second and length is not None:
             pages = len(keys)
             reusable = 128 * pages
-            if pages == 1 and req_context.local_cache_hit_tokens > 0:
+            probe = req_context.get_state(_EicSuffixProbe)
+            discovery = probe is not None and pages == 1 and keys[0] == probe.key
+            verified_head = (
+                probe
+                if probe is not None
+                and probe.found is True
+                and probe.local_tokens == req_context.local_cache_hit_tokens
+                and req_context.get_offload_key_position(keys[0]) == probe.position + 128
+                else None
+            )
+            if discovery:
                 # A single existence probe may unlock a much longer suffix.
                 # Charge one page to discovery; read admission still uses
                 # the actual verified span rather than this potential reuse.
-                position = req_context.get_offload_key_position(keys[0])
-                if position is not None:
-                    reusable = max(reusable, length - position + 127)
+                assert probe is not None
+                reusable = max(reusable, length - probe.position + 127)
+            elif verified_head is not None:
+                reusable += 128
             _, budget = tier._read_budgets_seconds(
                 pages, reusable, pages * tier._staging_stride
             )
@@ -217,7 +231,7 @@ class _EicLookup(AsyncLookupManager):
             if span is not None:
                 span.mark(RequestStage.EIC_LOOKUP_DONE)
             complete_ns = time.monotonic_ns() if transfer_id else 0
-            if early:
+            if early and not discovery:
                 assert tier._early_promotions is not None
                 by_end = {
                     position: (key, hit)
@@ -229,12 +243,21 @@ class _EicLookup(AsyncLookupManager):
                 ready = []
                 if by_end:
                     begin = min(by_end)
+                    if (
+                        verified_head is not None
+                        and verified_head.position + 128 == begin
+                    ):
+                        # The first page came from the earlier discovery RPC.
+                        # Include it so the scheduler can restore a prefix.
+                        ready.append(verified_head.key)
                     for end in range(begin, begin + 128 * len(by_end), 128):
                         match = by_end.get(end)
                         if match is None or not match[1]:
                             break
                         ready.append(match[0])
-                if ready:
+                if ready and (
+                    probe is None or (len(ready) > 1 and ready[0] == probe.key)
+                ):
                     # A full queue leaves the probe result for foreground lookup.
                     with suppress(Full):
                         tier._early_promotions.put_nowait((req_context, ready))
@@ -1851,10 +1874,13 @@ class EicTierManager(SecondaryTierManager):
                 req_context.lookup_prefix_blocked = True
                 return LookupResult.RETRY
         found = self._lookup.lookup(key, req_context)
-        if probe is not None and probe.key == key:
-            probe.found = found
+        if probe is not None:
+            if probe.key == key:
+                probe.found = found
+            elif probe.scan_started and not probe.discovery_complete:
+                probe.pending_tail = key
         if found is None:
-            if probe is not None:
+            if probe is not None and probe.found is None:
                 req_context.lookup_prefix_blocked = True
             if (
                 self._edge_stats is not None
@@ -1864,6 +1890,25 @@ class EicTierManager(SecondaryTierManager):
                 req_context.set_state(_EicSuffixObserved())
                 self._edge_stats.increase_counter(_SUFFIX_AFTER_LOCAL_HIT)
             return LookupResult.RETRY
+        if (
+            probe is not None
+            and self._read_recompute_tokens_per_second
+            and not probe.discovery_complete
+        ):
+            if key != probe.key:
+                return LookupResult.RETRY if found else LookupResult.MISS
+            if not found:
+                return LookupResult.MISS
+            if not probe.scan_started:
+                # Let the scheduler enumerate its complete permitted suffix
+                # before the manager can allocate a slot for the first page.
+                probe.scan_started = True
+                return LookupResult.RETRY
+            if probe.pending_tail is None:
+                return LookupResult.MISS
+            if self._lookup.lookup(probe.pending_tail, req_context) is None:
+                return LookupResult.RETRY
+            probe.discovery_complete = True
         return LookupResult.HIT if found else LookupResult.MISS
 
     def should_cascade(self, req_context: ReqContext) -> bool:

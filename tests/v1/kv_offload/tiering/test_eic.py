@@ -474,8 +474,10 @@ def test_eic_promotions_reap_between_steps(fake_eic_transport, tmp_path, queue_d
 
 
 def test_direct_eic_probes_only_the_first_page_after_a_local_hit(
-    fake_eic_transport, tmp_path
+    fake_eic_transport, monkeypatch, tmp_path
 ):
+    started, release = fake_eic_transport
+    monkeypatch.setenv("EIC_EARLY_PROMOTE_MAX_PROMPT_TOKENS", "0")
     options = {
         "type": "eic",
         "endpoint": "localhost:1",
@@ -490,6 +492,7 @@ def test_direct_eic_probes_only_the_first_page_after_a_local_hit(
         "protocol_version": "v5",
         "atomic_page_publish": True,
         "canonical_replicated_pages": True,
+        "read_lanes": 1,
         "read_min_prompt_tokens": 16_384,
         "read_recompute_tokens_per_second": 1_000,
     }
@@ -505,19 +508,21 @@ def test_direct_eic_probes_only_the_first_page_after_a_local_hit(
         packed_pcp_replicated_groups=(4,),
     )
     manager = TieringOffloadingSpec(config).get_manager()
-    first, later = (make_offload_key(bytes([i]), 4) for i in (1, 2))
+    keys = [make_offload_key(bytes([i]), 4) for i in (1, 2, 3)]
+    first, later, _ = keys
     short = ReqContext(req_id="short", prompt_tokens=32_768)
     short.local_cache_hit_tokens = 30_720
     long = ReqContext(req_id="long", prompt_tokens=131_072)
     long.local_cache_hit_tokens = 65_536
-    long.set_offload_key_position(first, 65_664)
-    long.set_offload_key_position(later, 65_792)
+    for page, key in enumerate(keys, 1):
+        long.set_offload_key_position(key, 65_536 + page * 128)
     tier = manager.secondary_tiers[0]
     try:
         with manager.lock:
             assert tier.lookup(first, short) is LookupResult.MISS
             scheduler = object.__new__(OffloadingConnectorScheduler)
-            scheduler.manager = tier
+            scheduler.manager = manager
+            manager.on_new_request(long)
 
             def long_suffix():
                 yield first
@@ -527,23 +532,23 @@ def test_direct_eic_probes_only_the_first_page_after_a_local_hit(
                 long_suffix(), long, None, None, 512
             ) is None
             assert tier.lookup(later, long) is LookupResult.RETRY
-            tier.on_schedule_end(_SCHEDULE_END)
+            manager.on_schedule_end(_SCHEDULE_END)
 
-        def first_ready():
-            with manager.lock:
-                return tier.lookup(first, long) is LookupResult.HIT
-
-        _wait_for(first_ready)
+        _wait_for(lambda: not tier._lookup._pending_results.empty())
         with manager.lock:
-            assert tier.lookup(later, long) is LookupResult.RETRY
-            tier.on_schedule_end(_SCHEDULE_END)
-
-        def later_ready():
-            with manager.lock:
-                return tier.lookup(later, long) is LookupResult.HIT
-
-        _wait_for(later_ready)
+            assert not started[1].is_set()
+            assert scheduler._maximal_prefix_lookup(
+                iter(keys), long, None, None, 512
+            ) is None
+            assert all(
+                manager.primary_tier.lookup(key, long) is LookupResult.MISS
+                for key in keys
+            )
+            manager.on_schedule_end(_SCHEDULE_END)
+        assert all(started[i].wait(2) for i in (1, 2, 3))
+        release.set()
     finally:
+        release.set()
         manager.shutdown()
 
 
