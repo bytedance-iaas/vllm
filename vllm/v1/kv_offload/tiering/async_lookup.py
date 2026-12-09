@@ -168,6 +168,7 @@ class AsyncLookupManager(ABC):
                 self._max_outstanding_keys is not None
                 and self._outstanding_keys >= self._max_outstanding_keys
             ):
+                self.on_capacity_rejected()
                 return False
             state = LookupState(generation=self._next_generation)
             self._next_generation += 1
@@ -177,6 +178,10 @@ class AsyncLookupManager(ABC):
         state.request_ids.add(req_id)
         self._req_keys.setdefault(req_id, set()).add(key)
         return state.result
+
+    def on_capacity_rejected(self) -> None:
+        """Handle a rejected lookup on the owner thread."""
+        return None
 
     def flush(self) -> None:
         """Post this step's accumulated keys to the worker thread.

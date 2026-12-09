@@ -95,6 +95,7 @@ class ReqContext:
     kv_hints: KvHintsEnvelope | None = None
     load_tier_filter: TierFilter = TierFilter.ALL
     prompt_tokens: int | None = None
+    local_cache_hit_tokens: int = field(default=0, init=False)
     # In-flight transfers retain this context until actual completion.
     request_finished: bool = field(default=False, init=False)
     # Per-request scratch space keyed by value type, so a tier can parse

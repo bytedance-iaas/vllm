@@ -32,6 +32,10 @@ def read_level(*, ingress: bool = False) -> ObsLevel | None:
 ENGINE_LEVEL = read_level()
 
 
+def edge_counters() -> bool:
+    return ENGINE_LEVEL is not None and ENGINE_LEVEL >= ObsLevel.L0_EDGE
+
+
 def detailed_transfers() -> bool:
     return ENGINE_LEVEL is None or ENGINE_LEVEL >= ObsLevel.L1_STEP
 

@@ -24,11 +24,15 @@ from typing import Any, ClassVar
 
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+    OffloadingConnectorStats,
+)
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
     Medium,
+    OffloadingCounterMetadata,
     OffloadingSpec,
     OffloadKey,
     ReqContext,
@@ -52,7 +56,7 @@ from vllm.v1.kv_offload.tiering.host_budget import (
     RankByteBudget,
     RankByteLease,
 )
-from vllm.v1.observability.level import legacy_trace_enabled
+from vllm.v1.observability.level import edge_counters, legacy_trace_enabled
 
 logger = init_logger(__name__)
 
@@ -66,6 +70,16 @@ _SINGLE_V5_READ_WINDOW_SETUP_SECONDS = 0.01
 _PCP_SINGLE_BATCH_READ_SLACK_SECONDS = 0.05
 _BOUNDED_REPLAY_TOKENS = 134
 _WRITE_COOLDOWN_SECONDS = 1.0
+
+_LOOKUP_REJECT = "vllm:eic_lookup_reject"
+_SUFFIX_AFTER_LOCAL_HIT = "vllm:eic_suffix_lookup_after_local_hit"
+_STORE_SKIPPED = "vllm:offload_store_skipped"
+_WIRE_PAGES_DISCARDED = "vllm:eic_wire_pages_discarded"
+
+
+class _EicSuffixObserved:
+    """Marker for a request counted once on its first deferred suffix lookup."""
+
 
 
 def _is_certified_direct_page_group(
@@ -115,6 +129,10 @@ class _EicLookup(AsyncLookupManager):
             max_outstanding_keys=max_outstanding_keys,
             context_independent=not tier._read_recompute_tokens_per_second,
         )
+
+    def on_capacity_rejected(self) -> None:
+        if (stats := self._tier._edge_stats) is not None:
+            stats.increase_counter(_LOOKUP_REJECT, labelvalues=("key_capacity",))
 
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
@@ -299,6 +317,7 @@ class EicTierManager(SecondaryTierManager):
             raise ValueError("EIC direct layout requires one GPU block per chunk")
         config = offloading_spec.config
         self._engine_id = config.engine_id
+        self._edge_stats = OffloadingConnectorStats() if edge_counters() else None
         self._write_receipts = legacy_trace_enabled(
             os.getenv("EIC_WRITE_RECEIPTS") == "1"
         )
@@ -1658,6 +1677,13 @@ class EicTierManager(SecondaryTierManager):
                 return LookupResult.MISS
         found = self._lookup.lookup(key, req_context)
         if found is None:
+            if (
+                self._edge_stats is not None
+                and req_context.local_cache_hit_tokens > 0
+                and req_context.get_state(_EicSuffixObserved) is None
+            ):
+                req_context.set_state(_EicSuffixObserved())
+                self._edge_stats.increase_counter(_SUFFIX_AFTER_LOCAL_HIT)
             return LookupResult.RETRY
         return LookupResult.HIT if found else LookupResult.MISS
 
@@ -1850,6 +1876,8 @@ class EicTierManager(SecondaryTierManager):
             job_id=job.job_id, success=False, promotion_skipped=promotion_skipped
         )
         self._rejected.append((job, result))
+        if not job.is_promotion and self._edge_stats is not None:
+            self._edge_stats.increase_counter(_STORE_SKIPPED, labelvalues=(reason,))
         if job.is_promotion and self._read_receipts:
             logger.info(
                 "EIC read epoch=%s job=%d request=%s stage=rejected reason=%s",
@@ -2018,6 +2046,19 @@ class EicTierManager(SecondaryTierManager):
                     )
 
     def _record_read_result(self, job: TransferJob, result: JobResult) -> None:
+        if (
+            self._edge_stats is not None
+            and self._direct_pages
+            and not result.success
+            and result.transfer_bytes
+        ):
+            # Direct pages have exactly one canonical key per wire page.
+            discarded = (
+                result.transfer_bytes // self._staging_stride
+                - len(result.successful_keys or ())
+            )
+            if discarded > 0:
+                self._edge_stats.increase_counter(_WIRE_PAGES_DISCARDED, discarded)
         context = job.req_context
         state = context.get_state(_EicReadState)
         if state is not None and state.active_job == job.job_id:
@@ -2045,6 +2086,32 @@ class EicTierManager(SecondaryTierManager):
                 state.first_gap is None or position < state.first_gap
             ):
                 state.first_gap = position
+
+    @classmethod
+    def build_metric_definitions(cls, extra_config):
+        if not edge_counters():
+            return {}
+        return {
+            _LOOKUP_REJECT: OffloadingCounterMetadata(
+                "EIC lookup keys rejected before submission.", ("reason",)
+            ),
+            _SUFFIX_AFTER_LOCAL_HIT: OffloadingCounterMetadata(
+                "Requests with a deferred EIC lookup after a local cache hit."
+            ),
+            _STORE_SKIPPED: OffloadingCounterMetadata(
+                "EIC store jobs rejected at admission.", ("reason",)
+            ),
+            _WIRE_PAGES_DISCARDED: OffloadingCounterMetadata(
+                "Acknowledged direct pages unusable after a completed EIC read."
+            ),
+        }
+
+    def get_stats(self) -> OffloadingConnectorStats | None:
+        stats = self._edge_stats
+        if stats is None or stats.is_empty():
+            return None
+        self._edge_stats = OffloadingConnectorStats()
+        return stats
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._read_deadlines.pop(req_context.req_id, None)

@@ -61,12 +61,13 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.observability.level import detailed_transfers
+from vllm.v1.observability.level import detailed_transfers, edge_counters
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 _DETAILED_OFFLOAD_METRICS = detailed_transfers()
+_EDGE_COUNTERS = edge_counters()
 
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
@@ -1256,6 +1257,8 @@ class OffloadingConnectorScheduler:
 
         req_status.update_offload_keys()
         req_status.num_locally_computed_tokens = num_computed_tokens
+        if _EDGE_COUNTERS:
+            req_status.req_context.local_cache_hit_tokens = num_computed_tokens
 
         num_hit_tokens: int | None
         if request.skip_reading_prefix_cache:
