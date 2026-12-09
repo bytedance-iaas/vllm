@@ -27,6 +27,7 @@ from .prefix_token_cache import (
     PREFIX_TOKEN_CACHE_ENABLED,
     PrefixCacheText,
 )
+from .render_stage_timing import RENDER_STAGE_HEADERS, render_stage_timing
 
 logger = init_logger(__name__)
 
@@ -115,8 +116,14 @@ class DeepseekV4Renderer(BaseRenderer[DeepseekV4Tokenizer]):
 class DeepseekV41Renderer(DeepseekV4Renderer):
     def __init__(self, config, tokenizer):
         super().__init__(config, tokenizer)
-        if PREFIX_TOKEN_CACHE_ENABLED or LOG_PREFIX_TOKEN_CACHE_TIMING:
+        if (
+            PREFIX_TOKEN_CACHE_ENABLED
+            or LOG_PREFIX_TOKEN_CACHE_TIMING
+            or RENDER_STAGE_HEADERS
+        ):
             self._apply_chat_template_async = self._submit_chat_template
+        if RENDER_STAGE_HEADERS:
+            self._tokenize_prompt_async = self._submit_timed_tokenize
 
     def _submit_chat_template(self, **kwargs):
         apply = partial(self._apply_chat_template, **kwargs)
@@ -133,7 +140,37 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
             apply = timed_apply
 
         run = partial(copy_context().run, apply)
+        if RENDER_STAGE_HEADERS and (timing := render_stage_timing.get()) is not None:
+            queued = perf_counter()
+
+            def record_template():
+                started = perf_counter()
+                timing.template_queue_ms = (started - queued) * 1_000
+                result = run()
+                timing.template_apply_ms = (perf_counter() - started) * 1_000
+                return result
+
+            return asyncio.get_running_loop().run_in_executor(
+                self._executor, record_template
+            )
         return asyncio.get_running_loop().run_in_executor(self._executor, run)
+
+    async def _submit_timed_tokenize(self, prompt, params):
+        timing = render_stage_timing.get()
+        tokenize = partial(self._tokenize_prompt, prompt, params)
+        if timing is None:
+            return await asyncio.get_running_loop().run_in_executor(
+                self._executor, tokenize
+            )
+
+        def record_tokenize():
+            started = perf_counter()
+            result = tokenize()
+            timing.tokenize_ms = (perf_counter() - started) * 1_000
+            return result
+
+        run = partial(copy_context().run, record_tokenize)
+        return await asyncio.get_running_loop().run_in_executor(self._executor, run)
 
     def _tokenize_prompt(
         self, prompt: TextPrompt, params: TokenizeParams

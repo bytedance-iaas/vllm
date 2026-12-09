@@ -7,6 +7,7 @@ from tokenizers import AddedToken, Tokenizer, models, normalizers, pre_tokenizer
 from transformers import TokenizersBackend
 
 from vllm.renderers import prefix_token_cache as ptc
+from vllm.renderers.render_stage_timing import RenderStageTiming, render_stage_timing
 
 SPECIALS = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
 
@@ -61,6 +62,26 @@ def test_ids_equal_whole_encode_and_reuse():
 
 def test_not_created_for_stripping_added_tokens():
     assert ptc.PrefixTokenCache.maybe_create(_tokenizer(rstrip=True)) is None
+
+
+def test_render_timing_reports_only_tokens_reused_by_this_request(monkeypatch):
+    monkeypatch.setattr(ptc, "RENDER_STAGE_HEADERS", True)
+    monkeypatch.setattr(ptc, "VERIFY_FIRST", 0)
+    tokenizer = _tokenizer()
+    cache = ptc.PrefixTokenCache.maybe_create(tokenizer)
+    assert cache is not None
+    cold, long = _turns(2)
+    for text, expected_hit in ((cold, False), (long, True)):
+        timing = RenderStageTiming()
+        token = render_stage_timing.set(timing)
+        try:
+            ids = cache.encode(text)
+        finally:
+            render_stage_timing.reset(token)
+        assert ids == tokenizer.encode(text, add_special_tokens=False)
+        assert bool(timing.prefix_reused_tokens) == expected_hit
+        assert int(timing.headers()["X-Dsv41-Prefix-Reused-Tokens"]) < len(ids)
+    assert render_stage_timing.get() is None
 
 
 def test_character_cap_only_limits_cache_eligibility(monkeypatch):

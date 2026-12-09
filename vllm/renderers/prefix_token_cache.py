@@ -37,6 +37,8 @@ import regex as re
 from vllm.logger import init_logger
 from vllm.v1.observability.level import legacy_trace_enabled
 
+from .render_stage_timing import RENDER_STAGE_HEADERS, render_stage_timing
+
 logger = init_logger(__name__)
 
 PREFIX_TOKEN_CACHE_ENABLED = os.getenv("DSV41_PREFIX_TOKEN_CACHE") == "1"
@@ -235,6 +237,8 @@ class PrefixTokenCache:
                     self._verifying -= 1
                     self._verify_left -= int(matches)
                     self.enabled &= matches
+        if RENDER_STAGE_HEADERS and (timing := render_stage_timing.get()) is not None:
+            timing.prefix_reused_tokens = hit_n
         inserting = perf_counter() if LOG_PREFIX_TOKEN_CACHE_TIMING else 0.0
         with self._lock:
             insert_acquired = perf_counter() if LOG_PREFIX_TOKEN_CACHE_TIMING else 0.0
