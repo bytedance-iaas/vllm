@@ -61,7 +61,11 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.observability.level import detailed_transfers, edge_counters
+from vllm.v1.observability.level import (
+    detailed_transfers,
+    edge_counters,
+    runtime_details,
+)
 from vllm.v1.observability.request_stages import RequestStage
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
@@ -1292,7 +1296,8 @@ class OffloadingConnectorScheduler:
         if request.skip_reading_prefix_cache:
             num_hit_tokens = 0
         else:
-            lookup_start = time.monotonic() if _DETAILED_OFFLOAD_METRICS else None
+            detail_lookup = _DETAILED_OFFLOAD_METRICS and runtime_details()
+            lookup_start = time.monotonic() if detail_lookup else None
             num_hit_tokens = self._lookup(req_status, max_num_new_tokens)
             if lookup_start is not None:
                 self._connector_stats.observe_histogram(
@@ -2291,7 +2296,7 @@ class OffloadingConnectorScheduler:
                     _TransferMetricName.LOAD_BYTES,
                     meta.transfer_stats.load.bytes,
                 )
-                if _DETAILED_OFFLOAD_METRICS:
+                if _DETAILED_OFFLOAD_METRICS and runtime_details():
                     transfer_stats.increase_counter(
                         _TransferMetricName.LOAD_TIME,
                         meta.transfer_stats.load.time,
@@ -2305,7 +2310,7 @@ class OffloadingConnectorScheduler:
                     _TransferMetricName.STORE_BYTES,
                     meta.transfer_stats.store.bytes,
                 )
-                if _DETAILED_OFFLOAD_METRICS:
+                if _DETAILED_OFFLOAD_METRICS and runtime_details():
                     transfer_stats.increase_counter(
                         _TransferMetricName.STORE_TIME,
                         meta.transfer_stats.store.time,

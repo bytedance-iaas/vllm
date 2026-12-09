@@ -171,6 +171,28 @@ def test_worker_logs_handler_error_and_cleans_region(
     assert calls[-2:] == ["sync", "region"]
 
 
+def test_transfer_event_pools_keep_timed_and_untimed_events_separate() -> None:
+    handler = gpu_worker.SingleDirectionOffloadingHandler.__new__(
+        gpu_worker.SingleDirectionOffloadingHandler
+    )
+    start, timed, untimed = MagicMock(), MagicMock(), MagicMock()
+    start.elapsed_time.return_value = 2
+    transfers = (
+        MagicMock(job_id=1, start_event=None, end_event=untimed, num_bytes=16),
+        MagicMock(job_id=2, start_event=start, end_event=timed, num_bytes=32),
+    )
+    handler._transfers = gpu_worker.deque(transfers)
+    handler._transfer_events = {1: untimed, 2: timed}
+    handler._stream_pool = []
+    handler._buffer_pool = []
+    handler._event_pool = []
+    handler._timed_event_pool = []
+
+    assert [result.transfer_time for result in handler.get_finished()] == [None, 0.002]
+    assert handler._event_pool == [untimed]
+    assert handler._timed_event_pool == [start, timed]
+
+
 def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
     handler = gpu_worker.SingleDirectionOffloadingHandler.__new__(
         gpu_worker.SingleDirectionOffloadingHandler

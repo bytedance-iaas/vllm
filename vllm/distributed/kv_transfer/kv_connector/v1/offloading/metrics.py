@@ -21,7 +21,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
-from vllm.v1.observability.level import detailed_transfers
+from vllm.v1.observability.level import detailed_transfers, runtime_details
 
 logger = init_logger(__name__)
 _RECORD_HISTOGRAMS = detailed_transfers()
@@ -370,7 +370,7 @@ class OffloadingConnectorStats(KVConnectorStats):
         labelvalues: tuple[str, ...] = (),
     ) -> None:
         """Record a histogram observation on the stats payload."""
-        if not _RECORD_HISTOGRAMS:
+        if not _RECORD_HISTOGRAMS or not runtime_details():
             return
         self._types.setdefault(histogram_name, _MetricType.HISTOGRAM)
         histogram_values = self._values.setdefault(histogram_name, {})

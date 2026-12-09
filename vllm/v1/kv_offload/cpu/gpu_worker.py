@@ -32,7 +32,11 @@ from vllm.v1.kv_offload.cpu.swap_blocks_triton import (
     THRESHOLD_BYTES,
     swap_blocks_batch,
 )
-from vllm.v1.observability.level import detailed_transfers
+from vllm.v1.observability.level import (
+    RUNTIME_SWITCHABLE,
+    detailed_transfers,
+    runtime_details,
+)
 
 logger = init_logger(__name__)
 
@@ -289,6 +293,8 @@ class SingleDirectionOffloadingHandler:
     executing only after the streams of previous transfers have finished.
     """
 
+    _timed_event_pool: list[torch.Event] | None = None
+
     def __init__(
         self,
         gpu_tensors: list[torch.Tensor],
@@ -390,6 +396,8 @@ class SingleDirectionOffloadingHandler:
         # list of CUDA events available for re-use
         self._event_pool: list[torch.Event] = []
         self._time_transfers = detailed_transfers()
+        if self._time_transfers and RUNTIME_SWITCHABLE:
+            self._timed_event_pool = []
         # list of pinned descriptor buffer sets available for re-use
         self._buffer_pool: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
@@ -683,16 +691,18 @@ class SingleDirectionOffloadingHandler:
             self._stream_pool.pop() if self._stream_pool else current_platform.Stream()
         )
         start_event = None
-        if self._time_transfers:
+        events = self._event_pool
+        time_transfer = self._time_transfers and runtime_details()
+        if time_transfer:
+            if self._timed_event_pool is not None:
+                events = self._timed_event_pool
             start_event = (
-                self._event_pool.pop()
-                if self._event_pool
+                events.pop()
+                if events
                 else torch.Event(enable_timing=True)
             )
         end_event = (
-            self._event_pool.pop()
-            if self._event_pool
-            else torch.Event(enable_timing=self._time_transfers)
+            events.pop() if events else torch.Event(enable_timing=time_transfer)
         )
 
         # Stores must wait for the model to finish writing the KV they read.
@@ -761,9 +771,12 @@ class SingleDirectionOffloadingHandler:
 
             results.append(result)
             self._stream_pool.append(transfer.stream)
-            self._event_pool.append(transfer.end_event)
+            events = self._event_pool
             if transfer.start_event is not None:
-                self._event_pool.append(transfer.start_event)
+                if self._timed_event_pool is not None:
+                    events = self._timed_event_pool
+                events.append(transfer.start_event)
+            events.append(transfer.end_event)
             self._buffer_pool.append(
                 (transfer.batch_src, transfer.batch_dst, transfer.batch_sizes)
             )
@@ -797,6 +810,8 @@ class SingleDirectionOffloadingHandler:
         self._transfer_events.clear()
         self._stream_pool.clear()
         self._event_pool.clear()
+        if self._timed_event_pool is not None:
+            self._timed_event_pool.clear()
         self._buffer_pool.clear()
         self.src_tensors.clear()
         self.dst_tensors.clear()

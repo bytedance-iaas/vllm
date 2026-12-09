@@ -22,6 +22,7 @@ from vllm.v1.engine import (
 )
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.metrics.stats import PrefillStats, RequestSpecDecodeMetrics
+from vllm.v1.observability.level import runtime_details
 from vllm.v1.observability.request_stages import RECORD_REQUEST_STAGES, RequestStageSpan
 from vllm.v1.structured_output.request import StructuredOutputRequest
 from vllm.v1.utils import ConstantList
@@ -101,7 +102,9 @@ class Request:
 
         self.status = RequestStatus.WAITING
         self.events: list[EngineCoreEvent] = []
-        self.stage_span = RequestStageSpan() if RECORD_REQUEST_STAGES else None
+        self.stage_span = (
+            RequestStageSpan() if RECORD_REQUEST_STAGES and runtime_details() else None
+        )
         self.stop_reason: int | str | None = None
 
         # P/D: Connector-specific KV transfer parameters.

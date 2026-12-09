@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Startup observability policy for v1 engine components."""
+"""Startup observability capabilities and an optional runtime level control."""
 
+import mmap
 import os
+import stat
 from enum import IntEnum
 
 
@@ -30,6 +32,42 @@ def read_level(*, ingress: bool = False) -> ObsLevel | None:
 
 
 ENGINE_LEVEL = read_level()
+
+
+def open_runtime_control(path: str, capability: ObsLevel | None) -> mmap.mmap:
+    if capability != ObsLevel.L2_STAGE:
+        raise ValueError("DSV41_OBS_CONTROL_FILE requires l2_stage startup capability")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size != 1:
+            raise ValueError("Observability control must be a one-byte regular file")
+        mode = mmap.mmap(fd, 1, access=mmap.ACCESS_READ)
+        if not ObsLevel.L0_EDGE <= mode[0] <= ObsLevel.L2_STAGE:
+            mode.close()
+            raise ValueError("Observability control must start at level 1, 2, or 3")
+        return mode
+    finally:
+        os.close(fd)
+
+
+_control_path = os.getenv("DSV41_OBS_CONTROL_FILE")
+_runtime_control = (
+    open_runtime_control(_control_path, ENGINE_LEVEL) if _control_path else None
+)
+RUNTIME_SWITCHABLE = _runtime_control is not None
+
+
+def runtime_allows(minimum: ObsLevel) -> bool:
+    """Gate a recorder that was provisioned by the startup capability."""
+    if _runtime_control is None:
+        return True
+    active = _runtime_control[0]
+    return minimum <= active <= ObsLevel.L2_STAGE
+
+
+def runtime_details() -> bool:
+    return runtime_allows(ObsLevel.L1_STEP)
 
 
 def edge_counters() -> bool:

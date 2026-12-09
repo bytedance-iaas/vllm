@@ -16,7 +16,7 @@ from vllm.v1.kv_offload.tiering.base import (
     TieringOffloadingMetrics,
     TransferJob,
 )
-from vllm.v1.observability.level import detailed_transfers
+from vllm.v1.observability.level import detailed_transfers, runtime_details
 
 _RECORD_TIMING = detailed_transfers()
 
@@ -132,7 +132,11 @@ class TieringMetricsTracker:
         self, job_metadata: _JobMetadataLike, result: JobResult
     ) -> None:
         self._observe_finished_job_stats(job_metadata, result)
-        if _RECORD_TIMING and job_metadata.transfer_job.is_promotion:
+        if (
+            _RECORD_TIMING
+            and job_metadata.transfer_job.is_promotion
+            and runtime_details()
+        ):
             self._observe_promotion_latency(job_metadata, result)
         self._decrement_tier_state(job_metadata)
 

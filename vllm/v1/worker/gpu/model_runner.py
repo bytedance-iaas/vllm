@@ -83,7 +83,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.observability.eager_stages import EagerStageSampler
-from vllm.v1.observability.level import ENGINE_LEVEL, ObsLevel
+from vllm.v1.observability.level import ENGINE_LEVEL, ObsLevel, runtime_allows
 from vllm.v1.observability.step_ring import ForwardStepRing
 from vllm.v1.outputs import (
     DraftTokenIds,
@@ -2085,6 +2085,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
 
         eager_sampler = self.eager_stage_sampler if not dummy_run else None
+        if eager_sampler is not None and not runtime_allows(ObsLevel.L2_STAGE):
+            eager_sampler = None
         if eager_sampler is not None:
             eager_sampler.begin(eager=batch_desc.cg_mode == CUDAGraphMode.NONE)
         cudagraph_stats = None
@@ -2284,6 +2286,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.step_timing.forward_start()
 
         forward_step_ring = self.forward_step_ring if not dummy_run else None
+        if forward_step_ring is not None and not runtime_allows(ObsLevel.L1_STEP):
+            forward_step_ring = None
         if forward_step_ring is not None:
             forward_sample = forward_step_ring.begin(
                 input_batch.num_tokens,
@@ -2576,7 +2580,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         eager_sampler = self.eager_stage_sampler
-        if eager_sampler is not None:
+        if eager_sampler is not None and runtime_allows(ObsLevel.L2_STAGE):
             eager_sampler.sampler_end()
         # Prepare the model runner output.
         model_runner_output = ModelRunnerOutput(

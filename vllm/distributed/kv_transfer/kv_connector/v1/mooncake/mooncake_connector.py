@@ -99,6 +99,7 @@ from vllm.v1.observability.level import (
     detailed_transfers,
     edge_counters,
     legacy_trace_enabled,
+    runtime_details,
 )
 from vllm.v1.observability.transfer_ring import MooncakeSendStageRing
 from vllm.v1.request import RequestStatus
@@ -2450,6 +2451,8 @@ class MooncakeConnectorWorker:
                             send.verify_after_forward,
                         )
                 send_stages = self._send_stage_ring
+                if send_stages is not None and not runtime_details():
+                    send_stages = None
                 submitted_ns = (
                     time.monotonic_ns()
                     if slot_sample is not None or send_stages is not None
@@ -2901,7 +2904,7 @@ class MooncakeConnectorWorker:
         dst_ptrs: list[int],
         lengths: list[int],
     ) -> int:
-        start_time = time.perf_counter() if _TIME_TRANSFERS else None
+        start_time = time.perf_counter() if _TIME_TRANSFERS and runtime_details() else None
         ret_value = self.engine.batch_transfer_sync_write(
             remote_session, src_ptrs, dst_ptrs, lengths
         )
@@ -3620,7 +3623,11 @@ class MooncakeConnectorWorker:
                     send_meta.expire_time = (
                         time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
                     )
-                    if self._send_stage_ring is not None and send_meta.notify_scheduler:
+                    if (
+                        self._send_stage_ring is not None
+                        and send_meta.notify_scheduler
+                        and runtime_details()
+                    ):
                         send_meta.ready_ns = time.monotonic_ns()
                     send_meta.ready.set()
             else:
@@ -3655,7 +3662,7 @@ class MooncakeConnectorWorker:
                 send_meta.expire_time = (
                     time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
                 )
-                if self._send_stage_ring is not None:
+                if self._send_stage_ring is not None and runtime_details():
                     send_meta.ready_ns = time.monotonic_ns()
                 send_meta.ready.set()
 

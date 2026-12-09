@@ -25,6 +25,7 @@ from vllm.renderers.render_stage_timing import (
     RenderStageTiming,
     render_stage_timing,
 )
+from vllm.v1.observability.level import ObsLevel, runtime_allows
 
 from ..token_in_token_out.protocol import GenerateRequest
 from .serving import ServingRender
@@ -56,8 +57,10 @@ async def render_chat_completion(request: ChatCompletionRequest, raw_request: Re
             "The model does not support Chat Completions Render API"
         )
 
-    if RENDER_STAGE_HEADERS and isinstance(
-        handler.online_renderer.renderer, DeepseekV41Renderer
+    if (
+        RENDER_STAGE_HEADERS
+        and runtime_allows(ObsLevel.L2_STAGE)
+        and isinstance(handler.online_renderer.renderer, DeepseekV41Renderer)
     ):
         timing = RenderStageTiming()
         token = render_stage_timing.set(timing)

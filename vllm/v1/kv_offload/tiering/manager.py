@@ -59,7 +59,11 @@ from vllm.v1.kv_offload.tiering.base import (
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
 from vllm.v1.kv_offload.tiering.transfer_slots import TransferSlotIndex
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.observability.level import detailed_transfers, edge_counters
+from vllm.v1.observability.level import (
+    detailed_transfers,
+    edge_counters,
+    runtime_details,
+)
 from vllm.v1.observability.request_stages import RequestStage
 
 logger = init_logger(__name__)
@@ -830,7 +834,8 @@ class TieringOffloadingManager(OffloadingManager):
         # in time for a promotion this lookup may initiate.
         self._maybe_process_finished_jobs()
 
-        start_time = time.monotonic() if _RECORD_LOOKUP_TIMING else None
+        measure_lookup = _RECORD_LOOKUP_TIMING and runtime_details()
+        start_time = time.monotonic() if measure_lookup else None
         primary_hit = self.primary_tier.lookup(key, req_context)
         lookup_duration = None if start_time is None else time.monotonic() - start_time
         self._metrics.on_lookup(
@@ -854,7 +859,7 @@ class TieringOffloadingManager(OffloadingManager):
             if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
                 continue
             labelvalues = self._metrics.tier_label(i)
-            start_time = time.monotonic() if _RECORD_LOOKUP_TIMING else None
+            start_time = time.monotonic() if measure_lookup else None
             result = tier.lookup(key, req_context)
             lookup_duration = (
                 None if start_time is None else time.monotonic() - start_time
