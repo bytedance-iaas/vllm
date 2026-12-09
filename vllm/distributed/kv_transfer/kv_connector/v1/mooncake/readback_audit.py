@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     import torch
 
 _MAX_AUDIT_BYTES = 32 * (1 << 20)
+_MAX_SAMPLE_DESCRIPTORS = 32
+_BYTES_PER_SAMPLE = 64 * (1 << 10)
 
 
 class MooncakeReadbackAudit:
@@ -28,8 +30,26 @@ class MooncakeReadbackAudit:
         self._device = device
         self._unsafe_to_unmap: list[mmap.mmap] = []
 
-    def eligible(self, lengths: list[int]) -> bool:
-        return bool(lengths) and 0 < sum(lengths) <= _MAX_AUDIT_BYTES
+    @staticmethod
+    def _audit_ranges(
+        source: list[int], destination: list[int], lengths: list[int]
+    ) -> tuple[list[int], list[int], list[int]]:
+        """Keep small transfers whole and sample larger descriptor lists."""
+        if sum(lengths) <= _MAX_AUDIT_BYTES:
+            return source, destination, lengths
+        count = min(len(lengths), _MAX_SAMPLE_DESCRIPTORS)
+        if count == 1:
+            indices = [0]
+        else:
+            indices = [i * (len(lengths) - 1) // (count - 1) for i in range(count)]
+        sampled_src, sampled_dst, sampled_len = [], [], []
+        for index in indices:
+            size = min(lengths[index], _BYTES_PER_SAMPLE)
+            offset = (lengths[index] - size) // 2
+            sampled_src.append(source[index] + offset)
+            sampled_dst.append(destination[index] + offset)
+            sampled_len.append(size)
+        return sampled_src, sampled_dst, sampled_len
 
     def run(
         self,
@@ -40,9 +60,12 @@ class MooncakeReadbackAudit:
         current_writer: Future[torch.cuda.Event],
         write: Callable[[str, list[int], list[int], list[int]], int],
     ) -> tuple[int, dict[str, int | str]]:
-        assert self.eligible(lengths)
+        assert lengths and all(length > 0 for length in lengths)
+        read_source, read_destination, read_lengths = self._audit_ranges(
+            source, destination, lengths
+        )
         self._check_cuda(self._rt.cudaSetDevice(self._device))
-        size = sum(lengths)
+        size = sum(read_lengths)
         scratch = mmap.mmap(-1, size)
         address = ctypes.addressof(ctypes.c_ubyte.from_buffer(scratch))
         registered = False
@@ -54,7 +77,7 @@ class MooncakeReadbackAudit:
             result = self._rt.cudaStreamCreateWithFlags(self._rt.cudaStreamNonBlocking)
             self._check_cuda(result)
             stream = result[1]
-            before = self._gpu_digest(scratch, address, source, lengths, stream)
+            before = self._gpu_digest(scratch, address, read_source, read_lengths, stream)
             status = write(peer, source, destination, lengths)
             if status != 0:
                 return status, {}
@@ -63,20 +86,22 @@ class MooncakeReadbackAudit:
             registered = True
             buffers = []
             offset = address
-            for length in lengths:
+            for length in read_lengths:
                 buffers.append(offset)
                 offset += length
             status = self._engine.batch_transfer_sync_read(
-                peer, buffers, destination, lengths
+                peer, buffers, read_destination, read_lengths
             )
             if status != 0:
                 raise RuntimeError(f"Mooncake readback failed: {status}")
             received = hashlib.sha256(scratch).hexdigest()
             current_writer.result(timeout=15).synchronize()
-            after = self._gpu_digest(scratch, address, source, lengths, stream)
+            after = self._gpu_digest(scratch, address, read_source, read_lengths, stream)
             return (0 if before == received == after else -1), {
                 "bytes": size,
-                "descriptors": len(lengths),
+                "descriptors": len(read_lengths),
+                "whole_transfer_bytes": sum(lengths),
+                "whole_transfer_descriptors": len(lengths),
                 "early_source_sha256": before,
                 "destination_sha256": received,
                 "post_forward_source_sha256": after,

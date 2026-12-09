@@ -129,6 +129,19 @@ def test_mooncake_canary_reads_actual_destination_and_checks_later_source(overwr
     audit._rt.cudaHostUnregister.assert_called_once()
 
 
+def test_large_mooncake_canary_samples_matching_offsets_across_descriptors():
+    space = 1 << 20
+    src = [idx * space for idx in range(100)]
+    dst = [ptr + 100 * space for ptr in src]
+    sampled_src, sampled_dst, sampled_lengths = MooncakeReadbackAudit._audit_ranges(
+        src, dst, [space] * len(src)
+    )
+    assert len(sampled_src) == len(sampled_dst) == len(sampled_lengths) == 32
+    assert sampled_src[0] // space == 0 and sampled_src[-1] // space == len(src) - 1
+    assert all(b - a == 100 * space for a, b in zip(sampled_src, sampled_dst))
+    assert sum(sampled_lengths) == 2 * space
+
+
 class TestPCPSenderAssignments(TestCase):
     def test_round_robin_replays_use_the_existing_owner(self):
         assignments = PCPSenderAssignments(8)

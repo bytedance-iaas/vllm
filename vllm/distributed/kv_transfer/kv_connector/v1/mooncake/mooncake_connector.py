@@ -1672,7 +1672,7 @@ class MooncakeConnectorWorker:
             )
         ):
             self._send_audit = MooncakeReadbackAudit(self.engine, self.device_id)
-            self._audits_remaining = 8
+            self._audits_remaining = 16
         self._pcp_directory = (
             PCPSenderDirectory(
                 engine_id,
@@ -2439,7 +2439,6 @@ class MooncakeConnectorWorker:
                     audit is not None
                     and self._audits_remaining
                     and len(ok_ready_reqs) == 1
-                    and audit.eligible(lengths)
                 ):
                     _, send = ok_ready_reqs[0]
                     if send.verify_after_forward is not None:
