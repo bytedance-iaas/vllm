@@ -99,6 +99,19 @@ def test_forward_ring_reader_skips_uncommitted_and_preserves_unknown(
 
 
 
+def test_forward_ring_separates_pcp_balance_from_graph_padding(monkeypatch, tmp_path):
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    ring = ForwardStepRing(0, tmp_path)
+    try:
+        for _ in range(3):
+            ring.end(ring.begin(9, 16, 2, 2, pcp=True, pcp_tokens_before_graph=12))
+        row = read_forward_step_ring(tmp_path / "vllm_step_ring_r0.bin")[1]
+        assert row.pcp_pad_tokens == 3
+        assert row.cudagraph_num_paddings == 4
+    finally:
+        ring.close()
+
+
 def test_perfetto_uses_cpu_clock_and_only_compares_complete_steps():
     left = ForwardStepRecord(1, 1000, 1000, 10_000, 8, 8, 0, 0, 1, 0, None)
     right = replace(left, gpu_forward_ns=14_000)

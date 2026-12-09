@@ -2276,6 +2276,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch.num_reqs,
                 batch_desc.cg_mode.value,
                 pcp=self.pcp_manager is not None,
+                pcp_tokens_before_graph=(
+                    input_batch.pcp.num_tokens_before_graph
+                    if input_batch.pcp is not None
+                    else None
+                ),
             )
 
         # Run model.

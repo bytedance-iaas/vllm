@@ -77,6 +77,7 @@ class ForwardStepRing:
         graph_mode: int,
         *,
         pcp: bool,
+        pcp_tokens_before_graph: int | None = None,
     ) -> _Forward | None:
         self._step += 1
         self._harvest()
@@ -87,8 +88,11 @@ class ForwardStepRing:
         pcp_padding = padding if pcp else 0
         graph_padding = padding if graph_mode else 0
         if pcp and graph_mode:
-            # A partitioned graph's total includes both sources of padding.
-            pcp_padding = graph_padding = _UNKNOWN_PADDING
+            if pcp_tokens_before_graph is None:
+                pcp_padding = graph_padding = _UNKNOWN_PADDING
+            else:
+                pcp_padding = pcp_tokens_before_graph - actual_tokens
+                graph_padding = padded_tokens - pcp_tokens_before_graph
         sample = _Forward(
             self._step,
             slot,

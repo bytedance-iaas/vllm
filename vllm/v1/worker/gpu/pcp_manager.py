@@ -12,6 +12,7 @@ from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
+from vllm.v1.observability.level import ENGINE_LEVEL, ObsLevel
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 logger = init_logger(__name__)
+_OBSERVE_PADDING = ENGINE_LEVEL is not None and ENGINE_LEVEL >= ObsLevel.L1_STEP
 
 
 def pcp_rank_token_upper_bound(
@@ -56,6 +58,8 @@ class PCPBatchMetadata:
     global_seq_lens_cpu_upper_bound_np: np.ndarray
     # [num_reqs_after_padding], set only under PCP+DCP.
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
+    # Common PCP row count before adding any graph dispatch padding.
+    num_tokens_before_graph: int | None = None
 
 
 @dataclass(frozen=True)
@@ -750,6 +754,9 @@ class PCPManager:
                     local_to_global_batch_req_idx_np
                 ],
                 dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
+                num_tokens_before_graph=(
+                    max(per_rank_num_tokens) if _OBSERVE_PADDING else None
+                ),
             ),
             num_computed_tokens_np=local_start_pos_np,
             prefill_len_np=local_prefill_len_np,
