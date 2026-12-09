@@ -57,11 +57,13 @@ from vllm.v1.kv_offload.tiering.base import (
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
+from vllm.v1.kv_offload.tiering.transfer_slots import TransferSlotIndex
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.observability.level import detailed_transfers
+from vllm.v1.observability.level import detailed_transfers, edge_counters
 
 logger = init_logger(__name__)
 _RECORD_LOOKUP_TIMING = detailed_transfers()
+TRANSFER_RING_INFLIGHT_BYTES = "vllm:eic_transfer_ring_inflight_bytes"
 
 
 # Default pause between tier-poll rounds; the user-facing default of the
@@ -138,14 +140,19 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         cache_policy_module_path: str | None = None,
         enable_events: bool = False,
         info: CPUOffloadingInfo | None = None,
+        *,
+        transfer_only: bool = False,
     ):
         super().__init__(
             num_chunks=num_chunks,
             cache_policy=cache_policy,
             cache_policy_module_path=cache_policy_module_path,
-            enable_events=enable_events,
+            enable_events=enable_events and not transfer_only,
             info=info,
         )
+        self.transfer_only = transfer_only
+        if transfer_only:
+            self._policy = TransferSlotIndex(num_chunks)
         self._mmap_region = mmap_region
         # read/write is for CPU<->secondary transfers,
         # load/store is for CPU<->GPU transfers.
@@ -158,6 +165,55 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         self._deferred_release_chunk_ids: set[int] = set()
 
         self._kv_memoryview = mmap_region.create_kv_memoryview()
+
+    @override
+    def prepare_store(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> PrepareStoreOutput | None:
+        if not self.transfer_only:
+            return super().prepare_store(keys, req_context)
+        new_keys = [key for key in dict.fromkeys(keys) if self._policy.get(key) is None]
+        if len(new_keys) > self._get_num_free_chunks():
+            return None
+        chunks = self._allocate_chunks(new_keys)
+        for key, chunk in zip(new_keys, chunks, strict=True):
+            self._policy.insert(key, chunk, req_context)
+        self._num_write_pending_chunks += len(chunks)
+        return PrepareStoreOutput(
+            keys_to_store=new_keys,
+            store_spec=self._get_load_store_spec(new_keys, chunks),
+            evicted_keys=[],
+        )
+
+    @override
+    def _record_request_cache_access(
+        self,
+        keys: Iterable[OffloadKey],
+        req_context: ReqContext,
+        inserted_keys: Iterable[OffloadKey] = (),
+        reused_keys: Iterable[OffloadKey] = (),
+    ) -> None:
+        if not self.transfer_only:
+            super()._record_request_cache_access(
+                keys, req_context, inserted_keys, reused_keys
+            )
+
+    @override
+    def complete_load(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> None:
+        super().complete_load(keys, req_context)
+        if self.transfer_only:
+            self.release_idle_transfer_slots(keys)
+
+    def release_idle_transfer_slots(self, keys: Iterable[OffloadKey]) -> None:
+        assert self.transfer_only
+        for key in keys:
+            chunk = self._policy.get(key)
+            if chunk is not None and chunk.ref_cnt == 0:
+                self._policy.remove(key)
+                self._num_evictable_cache_chunks -= 1
+                self._free_chunk(chunk)
 
     def prepare_read(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -588,6 +644,11 @@ class TieringOffloadingManager(OffloadingManager):
                 transfer_job.req_context,
                 True,
             )
+            if (
+                self.primary_tier.transfer_only
+                and transfer_job.req_context.request_finished
+            ):
+                self.primary_tier.release_idle_transfer_slots(successful_keys)
         if not failed_keys:
             assert completed_job.deferred_release is None
         elif completed_job.deferred_release is not None:
@@ -1001,6 +1062,10 @@ class TieringOffloadingManager(OffloadingManager):
         # Cascading of these newly-stored chunks to ALL secondary tiers
         # happens later in complete_store(), after the GPU→Primary transfer
         # completes.
+        if self.primary_tier.transfer_only and not any(
+            tier.should_cascade(req_context) for tier in self.secondary_tiers
+        ):
+            return self.primary_tier.prepare_store((), req_context)
         primary_result = self.primary_tier.prepare_store(keys, req_context)
 
         if primary_result is None:
@@ -1124,6 +1189,8 @@ class TieringOffloadingManager(OffloadingManager):
                             self.create_store_job(batch, req_context, tier_idx)
                         )
 
+        if self.primary_tier.transfer_only:
+            self.primary_tier.release_idle_transfer_slots(keys)
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
         req_id = req_context.req_id
@@ -1199,6 +1266,10 @@ class TieringOffloadingManager(OffloadingManager):
         exclude_tier_idx: int | None = None,
     ) -> None:
         self.primary_tier.on_request_finished(req_context)
+        if self.primary_tier.transfer_only:
+            self.primary_tier.release_idle_transfer_slots(
+                self._request_load_sources.get(req_context.req_id, ())
+            )
         state = self._req_state[req_context.req_id]
         req_context.request_finished = True
         state.is_finished = True
@@ -1361,6 +1432,15 @@ class TieringOffloadingManager(OffloadingManager):
     @override
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats = self.primary_tier.get_stats()
+        if self.primary_tier.transfer_only and edge_counters():
+            if stats is None:
+                stats = OffloadingConnectorStats()
+            region = self.primary_tier.get_kv_memoryview()
+            assert region.strides is not None
+            occupied = (
+                self.primary_tier._num_chunks - self.primary_tier._get_num_free_chunks()
+            )
+            stats.set_gauge(TRANSFER_RING_INFLIGHT_BYTES, occupied * region.strides[0])
 
         if stats is not None and stats.is_empty():
             stats = None

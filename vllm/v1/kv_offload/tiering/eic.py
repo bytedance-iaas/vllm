@@ -527,10 +527,15 @@ class EicTierManager(SecondaryTierManager):
         if rank_local_host_budget:
             self._host_budget = RankByteBudget(host_byte_budget_bytes)
         elif host_byte_budget_bytes:
-            self._host_budget = HostByteBudget(
-                host_byte_budget_name or domain,
-                host_byte_budget_bytes,
-            )
+            if offloading_spec.extra_config.get("host_l2_cache_enabled") is False:
+                self._host_budget = RankByteBudget(
+                    host_byte_budget_bytes, owner_serialized=True
+                )
+            else:
+                self._host_budget = HostByteBudget(
+                    host_byte_budget_name or domain,
+                    host_byte_budget_bytes,
+                )
         self._data = primary_kv_view.cast("B")
         self._batch_chunks = batch_chunks
         self._lookup_batch_keys = lookup_batch_keys if direct_pages else batch_chunks

@@ -9,6 +9,7 @@ import hashlib
 import os
 import threading
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
 
@@ -26,11 +27,13 @@ class RankByteLease:
 class RankByteBudget:
     """A fixed share of a host transfer limit for one engine process."""
 
-    def __init__(self, capacity_bytes: int) -> None:
+    def __init__(self, capacity_bytes: int, *, owner_serialized: bool = False) -> None:
         if capacity_bytes <= 0:
             raise ValueError("Rank byte budget must be positive")
         self.capacity_bytes = capacity_bytes
-        self._lock = threading.Lock()
+        # A DP1 transfer-only pool is entered under its tier manager's
+        # ownership lock. Lease methods never run on the SDK worker.
+        self._lock = nullcontext() if owner_serialized else threading.Lock()
         self._remaining = capacity_bytes
         self._leases: set[RankByteLease] = set()
         self._closed = False

@@ -501,6 +501,96 @@ def test_direct_eic_probes_only_the_first_page_after_a_local_hit(
         manager.shutdown()
 
 
+@pytest.mark.parametrize("abort", [False, True])
+def test_transfer_only_slot_remains_reserved_until_its_last_ack(
+    fake_eic_transport, tmp_path, abort
+):
+    started, release = fake_eic_transport
+    eic = {
+        "type": "eic",
+        "endpoint": "localhost:1",
+        "instance": "test",
+        "namespace": "",
+        "domain": "test",
+        "model_digest": "a" * 64,
+        "layout_digest": "b" * 64,
+        "flags_file": str(tmp_path / "client.flags"),
+        "log_dir": str(tmp_path),
+        "ttl_seconds": 1,
+        "protocol_version": "v5",
+        "atomic_page_publish": True,
+        "canonical_replicated_pages": True,
+        "read_lanes": 1,
+        "host_byte_budget_bytes": 1 << 20,
+    }
+    config = replace(
+        make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            engine_id=tmp_path.name,
+            tokens_per_hash=128,
+            groups=(OffloadingGroupConfig(128, ("layer",), 4),),
+            extra_config={"secondary_tiers": [eic], "host_l2_cache_enabled": False},
+        ),
+        packed_group_byte_ranges=((4, ((0, 8),)),),
+        packed_pcp_replicated_groups=(4,),
+    )
+    manager = TieringOffloadingSpec(config).get_manager()
+    ctx = ReqContext(req_id="transfer", prompt_tokens=8_192)
+    key = make_offload_key(b"\x01", 4)
+    ctx.set_offload_key_position(key, 128)
+    primary = manager.primary_tier
+    initial_free = primary._get_num_free_chunks()
+
+    def submitted():
+        with manager.lock:
+            manager.lookup(key, ctx)
+            manager.on_schedule_end(_SCHEDULE_END)
+        return started[1].is_set()
+
+    def wait_for_slots(free):
+        def reached():
+            with manager.lock:
+                manager.poll_tiers()
+                return primary._get_num_free_chunks() == free
+
+        _wait_for(reached)
+
+    try:
+        with manager.lock:
+            manager.on_new_request(ctx)
+        _wait_for(submitted)
+        with manager.lock:
+            assert primary._get_num_free_chunks() == initial_free - 1
+            if abort:
+                manager.on_request_finished(ctx)
+                manager.poll_tiers()
+                assert primary.lookup(key, ctx) is LookupResult.MISS
+                assert primary._get_num_free_chunks() == initial_free - 1
+        release.set()
+        if not abort:
+
+            def ready():
+                with manager.lock:
+                    manager.poll_tiers()
+                    return primary.lookup(key, ctx) is LookupResult.HIT
+
+            _wait_for(ready)
+            with manager.lock:
+                manager.prepare_load([key], ctx)
+                manager.prepare_load([key], ctx)
+                manager.complete_load([key], ctx)
+                assert primary.lookup(key, ctx) is LookupResult.HIT
+                assert primary._get_num_free_chunks() == initial_free - 1
+                manager.complete_load([key], ctx)
+                manager.on_request_finished(ctx)
+        wait_for_slots(initial_free)
+        with manager.lock:
+            assert primary.lookup(key, ctx) is LookupResult.MISS
+    finally:
+        release.set()
+        manager.shutdown()
+
+
 def test_direct_page_accepts_any_single_certified_group() -> None:
     assert _is_certified_direct_page_group({4}, {4})
     assert _is_certified_direct_page_group({8}, {8})

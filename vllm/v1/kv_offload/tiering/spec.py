@@ -77,6 +77,7 @@ from vllm.v1.kv_offload.tiering.base import (
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.manager import (
     DEFAULT_TIER_POLL_INTERVAL_S,
+    TRANSFER_RING_INFLIGHT_BYTES,
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
 )
@@ -104,6 +105,10 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         cls, extra_config: dict[str, Any]
     ) -> dict[str, OffloadingMetricMetadata]:
         metrics = super().build_metric_definitions(extra_config)
+        if extra_config.get("host_l2_cache_enabled") is False:
+            metrics[TRANSFER_RING_INFLIGHT_BYTES] = OffloadingGaugeMetadata(
+                documentation="Bytes in transfer slots awaiting I/O completion."
+            )
         metrics[TieringOffloadingMetrics.LOOKUP_SYNC_DELAY] = (
             OffloadingHistogramMetadata(
                 documentation=(
@@ -337,6 +342,19 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         self.secondary_tier_configs = self.extra_config.get("secondary_tiers", [])
         if not isinstance(self.secondary_tier_configs, list):
             raise ValueError("secondary_tiers must be a list of tier configurations")
+        host_l2 = self.extra_config.get("host_l2_cache_enabled", True)
+        if type(host_l2) is not bool:
+            raise ValueError("host_l2_cache_enabled must be a boolean")
+        self.transfer_only = not host_l2
+        if self.transfer_only and (
+            config.parallel.data_parallel_size != 1
+            or len(self.secondary_tier_configs) != 1
+            or self.secondary_tier_configs[0].get("type") != "eic"
+            or self.secondary_tier_configs[0].get("protocol_version") != "v5"
+        ):
+            raise ValueError(
+                "A transfer-only host pool requires a single EIC v5 tier under DP1"
+            )
 
         # Pause between tier-poll rounds for tiers that need servicing
         # between engine steps. Zero or negative disables the thread, which
@@ -425,6 +443,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     enable_events=self.kv_events_config.enable_kv_cache_events,
                     mmap_region=scheduler_mmap,
                     info=self.cpu_info,
+                    transfer_only=self.transfer_only,
                 )
 
                 # Create secondary tiers
