@@ -322,18 +322,23 @@ except Exception as e:
 
 ### DeepSeek V4.1 Decode on SM120 PCIe GPUs
 
-On SM120, set `--kv-cache-dtype nvfp4_ds_mla` on both Prefill and Decode to
-store DeepSeek V4.1 compressed KV as inline 288-byte NVFP4 records. The sliding
-window uses inline 528-byte MXFP8 records. With this dtype, the
+On SM120, add `--kv-cache-dtype nvfp4_ds_mla --block-size 128` to the
+DeepSeek V4.1 Decode command. When using a YAML serve configuration, copy the
+two keys from the [TK300 NVFP4 example](../../examples/disaggregated/mooncake_connector/tk300_deepseek_v41_nvfp4.yaml)
+into the existing configuration.
+
+For P/D KV transfer, use the same cache dtype, block size, and indexer cache
+format on the Prefill producer and Decode consumer. DeepSeek V4.1 stores
+compressed KV as inline 288-byte NVFP4 records and sliding-window KV as inline
+528-byte MXFP8 records. With this dtype, the
 `FLASHINFER_MLA_SPARSE_DSV41` backend uses FlashInfer Cake for attention over
 both caches on Decode and standalone engines. Cake reads the packed caches and
 dequantizes them to BF16 on chip. This path requires a FlashInfer build with
-SM120 DeepSeek V4.1 mixed-cache Cake attention.
+[SM120 DeepSeek V4.1 mixed-cache Cake attention](https://github.com/flashinfer-ai/flashinfer/pull/6071).
 
 A producer-only Prefill engine uses FlashInfer for sliding-window attention
 and SM120 NVFP4 tensor cores for compressed attention. This path requires
-Triton with SM120 NVFP4 `dot_scaled` support. Use the same KV cache and indexer
-cache formats on both engines for P/D KV transfer.
+Triton with SM120 NVFP4 `dot_scaled` support.
 
 For a single-node, TP1 DP8/EP8 DeepSeek-V4.1 Decode group, build the
 [DeepEP v2 PCIe Magic extension](../../tools/ep_kernels/deepep_sm120_pcie)
