@@ -171,7 +171,7 @@ class _EicLookup(AsyncLookupManager):
         transfer_id = params.get("transfer_id") if params else None
         length = req_context.prompt_tokens
         if tier._read_recompute_tokens_per_second and length is not None:
-            pages = max(0, length - 1) // 128
+            pages = len(keys)
             budget = tier._read_budget_seconds(
                 pages, 128 * pages, pages * tier._staging_stride
             )
@@ -1702,7 +1702,11 @@ class EicTierManager(SecondaryTierManager):
             if state.active_job is not None:
                 return LookupResult.RETRY
         length = req_context.prompt_tokens
-        if length is not None and length < self._read_min_prompt_tokens:
+        if (
+            length is not None
+            and length - req_context.local_cache_hit_tokens
+            < self._read_min_prompt_tokens
+        ):
             return LookupResult.MISS
         if not self._read_recompute_tokens_per_second or length is None:
             deadline = self._fixed_read_deadline(req_context)

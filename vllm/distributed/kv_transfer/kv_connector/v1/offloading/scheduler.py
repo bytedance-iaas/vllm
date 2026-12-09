@@ -1257,8 +1257,7 @@ class OffloadingConnectorScheduler:
 
         req_status.update_offload_keys()
         req_status.num_locally_computed_tokens = num_computed_tokens
-        if _EDGE_COUNTERS:
-            req_status.req_context.local_cache_hit_tokens = num_computed_tokens
+        req_status.req_context.local_cache_hit_tokens = num_computed_tokens
 
         num_hit_tokens: int | None
         if request.skip_reading_prefix_cache:
