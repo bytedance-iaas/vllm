@@ -12,6 +12,7 @@ import torch
 from tests.v1.kv_connector.unit.offloading_connector.utils import MockOffloadingSpec
 from vllm.config import (
     CacheConfig,
+    DeviceConfig,
     KVTransferConfig,
     ModelConfig,
     ParallelConfig,
@@ -50,7 +51,7 @@ from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
     ("tiers", "certified", "error"),
     [
         ([], True, None),
-        ([], False, "certified packed KV groups"),
+        ([], False, "certified (packed KV groups|EIC layout)"),
         ([{"type": "fs"}], True, "certified EIC layout"),
         ([{"type": "eic"}], True, "certified EIC layout"),
         ([{"type": "eic", "canonical_replicated_pages": True}], True, None),
@@ -71,6 +72,7 @@ def test_single_copy_host_l2_certifies_the_same_packed_pages_with_or_without_eic
     (tmp_path / "config.json").write_text(json.dumps(model_metadata))
     vllm_config = VllmConfig(
         model_config=ModelConfig(model=str(tmp_path), dtype="float16"),
+        device_config=DeviceConfig(device="cpu"),
         cache_config=CacheConfig(block_size=128, enable_prefix_caching=True),
         parallel_config=ParallelConfig(
             prefill_context_parallel_size=8, distributed_executor_backend="mp"
