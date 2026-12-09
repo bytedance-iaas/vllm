@@ -1,0 +1,444 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import ctypes
+import sys
+import threading
+import time
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from tests.v1.kv_offload.conftest import make_offloading_config
+from vllm.v1.kv_offload.base import (
+    LookupResult,
+    ReqContext,
+    ScheduleEndContext,
+    make_offload_key,
+)
+from vllm.v1.kv_offload.config import OffloadingGroupConfig
+from vllm.v1.kv_offload.tiering.eic import (
+    EicTierManager,
+    _is_certified_direct_page_group,
+)
+from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+
+_SCHEDULE_END = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+
+
+def _wait_for(condition):
+    deadline = time.monotonic() + 3
+    while not condition():
+        assert time.monotonic() < deadline, "EIC test did not reach its next state"
+        time.sleep(0.001)
+
+
+def test_v5_read_budget_only_uses_the_assigned_lane():
+    tier = object.__new__(EicTierManager)
+    tier._direct_pages = True
+    tier._batch_chunks = 64
+    tier._read_lane_count = 4
+    tier._pending_reads = 3
+    tier._observed_read_rate = 1_500_000_000
+    tier._read_recompute_tokens_per_second = 44_512
+    tier._bytes_per_rank = 117_216
+    tier._ranks = 1
+    tier._canonical_groups = (4,)
+    tier._host_rank_count = 8
+    tier._read_timeout_ms = 0
+    tier._allow_dp_schedule_wait = False
+    assert tier._read_budget_seconds(57, 57 * 128, 57 * 113_920) == 0.05
+    assert tier._read_budget_seconds(115, 115 * 128, 115 * 113_920) == 0.15
+
+
+def test_v5_read_retries_transient_rows_in_the_same_registered_buffers():
+    status = SimpleNamespace(
+        SUCCESS=0, PARTIAL_FAILED=1, KEY_NOT_EXIST=2, FAILED=3, CLIENT_INTERNAL_ERROR=4
+    )
+
+    class Buffers(list):
+        def append(self, address, length, registered):
+            assert registered
+            super().append((address, length))
+
+    calls = []
+
+    def mget(keys, options, buffers):
+        calls.append((keys, buffers, options.atomic_read, options.timeout_ms))
+        return (
+            status.PARTIAL_FAILED,
+            None,
+            SimpleNamespace(
+                status_codes=[status.SUCCESS, status.CLIENT_INTERNAL_ERROR]
+            ),
+        )
+
+    tier = object.__new__(EicTierManager)
+    tier._sdk = SimpleNamespace(
+        StatusCode=status,
+        IOBuffers=Buffers,
+        StringVector=list,
+        GetOption=SimpleNamespace,
+    )
+    tier._namespace = "test"
+    tier._read_receipts = False
+    lane = SimpleNamespace(
+        staging=SimpleNamespace(data_ptr=lambda: 512),
+        client=SimpleNamespace(storage=SimpleNamespace(mget=mget)),
+    )
+    rows = [(name, offset, 8) for offset, name in enumerate("abcd", start=1)]
+    start = SimpleNamespace(
+        status_codes=[
+            status.SUCCESS,
+            status.CLIENT_INTERNAL_ERROR,
+            status.KEY_NOT_EXIST,
+            status.CLIENT_INTERNAL_ERROR,
+        ]
+    )
+    deadline = time.monotonic() + 1.0
+
+    assert tier._retry_direct_read(lane, rows, deadline, status.FAILED, start) == [
+        True,
+        True,
+        False,
+        False,
+    ]
+    [(keys, buffers, atomic, timeout_ms)] = calls
+    assert keys == ["b", "d"]
+    assert buffers == [(514, 8), (516, 8)]
+    assert atomic and 0 < timeout_ms <= 1000
+    calls.clear()
+    assert tier._retry_direct_read(lane, rows, 0, status.FAILED, start) == [
+        True,
+        False,
+        False,
+        False,
+    ]
+    assert not calls
+
+
+@pytest.fixture
+def fake_eic_transport(monkeypatch, request):
+    release = threading.Event()
+    started = [threading.Event() for _ in range(6)]
+    status = SimpleNamespace(
+        SUCCESS=0, PARTIAL_FAILED=1, KEY_NOT_EXIST=2, FAILED=3, TIMEOUT=4
+    )
+    fail_probe_once = getattr(request, "param", False)
+
+    class Buffers(list):
+        def append(self, address, length, registered):
+            super().append((address, length))
+
+    class Client:
+        def init(self, instance, endpoint, options):
+            return status.SUCCESS
+
+        def deinit(self):
+            return status.SUCCESS
+
+        def register_memory(self, buffers, info):
+            return True
+
+        def unregister_memory(self, buffers):
+            pass
+
+        def mexist(self, keys, options):
+            nonlocal fail_probe_once
+            if fail_probe_once:
+                fail_probe_once = False
+                return status.FAILED, SimpleNamespace(
+                    status_codes=[status.TIMEOUT] + [status.SUCCESS] * (len(keys) - 1)
+                )
+            return status.SUCCESS, SimpleNamespace(status_codes=[0] * len(keys))
+
+        def mget(self, keys, options, buffers):
+            for key in keys:
+                started[int(key.rsplit(":", 1)[-1], 16)].set()
+            assert release.wait(5), "EIC test transport was never released"
+            for address, length in buffers:
+                ctypes.memset(address, 0x47, length)
+            return status.SUCCESS, None, SimpleNamespace(status_codes=[0] * len(keys))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "eic",
+        SimpleNamespace(
+            __version__="1.7.3",
+            Client=Client,
+            TransportType=SimpleNamespace(TRANSPORT_RDMA=1),
+            LogLevel=int,
+            InitOption=SimpleNamespace,
+            IOBuffers=Buffers,
+            MemoryInfo=SimpleNamespace,
+            MemoryType=SimpleNamespace(MEMORY_CUDA=1),
+            StatusCode=status,
+            StringVector=list,
+            ExistOption=SimpleNamespace,
+            GetOption=SimpleNamespace,
+        ),
+    )
+    # The fake SDK uses process memory and does not require CUDA pinning.
+    torch_empty = torch.empty
+
+    def empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return torch_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", empty)
+    return started, release
+
+
+@pytest.mark.parametrize("timeout_ms, expected", [(0, 0.10), (70, 0.07)])
+def test_pcp_single_batch_read_allows_retry_within_economic_budget(
+    fake_eic_transport, tmp_path, timeout_ms, expected
+):
+    options = {
+        "type": "eic",
+        "endpoint": "localhost:1",
+        "instance": "test",
+        "namespace": "",
+        "domain": "test",
+        "model_digest": "a" * 64,
+        "layout_digest": "b" * 64,
+        "flags_file": str(tmp_path / "client.flags"),
+        "log_dir": str(tmp_path),
+        "ttl_seconds": 1,
+        "protocol_version": "v5",
+        "atomic_page_publish": True,
+        "canonical_replicated_pages": True,
+        "batch_chunks": 64,
+        "read_timeout_ms": timeout_ms,
+        "read_recompute_tokens_per_second": 44_512,
+    }
+    config = replace(
+        make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            engine_id=tmp_path.name,
+            tokens_per_hash=128,
+            groups=(OffloadingGroupConfig(128, ("layer",), 4),),
+            world_size=8,
+            tp_size=1,
+            pcp_size=8,
+            extra_config={"secondary_tiers": [options]},
+        ),
+        packed_group_byte_ranges=((4, ((0, 8),)),),
+        packed_pcp_replicated_groups=(4,),
+    )
+    manager = TieringOffloadingSpec(config).get_manager()
+    try:
+        tier = manager.secondary_tiers[0]
+        assert isinstance(tier, EicTierManager)
+        assert tier._read_budget_seconds(57, 57 * 128, 57 * 113_920) == expected
+        assert tier._read_budget_seconds(1, 128, 113_920) == 0
+        assert tier._read_budget_seconds(115, 115 * 128, 115 * 113_920) == (
+            0 if timeout_ms else 0.15
+        )
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("saturate_queue", [False, True])
+@pytest.mark.parametrize("fake_eic_transport", [False, True], indirect=True)
+def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
+    fake_eic_transport, monkeypatch, tmp_path, saturate_queue
+):
+    started, release = fake_eic_transport
+    monkeypatch.setenv("EIC_EARLY_PROMOTE_MAX_PROMPT_TOKENS", "16384")
+    options = {
+        "type": "eic",
+        "endpoint": "localhost:1",
+        "instance": "test",
+        "namespace": "",
+        "domain": "test",
+        "model_digest": "a" * 64,
+        "layout_digest": "b" * 64,
+        "flags_file": str(tmp_path / "client.flags"),
+        "log_dir": str(tmp_path),
+        "ttl_seconds": 1,
+        "protocol_version": "v5",
+        "atomic_page_publish": True,
+        "canonical_replicated_pages": True,
+        "read_lanes": 1,
+        "max_pending_reads": 1,
+        "read_recompute_tokens_per_second": 1000,
+    }
+    config = make_offloading_config(
+        spec_name="TieringOffloadingSpec",
+        engine_id=tmp_path.name,
+        tokens_per_hash=128,
+        groups=(OffloadingGroupConfig(128, ("layer",), 4),),
+        extra_config={"secondary_tiers": [options]},
+    )
+    config = replace(
+        config,
+        packed_group_byte_ranges=((4, ((0, 8),)),),
+        packed_pcp_replicated_groups=(4,),
+    )
+    manager = TieringOffloadingSpec(config).get_manager()
+    assert isinstance(manager, TieringOffloadingManager)
+    context = ReqContext(req_id="prefetch", prompt_tokens=8192)
+    keys = [make_offload_key(bytes([i]), 4) for i in range(3)]
+    for key, end in zip(keys, (128, 256, 512), strict=True):
+        context.set_offload_key_position(key, end)
+    other = ReqContext(req_id="next", prompt_tokens=8192)
+    other_keys = [make_offload_key(bytes([i]), 4) for i in (4, 5)]
+    for key, end in zip(other_keys, (128, 256), strict=True):
+        other.set_offload_key_position(key, end)
+
+    def completed():
+        with manager.lock:
+            return [manager.primary_tier.lookup(key, context) for key in keys] == [
+                LookupResult.HIT,
+                LookupResult.HIT,
+                LookupResult.MISS,
+            ]
+
+    try:
+        with manager.lock:
+            manager.on_new_request(context)
+            assert [manager.lookup(key, context) for key in keys] == [
+                LookupResult.RETRY
+            ] * 3
+            manager.on_schedule_end(_SCHEDULE_END)
+        assert started[0].wait(2) and started[1].wait(2)
+        assert not started[2].is_set()
+        if saturate_queue:
+            tier = manager.secondary_tiers[0]
+            assert isinstance(tier, EicTierManager)
+            assert tier._early_promotions is not None
+            with manager.lock:
+                manager.on_new_request(other)
+                assert [manager.lookup(key, other) for key in other_keys] == [
+                    LookupResult.RETRY
+                ] * 2
+                manager.on_schedule_end(_SCHEDULE_END)
+            _wait_for(lambda: not tier._early_promotions.empty())
+            with manager.lock:
+                manager.poll_tiers()
+                assert not tier._early_promotions.empty()
+        release.set()
+        if saturate_queue:
+            assert started[4].wait(2) and started[5].wait(2)
+        else:
+            _wait_for(completed)
+    finally:
+        release.set()
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("queue_depth", [None, 4])
+def test_eic_promotions_reap_between_steps(fake_eic_transport, tmp_path, queue_depth):
+    started, release = fake_eic_transport
+    tier_config = {
+        "type": "eic",
+        "endpoint": "localhost:1",
+        "instance": "test",
+        "namespace": "",
+        "domain": "test",
+        "model_digest": "a" * 64,
+        "layout_digest": "b" * 64,
+        "flags_file": str(tmp_path / "client.flags"),
+        "log_dir": str(tmp_path),
+        "ttl_seconds": 1,
+        "protocol_version": "v5",
+        "atomic_page_publish": True,
+        "canonical_replicated_pages": True,
+        "read_lanes": 2,
+    }
+    if queue_depth is not None:
+        tier_config["max_pending_reads"] = queue_depth
+    config = make_offloading_config(
+        spec_name="TieringOffloadingSpec",
+        engine_id=tmp_path.name,
+        tokens_per_hash=128,
+        groups=(OffloadingGroupConfig(128, ("layer",), 4),),
+        extra_config={"secondary_tiers": [tier_config]},
+    )
+    config = replace(
+        config,
+        packed_group_byte_ranges=((4, ((0, 8),)),),
+        packed_pcp_replicated_groups=(4,),
+    )
+    manager = TieringOffloadingSpec(config).get_manager()
+    assert isinstance(manager, TieringOffloadingManager)
+    contexts = [ReqContext(req_id=str(i)) for i in range(queue_depth or 1)]
+    keys = [make_offload_key(bytes([i]), 4) for i in range(len(contexts))]
+    requests = list(zip(keys, contexts, strict=True))
+
+    def stage_promotions():
+        with manager.lock:
+            results = [manager.lookup(key, ctx) for key, ctx in requests]
+            manager.on_schedule_end(_SCHEDULE_END)
+        return all(result is LookupResult.HIT_PENDING for result in results)
+
+    if queue_depth:
+        expected = [
+            LookupResult.MISS,
+            LookupResult.HIT,
+            LookupResult.HIT,
+            LookupResult.MISS,
+        ]
+    else:
+        expected = [LookupResult.HIT]
+
+    def completions_ready():
+        with manager.lock:
+            actual = [manager.primary_tier.lookup(key, ctx) for key, ctx in requests]
+            return (
+                actual == expected
+                and manager.primary_tier.num_deferred_release_chunks == 0
+            )
+
+    try:
+        with manager.lock:
+            for _, ctx in requests:
+                manager.on_new_request(ctx)
+        _wait_for(stage_promotions)
+        assert started[0].wait(3)
+        if queue_depth:
+            assert started[1].wait(3)
+            with manager.lock:
+                tier = manager.secondary_tiers[0]
+                assert not tier.can_stage_promotion(0)
+                # Cancel both a real transfer and a queued job.
+                manager.on_request_finished(contexts[0])
+                manager.on_request_finished(contexts[3])
+
+            def cancelled_while_dma_active():
+                with manager.lock:
+                    return (
+                        manager.primary_tier.num_deferred_release_chunks == 1
+                        and tier.can_stage_promotion(0)
+                        and not tier.can_stage_promotion(1)
+                    )
+
+            _wait_for(cancelled_while_dma_active)
+
+        release.set()
+        # No scheduler step is run after releasing the transport.
+        _wait_for(completions_ready)
+        with manager.lock:
+            assert manager.has_pending_work()
+            assert manager.get_stats() is not None
+            assert not manager.has_pending_work()
+        if queue_depth:
+            assert not started[3].is_set()
+    finally:
+        release.set()
+        manager.shutdown()
+
+
+def test_direct_page_accepts_any_single_certified_group() -> None:
+    assert _is_certified_direct_page_group({4}, {4})
+    assert _is_certified_direct_page_group({8}, {8})
+
+
+def test_direct_page_rejects_ambiguous_or_uncertified_groups() -> None:
+    assert not _is_certified_direct_page_group(set(), set())
+    assert not _is_certified_direct_page_group({4, 8}, {4, 8})
+    assert not _is_certified_direct_page_group({8}, set())
+    assert not _is_certified_direct_page_group({8}, {4})

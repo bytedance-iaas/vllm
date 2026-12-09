@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, cast
 
 import regex as re
 
+from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.config.quantization import QuantSpec
 from vllm.model_executor.layers.fused_moe import (
@@ -21,6 +22,7 @@ from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
+    kMxfp4Dynamic,
     kMxfp8Dynamic,
     kMxfp8Static,
 )
@@ -258,7 +260,20 @@ class DeepseekV4FP8Config(Fp8Config):
                         quant_config=self._get_nvfp4_config(),
                         moe_config=layer.moe_config,
                     )
-                return Mxfp4MoEMethod(layer.moe_config, activation_key=kMxfp8Dynamic)
+                activation_key = kMxfp8Dynamic
+                if envs.VLLM_DSV41_MOE_ACTIVATION == "mxfp4":
+                    if layer.moe_config.moe_backend != "humming":
+                        raise ValueError(
+                            "VLLM_DSV41_MOE_ACTIVATION=mxfp4 requires "
+                            "the Humming backend"
+                        )
+                    if envs.VLLM_HUMMING_INPUT_QUANT_CONFIG:
+                        raise ValueError(
+                            "VLLM_DSV41_MOE_ACTIVATION=mxfp4 conflicts with "
+                            "VLLM_HUMMING_INPUT_QUANT_CONFIG"
+                        )
+                    activation_key = kMxfp4Dynamic
+                return Mxfp4MoEMethod(layer.moe_config, activation_key=activation_key)
             # expert_dtype == "fp8": fall through to Fp8Config which
             # returns Fp8MoEMethod with block-wise float32 scales.
         return super().get_quant_method(layer, prefix)

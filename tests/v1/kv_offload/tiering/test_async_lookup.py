@@ -33,8 +33,8 @@ class _SignalingQueue(queue.SimpleQueue):
 class InMemoryLookupManager(AsyncLookupManager):
     """Test subclass backed by an in-memory set."""
 
-    def __init__(self, existing_keys: set[OffloadKey] | None = None):
-        super().__init__(tier_type="test")
+    def __init__(self, existing_keys: set[OffloadKey] | None = None, **kwargs):
+        super().__init__(tier_type="test", **kwargs)
         self._existing = existing_keys or set()
         self._results_ready = threading.Event()
         self._pending_results = _SignalingQueue()
@@ -106,6 +106,48 @@ class TestAsyncLookupManager:
         mgr._results_ready.clear()
         assert mgr.lookup(_key(1), _ctx()) is False
         mgr.shutdown()
+
+    def test_outstanding_limit_retains_an_orphan_until_probe_retires(self):
+        key_a, key_b = _key(1), _key(2)
+        release_probe = threading.Event()
+
+        class BlockingLookupManager(InMemoryLookupManager):
+            def batch_lookup(self, keys, req_context):
+                assert release_probe.wait(timeout=5)
+                return super().batch_lookup(keys, req_context)
+
+        mgr = BlockingLookupManager({key_a, key_b}, max_outstanding_keys=1)
+        ctx_a, ctx_b = _ctx("a"), _ctx("b")
+        try:
+            assert mgr.lookup(key_a, ctx_a) is None
+            assert mgr.lookup(key_b, ctx_b) is False
+            mgr.cleanup("a")
+            assert mgr.lookup(key_b, ctx_b) is None
+            mgr.flush()
+            mgr.cleanup("b")
+            assert mgr.lookup(key_a, ctx_a) is False
+            release_probe.set()
+            assert mgr._results_ready.wait(timeout=5)
+            mgr.flush()
+            assert mgr.lookup(key_a, ctx_a) is None
+        finally:
+            release_probe.set()
+            mgr.shutdown()
+
+    def test_context_independent_tier_merges_distinct_requests(self):
+        key_a, key_b = _key(1), _key(2)
+        mgr = InMemoryLookupManager({key_a}, context_independent=True)
+        ctx_a, ctx_b = _ctx("a"), _ctx("b")
+        try:
+            assert mgr.lookup(key_a, ctx_a) is None
+            assert mgr.lookup(key_b, ctx_b) is None
+            mgr.flush()
+            assert mgr._results_ready.wait(timeout=5)
+            assert mgr.lookup(key_a, ctx_a) is True
+            assert mgr.lookup(key_b, ctx_b) is False
+            assert mgr.batch_lookup_calls == 1
+        finally:
+            mgr.shutdown()
 
     def test_multiple_keys_single_step(self):
         existing = {_key(1), _key(3)}

@@ -228,6 +228,38 @@ Two consequences worth knowing:
 
 Setting `tier_poll_interval_s` to `0` disables the thread; opted-in tiers then get serviced once per engine step, as they were before it existed.
 
+### EIC (Host RDMA, TK300 fork)
+
+The optional `eic` tier requires the native EIC SDK 1.7.3 and identical direct packed layouts on all participating pools. Supply `endpoint`, `instance`, `namespace`, a task-owned `domain`, the model and layout digests, `flags_file`, and `log_dir`.
+
+`ttl_seconds` accepts 1–259200 seconds, subject to storage policy. `read_lanes=0` (default) shares a serial client. `read_lanes=1` or `2` uses independently registered staging for each read lane, one asynchronous writer, and a separate existence client. The pool falls back on saturated read lanes; `max_queued_jobs` bounds pending writes in lane mode. `max_lookup_keys` (default 32768) bounds distinct pending and in-flight existence probes. A nonzero `read_timeout_ms` budgets all EIC reads for a request from its first lookup, including promotion queue residence. A nonzero `write_timeout_ms` budgets a write job from submission. A native call still has to return before registered buffers or primary slots can be released.
+
+For the certified DeepSeek-V4.1 Full-Prefill PCP8 packed layout,
+`canonical_replicated_pages: true` with `atomic_page_publish: true` stores one
+copy of supported Main KV and Indexer spans under a versioned page key. Other
+groups retain their native per-rank spans. The connector option
+`packed_pcp_single_copy_host: true` permits a shared Host L2 slot when all
+offloaded groups are certified. Rank 0 writes each shared slot and each rank
+loads its own GPU copy. Set the host option on the connector and the page
+option on the EIC tier. Give the candidate a new layout digest and namespace.
+
+With atomic pages, `read_recompute_tokens_per_second` enables a length-based
+read budget that starts at lookup and tightens at promotion.
+`read_min_prompt_tokens` bypasses EIC lookup for short prompts.
+`max_store_pages_per_job` splits cascades into complete-page jobs up to the
+configured cap before pinning Host L2 slots.
+
+`host_byte_budget_bytes` optionally caps the worst-case bytes of all active EIC reads and writes sharing one host IPC namespace. Co-located pools must use `--ipc host`, the same positive limit, and the same task-scoped `host_byte_budget_name` (the EIC domain is used when the name is omitted). A rejected read falls back to recomputation and a rejected write loses only that cache publication. Each lease stays charged until the tiering manager consumes the terminal result and releases the primary slot. Kernel locks make leases from a failed process reclaimable on the next admission; the budget name and limit remain until the deployment removes its task-owned `/dev/shm/vllm-eic-budget-*` directory.
+
+`store_min_prompt_tokens` skips secondary writes from shorter prompts before they spend cascade budget or pin CPU slots. This does not disable storage in the primary tier. Use `0` (default) to permit all prompt lengths.
+
+With `atomic_page_publish: true`, the tier requires packed 128-token groups.
+Full-rank pages use v3 and pages with certified replica groups use v4. The
+tier stores a content-addressed object, then writes a checksummed per-prefix
+commit record after the data is acknowledged. It treats missing records,
+invalid records, and payload digest failures as misses. The v2 single-group
+format remains the default. Storage identities isolate all three formats.
+
 ### Filesystem (FS)
 
 The filesystem tier (`type: "fs"`) writes blocks to a filesystem directory.

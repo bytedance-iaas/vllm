@@ -10,6 +10,7 @@ These tests verify:
 5. Eviction coordination between tiers
 """
 
+import threading
 from collections.abc import Iterable
 from unittest.mock import MagicMock, patch
 
@@ -40,7 +41,7 @@ from vllm.v1.kv_offload.base import (
     TierMatcher,
     make_offload_key,
 )
-from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingInfo
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
@@ -187,6 +188,7 @@ def test_tiering_spec_collects_secondary_metric_definitions(monkeypatch):
         TieringOffloadingMetrics.PRIMARY_READ_USAGE_PERC,
         TieringOffloadingMetrics.ACTIVE_PROMOTION_JOBS,
         TieringOffloadingMetrics.ACTIVE_CASCADE_JOBS,
+        TieringOffloadingMetrics.DEFERRED_RELEASE_CHUNKS,
     ):
         assert isinstance(metrics[metric_name], OffloadingGaugeMetadata)
         assert metrics[metric_name].labelnames == ("tier",)
@@ -467,6 +469,38 @@ class TestTieringOffloadingManager:
             self.secondary_tier2.lookup(c, _CTX) is LookupResult.HIT for c in chunks
         )
 
+    @pytest.mark.parametrize("prompt_tokens, cascades", [(2048, False), (16384, True)])
+    def test_prompt_admission_skips_cascade_without_losing_host_hit(
+        self, prompt_tokens, cascades
+    ):
+        class PromptGatedTier(ExampleSecondaryTierManager):
+            def should_cascade(self, req_context):
+                return req_context.prompt_tokens >= 16384
+
+        region = _mock_mmap_region(2)
+        primary = CPUPrimaryTierOffloadingManager(num_chunks=2, mmap_region=region)
+        secondary = PromptGatedTier(
+            offloading_spec=TieringOffloadingSpec(make_offloading_config()),
+            primary_kv_view=region.create_kv_memoryview(),
+            tier_type="example",
+        )
+        manager = TieringOffloadingManager(
+            primary_tier=primary, secondary_tiers=[secondary]
+        )
+        ctx = ReqContext(req_id="gated", prompt_tokens=prompt_tokens)
+        keys = to_keys([42])
+        manager.on_new_request(ctx)
+        try:
+            store = manager.prepare_store(keys, ctx)
+            assert store is not None and list(store.keys_to_store) == keys
+            manager.complete_store(keys, ctx, success=True)
+            assert primary.lookup(keys[0], ctx) is LookupResult.HIT
+            expected = LookupResult.HIT if cascades else LookupResult.MISS
+            assert secondary.lookup(keys[0], ctx) is expected
+        finally:
+            manager.on_request_finished(ctx)
+            manager.shutdown()
+
     def test_ref_cnt_protection_during_cascade(self, manager_setup):
         """Test that ref_cnt protects chunks during cascade."""
         chunks = to_keys(range(3))
@@ -655,6 +689,154 @@ class TestTieringOffloadingManager:
         assert set(self.manager._request_load_sources[_CTX.req_id]) == (
             expected_source_keys
         )
+
+    def _promote_with_deferred_release(
+        self, monkeypatch, chunks, successful_indices=(), preset=False
+    ) -> list[threading.Event]:
+        """Promote ``chunks`` from tier1 into a failure with a deferred release.
+
+        Returns the events the tier reported; setting one releases its job.
+        """
+        for chunk in chunks:
+            self.secondary_tier1.chunks[chunk] = True
+        events: list[threading.Event] = []
+
+        def submit_deferring(job_metadata: TransferJob) -> None:
+            event = threading.Event()
+            if preset:
+                event.set()
+            events.append(event)
+            self.secondary_tier1.completed_jobs.append(
+                JobResult(
+                    job_id=job_metadata.job_id,
+                    success=False,
+                    successful_keys=tuple(chunks[i] for i in successful_indices)
+                    or None,
+                    deferred_release=event,
+                )
+            )
+
+        monkeypatch.setattr(self.secondary_tier1, "submit_load", submit_deferring)
+        for chunk in chunks:
+            assert self.manager.lookup(chunk, _CTX) is LookupResult.HIT_PENDING
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        return events
+
+    def _reduced_stats(self) -> dict[str, int | float]:
+        stats = self.manager.get_stats()
+        assert stats is not None
+        return stats.reduce()
+
+    def _release(self, events: list[threading.Event]) -> None:
+        for event in events:
+            event.set()
+        self.manager._process_finished_jobs()
+
+    def test_deferred_release_misses_but_holds_chunks_until_released(
+        self, manager_setup, monkeypatch
+    ):
+        """A deferred release fails the keys at once but keeps their chunks out
+        of the pool until the tier sets the event."""
+        self._start_request()
+        chunks = to_keys(range(2))
+        free_before = self.primary_tier._get_num_free_chunks()
+
+        events = self._promote_with_deferred_release(monkeypatch, chunks)
+
+        assert len(events) == 1
+        assert [self.primary_tier.lookup(c, _CTX) for c in chunks] == [
+            LookupResult.MISS,
+            LookupResult.MISS,
+        ]
+        assert self.primary_tier.num_deferred_release_chunks == 2
+        assert self.primary_tier._get_num_free_chunks() == free_before - 2
+        assert self.manager.has_pending_work()
+        self.manager._process_finished_jobs()
+        assert self.primary_tier.num_deferred_release_chunks == 2
+        reduced = self._reduced_stats()
+        label = self.manager._metrics.tier_label(0)
+        assert (
+            reduced[f"{TieringOffloadingMetrics.DEFERRED_RELEASE_CHUNKS}:{label}"] == 2
+        )
+        hold = TieringOffloadingMetrics.DEFERRED_RELEASE_HOLD
+        assert not has_histogram_count(reduced, hold)
+
+        self._release(events)
+
+        reduced = self._reduced_stats()
+        assert reduced[histogram_count_key(hold, label)] == 1
+
+        assert self.primary_tier.num_deferred_release_chunks == 0
+        assert self.primary_tier._get_num_free_chunks() == free_before
+        assert self.primary_tier._num_write_pending_chunks == 0
+        assert not self.manager._deferred_releases
+
+    def test_deferred_release_restore_gets_a_fresh_chunk(
+        self, manager_setup, monkeypatch
+    ):
+        """A key whose old chunk awaits release can be stored again, into a
+        different chunk the late writer cannot touch."""
+        self._start_request()
+        chunk = to_keys([7])
+        events = self._promote_with_deferred_release(monkeypatch, chunk)
+        ((held,),) = (d.chunk_ids for d in self.manager._deferred_releases.values())
+
+        output = self.primary_tier.prepare_write(chunk, _CTX)
+        assert output is not None
+        assert isinstance(output.store_spec, CPULoadStoreSpec)
+        assert list(output.store_spec.chunk_ids) != [held]
+        self.primary_tier.complete_write(chunk, _CTX, True)
+
+        self._release(events)
+        assert self.primary_tier.lookup(chunk[0], _CTX) is LookupResult.HIT
+
+    def test_deferred_release_partial_failure_holds_only_failed_chunks(
+        self, manager_setup, monkeypatch
+    ):
+        self._start_request()
+        chunks = to_keys(range(3))
+        events = self._promote_with_deferred_release(
+            monkeypatch, chunks, successful_indices=(0,)
+        )
+
+        assert self.primary_tier.lookup(chunks[0], _CTX) is LookupResult.HIT
+        assert self.primary_tier.num_deferred_release_chunks == 2
+        self._release(events)
+        assert self.primary_tier.num_deferred_release_chunks == 0
+
+    def test_deferred_release_already_set_with_result(self, manager_setup, monkeypatch):
+        """An event already set when its result is reported releases in the
+        same poll round."""
+        self._start_request()
+        self._promote_with_deferred_release(monkeypatch, to_keys(range(2)), preset=True)
+        assert self.primary_tier.num_deferred_release_chunks == 0
+        assert not self.manager._deferred_releases
+
+    def test_defer_write_release_asserts_on_non_pending_key(self, manager_setup):
+        """Every failed key must still be pending: a ready or missing key
+        means a chunk the tier may still write to would go unheld."""
+        self._start_request()
+        chunk = to_keys([5])
+        assert self.primary_tier.prepare_write(chunk, _CTX) is not None
+        self.primary_tier.complete_write(chunk, _CTX, True)
+        with pytest.raises(AssertionError, match="is not a pending write"):
+            self.primary_tier.defer_write_release(chunk)
+        with pytest.raises(AssertionError, match="is not a pending write"):
+            self.primary_tier.defer_write_release(to_keys([6]))
+
+    def test_reset_after_deferred_release_succeeds(self, manager_setup, monkeypatch):
+        """drain_jobs() completing the deferred release lets reset_cache proceed."""
+        self._start_request()
+        events = self._promote_with_deferred_release(monkeypatch, to_keys(range(2)))
+
+        def drain_jobs() -> None:
+            for event in events:
+                event.set()
+
+        monkeypatch.setattr(self.secondary_tier1, "drain_jobs", drain_jobs)
+        self.manager.reset_cache()
+        assert self.primary_tier.num_deferred_release_chunks == 0
 
     def test_lookup_reports_sync_delay_for_resolved_lookups(self, manager_setup):
         """Resolved lookups report one sync delay sample per tier and chunk."""
@@ -979,6 +1161,41 @@ class TestTieringOffloadingManager:
         assert jm_a.req_context is ctx_a
         assert set(jm_b.keys) == {chunks[2], chunks[3]}
         assert jm_b.req_context is ctx_b
+
+    def test_busy_secondary_defers_reservation_and_admits_after_flush(self):
+        class SingleLaneTier(ExampleSecondaryTierManager):
+            def can_stage_promotion(self, staged_jobs: int) -> bool:
+                return staged_jobs == 0
+
+        region = _mock_mmap_region(5)
+        primary = CPUPrimaryTierOffloadingManager(num_chunks=5, mmap_region=region)
+        tier = SingleLaneTier(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            primary_kv_view=region.create_kv_memoryview(),
+            tier_type="example",
+        )
+        manager = TieringOffloadingManager(primary_tier=primary, secondary_tiers=[tier])
+        req_a = ReqContext("a")
+        req_b = ReqContext("b")
+        a1, a2, b1 = to_keys(range(3))
+        tier.chunks.update(dict.fromkeys((a1, a2, b1), True))
+        try:
+            assert manager.lookup(a1, req_a) is LookupResult.HIT_PENDING
+            assert manager.lookup(a2, req_a) is LookupResult.HIT_PENDING
+            assert manager.lookup(b1, req_b) is LookupResult.RETRY
+            assert primary.lookup(b1, req_b) is LookupResult.MISS
+
+            step = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+            manager.on_schedule_end(step)
+            manager.on_schedule_end(step)
+            assert primary.lookup(a1, req_a) is LookupResult.HIT
+            assert primary.lookup(a2, req_a) is LookupResult.HIT
+            assert manager.lookup(b1, req_b) is LookupResult.HIT_PENDING
+            manager.on_schedule_end(step)
+            manager.on_schedule_end(step)
+            assert primary.lookup(b1, req_b) is LookupResult.HIT
+        finally:
+            manager.shutdown()
 
     def test_lookup_shared_chunk_no_duplicate_promotion(
         self, manager_setup, monkeypatch

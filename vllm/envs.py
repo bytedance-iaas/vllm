@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     VLLM_XLA_CACHE_PATH: str = os.path.join(VLLM_CACHE_ROOT, "xla_cache")
     VLLM_XLA_CHECK_RECOMPILATION: bool = False
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
+    VLLM_DSV41_PAGED_FP4_INDEXER: bool = False
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_ADAPTIVE_VERIFICATION_POST_DP_REFILL: bool = False
     VLLM_XPU_PP_MICROBATCH: bool = True
@@ -194,6 +195,8 @@ if TYPE_CHECKING:
     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
+    VLLM_HUMMING_MXFP8_EP_PREQUANTIZE: bool = False
+    VLLM_DSV41_MOE_ACTIVATION: Literal["mxfp8", "mxfp4"] = "mxfp8"
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
     VLLM_V1_USE_OUTLINES_CACHE: bool = False
@@ -294,6 +297,9 @@ if TYPE_CHECKING:
     VLLM_DEEPEP_HIGH_THROUGHPUT_FORCE_INTRA_NODE: bool = False
     VLLM_DEEPEP_LOW_LATENCY_USE_MNNVL: bool = False
     VLLM_DEEPEP_V2_USE_PCIE: bool = False
+    VLLM_TK300_D32_EAGER_WITH_DUMMY: bool = False
+    VLLM_TK300_D32_SERIALIZE_STEPS: bool = False
+    VLLM_TK300_D32_FENCE_OUTPUT_STEP: bool = False
     VLLM_DEEPEP_V2_ALLOW_HYBRID_MODE: bool = True
     VLLM_DEEPEP_V2_PREFER_OVERLAP: bool = False
     VLLM_DEEPEP_V2_ALLOW_MULTIPLE_REDUCTION: bool = False
@@ -1098,6 +1104,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
     ),
+    # Read v4.1's long Prefill candidate blocks from the MXFP4 indexer pages.
+    "VLLM_DSV41_PAGED_FP4_INDEXER": lambda: bool(
+        int(os.getenv("VLLM_DSV41_PAGED_FP4_INDEXER", "0"))
+    ),
     # KV context length each adaptive-verification profiling request pretends to
     # carry, so the profiled step reads a realistic amount of cache.
     # Raise it for long-context deployments, where step cost is dominated by
@@ -1586,6 +1596,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HUMMING_MOE_GEMM_TYPE": lambda: os.environ.get(
         "VLLM_HUMMING_MOE_GEMM_TYPE", None
     ),
+    # Enable packed group-32 Humming dispatch for SM120 DSv4.1 Prefill.
+    "VLLM_HUMMING_MXFP8_EP_PREQUANTIZE": lambda: bool(
+        int(os.getenv("VLLM_HUMMING_MXFP8_EP_PREQUANTIZE", "0"))
+    ),
+    # DeepSeek V4.1 MXFP4 experts normally use MXFP8 activations.
+    "VLLM_DSV41_MOE_ACTIVATION": env_with_choices(
+        "VLLM_DSV41_MOE_ACTIVATION", "mxfp8", ["mxfp8", "mxfp4"]
+    ),
     # Whether to use DeepEPLL kernels for NVFP4 quantization and dispatch method
     # only supported on Blackwell GPUs and with
     # https://github.com/deepseek-ai/DeepEP/pull/341
@@ -2064,6 +2082,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Select the SM120 PCIe Magic adapter for DeepEP v2 Decode.
     "VLLM_DEEPEP_V2_USE_PCIE": lambda: bool(
         int(os.getenv("VLLM_DEEPEP_V2_USE_PCIE", "0"))
+    ),
+    # Diagnostic fallback: agree on eager execution in TK300 D32 steps that
+    # include a dummy rank, without disabling Graph on all-real decode steps.
+    "VLLM_TK300_D32_EAGER_WITH_DUMMY": lambda: (
+        os.getenv("VLLM_TK300_D32_EAGER_WITH_DUMMY", "0") == "1"
+    ),
+    # Diagnostic: finish the previous DSpark step before the next DP rendezvous.
+    "VLLM_TK300_D32_SERIALIZE_STEPS": lambda: (
+        os.getenv("VLLM_TK300_D32_SERIALIZE_STEPS", "0") == "1"
+    ),
+    # Wait for the PD consumer's GPU step before publishing reusable pages.
+    "VLLM_TK300_D32_FENCE_OUTPUT_STEP": lambda: (
+        os.getenv("VLLM_TK300_D32_FENCE_OUTPUT_STEP", "0") == "1"
     ),
     # Set to 0 to disable hybrid mode.
     "VLLM_DEEPEP_V2_ALLOW_HYBRID_MODE": lambda: bool(

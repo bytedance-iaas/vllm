@@ -88,8 +88,16 @@ class AsyncLookupManager(ABC):
     def __init__(
         self,
         tier_type: str,
+        *,
+        max_outstanding_keys: int | None = None,
+        context_independent: bool = False,
     ) -> None:
+        if max_outstanding_keys is not None and max_outstanding_keys <= 0:
+            raise ValueError("max_outstanding_keys must be positive")
         self._tier_type = tier_type
+        self._max_outstanding_keys = max_outstanding_keys
+        self._outstanding_keys = 0
+        self._context_independent = context_independent
 
         # key → LookupState; scheduler-owned, no lock needed.
         self._lookup_state: dict[OffloadKey, LookupState] = {}
@@ -156,8 +164,14 @@ class AsyncLookupManager(ABC):
         req_id = req_context.req_id
         state = self._lookup_state.get(key)
         if state is None:
+            if (
+                self._max_outstanding_keys is not None
+                and self._outstanding_keys >= self._max_outstanding_keys
+            ):
+                return False
             state = LookupState(generation=self._next_generation)
             self._next_generation += 1
+            self._outstanding_keys += 1
             self._lookup_state[key] = state
             self._lookup_batch.append((key, req_context, state.generation))
         state.request_ids.add(req_id)
@@ -202,10 +216,11 @@ class AsyncLookupManager(ABC):
                 state = self._lookup_state.get(key)
                 if state is None or state.generation != generation:
                     continue
+                assert state.phase is LookupPhase.IN_FLIGHT
+                self._outstanding_keys -= 1
                 if not state.request_ids:
                     del self._lookup_state[key]
                     continue
-                assert state.phase is LookupPhase.IN_FLIGHT
                 # Each lookup generation is enqueued exactly once. A matching
                 # generation must not receive a second result; stale
                 # generations were discarded above.
@@ -239,6 +254,8 @@ class AsyncLookupManager(ABC):
             state = self._lookup_state[key]
             state.request_ids.discard(req_id)
             if not state.request_ids and state.phase is not LookupPhase.IN_FLIGHT:
+                if state.phase is LookupPhase.PENDING:
+                    self._outstanding_keys -= 1
                 del self._lookup_state[key]
 
     def shutdown(self) -> None:
@@ -257,13 +274,14 @@ class AsyncLookupManager(ABC):
             if pending is None:
                 break
 
-            # Group by req_id.
-            batches: dict[str, tuple[ReqContext, list[tuple[OffloadKey, int]]]] = {}
+            batches: dict[
+                str | None, tuple[ReqContext, list[tuple[OffloadKey, int]]]
+            ] = {}
             for key, req_context, generation in pending:
-                req_id = req_context.req_id
-                if req_id not in batches:
-                    batches[req_id] = (req_context, [])
-                batches[req_id][1].append((key, generation))
+                batch_id = None if self._context_independent else req_context.req_id
+                if batch_id not in batches:
+                    batches[batch_id] = (req_context, [])
+                batches[batch_id][1].append((key, generation))
 
             if not batches:
                 continue
@@ -272,7 +290,9 @@ class AsyncLookupManager(ABC):
             for req_context, entries in batches.values():
                 keys = [key for key, _ in entries]
                 try:
-                    hits: Iterable[bool] = list(self.batch_lookup(keys, req_context))
+                    hits = list(self.batch_lookup(keys, req_context))
+                    if len(hits) != len(keys):
+                        raise ValueError("batch_lookup returned an incomplete result")
                 except Exception as exc:
                     logger.warning(
                         "batch_lookup failed on tier %s for %d keys: %s",
@@ -280,7 +300,7 @@ class AsyncLookupManager(ABC):
                         len(keys),
                         exc,
                     )
-                    hits = (False for _ in keys)
+                    hits = [False] * len(keys)
 
                 for (key, generation), hit in zip(entries, hits):
                     results.append((key, generation, hit))

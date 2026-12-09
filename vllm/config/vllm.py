@@ -606,6 +606,58 @@ class VllmConfig:
         )
 
     @property
+    def is_dsv41_full_prefill_mooncake(self) -> bool:
+        """Full DeepSeek V4.1 producers with fixed DSpark KV on Mooncake."""
+        model = self.model_config
+        kv = self.kv_transfer_config
+        if kv is not None:
+            kv = kv.get_unique_connector_config("MooncakeConnector")
+        spec = self.speculative_config
+        parallel = self.parallel_config
+        return bool(
+            model is not None
+            and model.architecture == "DeepseekV41ForCausalLM"
+            and kv is not None
+            and kv.kv_role == "kv_producer"
+            and kv.kv_buffer_device == "cuda"
+            and kv.get_from_extra_config("mooncake_protocol", "tcp") == "rdma"
+            and not kv.dsv41_encoder_only_prefill
+            and spec is not None
+            and spec.use_dspark()
+            and spec.num_speculative_tokens == 5
+            and not spec.enable_adaptive_verification
+            and parallel.tensor_parallel_size == 1
+            and parallel.pipeline_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and parallel.enable_expert_parallel
+            and (
+                parallel.all2all_backend == "allgather_reducescatter"
+                or (
+                    parallel.all2all_backend == "deepep_v2"
+                    and not envs.VLLM_DEEPEP_V2_USE_PCIE
+                    and parallel.prefill_context_parallel_size == 8
+                    and parallel.data_parallel_size == 1
+                )
+            )
+            and self.cache_config.swa_bounded_replay
+            and not self.scheduler_config.async_scheduling
+            and self.use_v2_model_runner
+        )
+
+    @property
+    def is_dsv41_full_prefill_pcp_mooncake(self) -> bool:
+        """The replicated PCP producer profile with fixed DSpark KV."""
+        parallel = self.parallel_config
+        model = self.model_config
+        return (
+            model is not None
+            and model.enforce_eager
+            and parallel.prefill_context_parallel_size == 8
+            and parallel.data_parallel_size == 1
+            and self.is_dsv41_full_prefill_mooncake
+        )
+
+    @property
     def max_concurrent_batches(self) -> int:
         # PP requires PP-size concurrent batches to fill the pipeline.
         # Async scheduling requires 2 concurrent batches to overlap.
@@ -1784,25 +1836,22 @@ class VllmConfig:
                 "precision for chunked prefill triton kernels."
             )
 
-        if self.model_config is not None and self.model_config.enforce_eager:
+        enforce_eager = (
+            self.model_config is not None and self.model_config.enforce_eager
+        )
+        if self.kernel_config.enable_jit_warmup is None:
+            # Runtime JIT latency spikes can delay peer-fault detection.
+            self.kernel_config.enable_jit_warmup = (
+                not enforce_eager or self.parallel_config.enable_fault_tolerance
+            )
+        if enforce_eager:
             self.compilation_config.mode = CompilationMode.NONE
             self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-            if self.parallel_config.enable_fault_tolerance:
-                # Keep JIT warmup: in-inference Triton compilation latency
-                # spikes can delay peer-fault detection past its deadline.
-                logger.warning_once(
-                    "Enforce eager set, disabling torch.compile and CUDAGraphs. "
-                    "This is equivalent to setting -cc.mode=none "
-                    "-cc.cudagraph_mode=none"
-                )
-            else:
-                logger.warning_once(
-                    "Enforce eager set, disabling torch.compile, CUDAGraphs, and "
-                    "JIT kernel warmup. This is equivalent to setting "
-                    "-cc.mode=none -cc.cudagraph_mode=none and "
-                    "--kernel_config.enable_jit_warmup=False"
-                )
-                self.kernel_config.enable_jit_warmup = False
+            logger.warning_once(
+                "Enforce eager set, disabling torch.compile and CUDAGraphs. "
+                "JIT kernel warmup enabled: %s.",
+                self.kernel_config.enable_jit_warmup,
+            )
 
         if os.environ.get("TORCH_COMPILE_DISABLE") == "1":
             logger.warning_once(

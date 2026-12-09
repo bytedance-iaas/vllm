@@ -24,6 +24,26 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def pcp_rank_token_upper_bound(
+    max_num_tokens: int,
+    max_num_reqs: int,
+    pcp_size: int,
+    dcp_size: int,
+    max_decode_query_len: int,
+) -> int:
+    # Two ceil-rounded chunks add at most (2 * PCP - 1) / PCP rows
+    # per request. A replicated decode can be wider with speculation.
+    overhead = max(2 * pcp_size - 1, (pcp_size - 1) * max_decode_query_len)
+    if dcp_size > 1:
+        # The longest short prefill replicated by this layout has
+        # (2 * PCP - 1)**2 tokens.
+        overhead = max(overhead, (pcp_size - 1) * (2 * pcp_size - 1) ** 2)
+    return min(
+        max_num_tokens,
+        (max_num_tokens + max_num_reqs * overhead) // pcp_size,
+    )
+
+
 @dataclass(frozen=True)
 class PCPBatchMetadata:
     """Per-step metadata of a PCP rank-local batch."""
@@ -85,6 +105,7 @@ class PCPManager:
         self._local_gather_idx: torch.Tensor | None = None
         self.draft_prefill_batch: InputBatch | None = None
         self._hidden_restore_idx: torch.Tensor | None = None
+        self._hidden_restore_idx_cpu: np.ndarray | None = None
         self._padded_gather_idx: torch.Tensor | None = None
         self._gathered_kv_write_mask: torch.Tensor | None = None
         self._pad_slot_id = torch.tensor(PAD_SLOT_ID, dtype=torch.int64, device=device)
@@ -169,7 +190,10 @@ class PCPManager:
             raise NotImplementedError(
                 "MRV2 PCP does not support encoder-decoder models yet."
             )
-        if supports_mm_inputs and not vllm_config.is_dsv41_encoder_only_prefill:
+        if supports_mm_inputs and not (
+            vllm_config.is_dsv41_encoder_only_prefill
+            or vllm_config.is_dsv41_full_prefill_pcp_mooncake
+        ):
             raise NotImplementedError("MRV2 PCP does not support MM inputs yet.")
         if vllm_config.lora_config is not None:
             raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
@@ -412,6 +436,7 @@ class PCPManager:
                     dtype=np.int64,
                 )
 
+        self._hidden_restore_idx_cpu = hidden_restore_idx
         self._hidden_restore_idx = async_tensor_h2d(
             hidden_restore_idx, device=self.device
         )
@@ -437,6 +462,18 @@ class PCPManager:
                 )
             )
             for rank in range(self.pcp_world_size)
+        )
+
+    def get_profile_num_tokens(
+        self, max_num_tokens: int, max_num_reqs: int, max_decode_query_len: int = 1
+    ) -> int:
+        """Conservatively bound the largest rank-local target forward."""
+        return pcp_rank_token_upper_bound(
+            max_num_tokens,
+            max_num_reqs,
+            self.pcp_world_size,
+            self.dcp_world_size,
+            max_decode_query_len,
         )
 
     @staticmethod
@@ -830,11 +867,15 @@ class PCPManager:
         )
         return gathered_kv_slot_mappings
 
-    def restore_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self._hidden_restore_idx is None:
+    def restore_hidden_states(
+        self, hidden_states: torch.Tensor, restore_idx: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if restore_idx is None:
+            restore_idx = self._hidden_restore_idx
+        if restore_idx is None:
             return hidden_states
         gathered = get_pcp_group().all_gather(hidden_states, dim=0)
-        return gathered[self._hidden_restore_idx]
+        return gathered[restore_idx]
 
     def get_draft_input_buffers(
         self, input_buffers: InputBuffers, num_tokens: int
@@ -899,9 +940,60 @@ class PCPManager:
             draft_logits[idx_mapping] = logits
 
     def restore_for_sampling(
-        self, hidden_states: torch.Tensor, aux_hidden_states: list[torch.Tensor] | None
+        self,
+        hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        *,
+        rows: np.ndarray | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor] | None, InputBatch]:
         assert self._global_batch is not None
+        restore_idx = self._hidden_restore_idx_cpu
+        local_width = hidden_states.shape[0]
+        if rows is not None and restore_idx is not None and local_width:
+            owners, local_rows = np.divmod(restore_idx[rows], local_width)
+            counts = np.bincount(owners, minlength=self.pcp_world_size)
+            width = int(counts.max())
+            if 0 < width < local_width:
+                # All ranks pack the same width. Padding is gathered but never
+                # selected. Rebuild just the rows that the sampler and draft use.
+                order = np.argsort(owners, kind="stable")
+                group_starts = np.cumsum(counts) - counts
+                offsets = np.arange(len(rows)) - np.repeat(group_starts, counts)
+                packed_positions = np.empty_like(owners)
+                packed_positions[order] = owners[order] * width + offsets
+                local_selection = np.zeros(width, dtype=np.int64)
+                owned = local_rows[owners == self.pcp_rank]
+                local_selection[: len(owned)] = owned
+                selection = async_tensor_h2d(local_selection, device=self.device)
+                positions = async_tensor_h2d(packed_positions, device=self.device)
+                targets = async_tensor_h2d(rows, device=self.device)
+                group = get_pcp_group()
+
+                def restore_selected(states: torch.Tensor) -> torch.Tensor:
+                    packed = states.index_select(0, selection)
+                    gathered = group.all_gather(packed, dim=0)
+                    restored = states.new_empty((len(restore_idx), *states.shape[1:]))
+                    restored.index_copy_(
+                        0, targets, gathered.index_select(0, positions)
+                    )
+                    return restored
+
+                hidden_states = restore_selected(hidden_states)
+                if aux_hidden_states is not None:
+                    aux_hidden_states = [
+                        restore_selected(states) for states in aux_hidden_states
+                    ]
+                if self.pcp_rank == 0:
+                    logger.info_once(
+                        "PCP sampling restore used %d/%d logical rows and "
+                        "%d/%d rows per rank in the collective.",
+                        len(rows),
+                        len(restore_idx),
+                        width,
+                        local_width,
+                    )
+                return hidden_states, aux_hidden_states, self._global_batch
+
         hidden_states = self.restore_hidden_states(hidden_states)
         if aux_hidden_states is not None:
             aux_hidden_states = [

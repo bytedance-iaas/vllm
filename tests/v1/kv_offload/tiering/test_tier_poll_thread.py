@@ -26,6 +26,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.tiering.base import (
@@ -197,6 +198,46 @@ def test_serves_while_the_scheduler_is_outside_the_lock(manager_and_tier):
 
     scheduler_thread_id = threading.get_ident()
     assert scheduler_thread_id not in tier.serve_threads or len(tier.serve_threads) > 1
+
+
+def test_background_completion_keeps_terminal_stats_publishable():
+    """The last store can finish off-thread after the request leaves the engine."""
+    complete = threading.Event()
+    reaped = threading.Event()
+
+    class DelayedStoreTier(_FakeTier):
+        job: TransferJob | None = None
+
+        def submit_store(self, job_metadata: TransferJob) -> None:
+            self.job = job_metadata
+
+        def get_finished_jobs(self) -> Iterable[JobResult]:
+            if self.job is None or not complete.is_set():
+                return ()
+            result = JobResult(job_id=self.job.job_id, success=True)
+            self.job = None
+            reaped.set()
+            return (result,)
+
+    manager, _ = _make_manager(tier_cls=DelayedStoreTier)
+    ctx = ReqContext(req_id="async-store")
+    keys = [make_offload_key(b"page", 0)]
+    try:
+        with manager.lock:
+            manager.on_new_request(ctx)
+            assert manager.prepare_store(keys, ctx) is not None
+            manager.complete_store(keys, ctx)
+            manager.on_request_finished(ctx)
+            assert manager.has_pending_work()
+            assert manager.get_stats() is not None
+        complete.set()
+        assert reaped.wait(_SETTLE_S)
+        with manager.lock:
+            assert manager.has_pending_work()
+            assert manager.get_stats() is not None
+            assert not manager.has_pending_work()
+    finally:
+        manager.shutdown()
 
 
 @pytest.mark.parametrize(

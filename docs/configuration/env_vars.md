@@ -10,3 +10,21 @@ vLLM uses the following environment variables to configure the system:
 ```python
 --8<-- "vllm/envs.py:env-vars-definition"
 ```
+
+`VLLM_TK300_D32_SERIALIZE_STEPS=1` is a diagnostic for the V2 model runner
+with the DeepEP v2 PCIe adapter, for DP32 or a single-host DP16 PD consumer.
+It synchronizes the main CUDA stream
+before the next batch's DP rendezvous, including dummy batches, to test overlap
+between DSpark proposals and the next step. Profiling and active CUDA graph
+capture skip this synchronization. The default is `0`. This removes
+inter-step CPU/GPU overlap and requires a measured latency and stability
+comparison before adoption.
+
+`VLLM_TK300_D32_FENCE_OUTPUT_STEP=1` keeps V2 PD consumer results behind a
+CUDA event recorded after DSpark, postprocessing, KV finalization and the
+post-step EPLB writes on the compute stream. This
+prevents scheduler retirement from making request pages reusable while the
+step still touches them. It applies to DP32 and single-host DP16 consumers
+with the DeepEP v2 PCIe adapter;
+the default is `0`. Async output copies can still overlap the proposal. Measure
+request latency and repeated stability before adopting this candidate.

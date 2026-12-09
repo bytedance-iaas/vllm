@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -172,6 +173,12 @@ class Scheduler(SchedulerInterface):
         # KVConnectorBase_V1.requires_kv_delivery.
         self.requires_kv_delivery = False
         kv_transfer_config = self.vllm_config.kv_transfer_config
+        self.pd_timing_epoch = (
+            kv_transfer_config.engine_id
+            if kv_transfer_config is not None
+            and os.getenv("DSV41_PD_STAGE_TIMING") == "1"
+            else None
+        )
         if kv_transfer_config is not None:
             assert not self.is_encoder_decoder, (
                 "Encoder-decoder models are not currently supported with KV connectors"
@@ -470,6 +477,9 @@ class Scheduler(SchedulerInterface):
         # FIFO of (fence_seq, blocks): blocks become safe to free once
         # processed_step_seq >= fence_seq.
         self.deferred_frees: deque[tuple[int, list[KVCacheBlock]]] = deque()
+        # A PD lease stays visible until staged GPU writes pass their fence,
+        # even when the finished request is no longer in self.requests.
+        self.pd_transfer_free_fences: dict[str, int] = {}
         # Request id -> (fence_seq, num_external_tokens, connector prefix cache
         # queries, hits): async KV loads started once processed_step_seq >=
         # fence_seq.
@@ -1556,6 +1566,8 @@ class Scheduler(SchedulerInterface):
                     )
                 if request.status == RequestStatus.WAITING:
                     scheduled_new_reqs.append(request)
+                    if self.pd_timing_epoch:
+                        self._record_pd_stage(request, "first_scheduled")
                 elif request.status == RequestStatus.PREEMPTED:
                     scheduled_resumed_reqs.append(request)
                 else:
@@ -2412,6 +2424,12 @@ class Scheduler(SchedulerInterface):
                     request.status = RequestStatus.FINISHED_STOPPED
                     stopped = True
             elif new_token_ids:
+                if (
+                    self.pd_timing_epoch
+                    and not output_is_stale
+                    and request.num_output_tokens == 0
+                ):
+                    self._record_pd_stage(request, "first_token")
                 has_output_placeholders = request.num_output_placeholders > 0
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
@@ -2678,11 +2696,16 @@ class Scheduler(SchedulerInterface):
                 ec_connector_stats=ec_connector_stats,
             )
         ) is not None:
-            # Return stats to only one of the front-ends.
-            if (eco := next(iter(engine_core_outputs.values()), None)) is None:
-                # We must return the stats even if there are no request
-                # outputs this step.
-                engine_core_outputs[0] = eco = EngineCoreOutputs()
+            # Keep KV connector snapshots on one FIFO frontend channel. A
+            # request frontend can otherwise publish an older active-job gauge
+            # after frontend 0 has published its idle-step value.
+            if stats.kv_connector_stats is not None:
+                stats_client = 0
+            else:
+                stats_client = next(iter(engine_core_outputs), 0)
+            eco = engine_core_outputs.get(stats_client)
+            if eco is None:
+                engine_core_outputs[stats_client] = eco = EngineCoreOutputs()
             eco.scheduler_stats = stats
 
         return engine_core_outputs
@@ -2940,6 +2963,22 @@ class Scheduler(SchedulerInterface):
     def has_request(self, request_id: str) -> bool:
         return request_id in self.requests
 
+    def _record_pd_stage(self, request: Request, event: str) -> None:
+        params = request.kv_transfer_params or {}
+        transfer_id = params.get("transfer_id")
+        if not transfer_id:
+            return
+        logger.info(
+            "TK300_PD_ENGINE_TIMING event=%s engine=%s rank=%d transfer=%s "
+            "request=%s monotonic_ns=%d",
+            event,
+            self.pd_timing_epoch,
+            self.parallel_config.data_parallel_index,
+            transfer_id,
+            request.request_id,
+            time.monotonic_ns(),
+        )
+
     def add_request(self, request: Request) -> None:
         existing = self.requests.get(request.request_id)
         if existing is not None:
@@ -2959,6 +2998,8 @@ class Scheduler(SchedulerInterface):
                 request.streaming_queue = deque()
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            if self.pd_timing_epoch:
+                self._record_pd_stage(request, "admitted_to_scheduler")
             if self.spec_decode_metrics_level != "none":
                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
                     self.num_spec_tokens
@@ -3103,6 +3144,9 @@ class Scheduler(SchedulerInterface):
         blocks = self.kv_cache_manager.pop_blocks_for_free(request)
         if blocks:
             self.deferred_frees.append((self.sched_step_seq, blocks))
+            params = request.kv_transfer_params or {}
+            if transfer_id := params.get("transfer_id"):
+                self.pd_transfer_free_fences[transfer_id] = self.sched_step_seq
 
     def _free_cow_retained_blocks(
         self, blocks: list[KVCacheBlock], fence_seq: int
@@ -3129,6 +3173,9 @@ class Scheduler(SchedulerInterface):
             _, blocks = self.deferred_frees.popleft()
             # Free in reverse order so that the tail blocks are evicted first.
             self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
+        for transfer_id, fence in list(self.pd_transfer_free_fences.items()):
+            if fence <= self.processed_step_seq:
+                del self.pd_transfer_free_fences[transfer_id]
 
     def _drain_deferred_loads(self) -> None:
         """Start deferred async loads whose fence step has completed."""
@@ -3585,6 +3632,10 @@ class Scheduler(SchedulerInterface):
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
+                if self.pd_timing_epoch and req_id not in (
+                    kv_connector_output.failed_recving or ()
+                ):
+                    self._record_pd_stage(req, "rdma_ready_at_scheduler")
             else:
                 assert RequestStatus.is_finished(req.status)
                 self._free_blocks(self.requests[req_id])

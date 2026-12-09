@@ -887,6 +887,12 @@ class HummingIndexedExperts(HummingExpertsBase):
 
 
 class HummingGroupedExperts(HummingExpertsBase):
+    def _prequantizes_dispatch_activation(self) -> bool:
+        return (
+            self.quant_config.pre_dispatch_mx
+            or super()._prequantizes_dispatch_activation()
+        )
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
@@ -941,8 +947,20 @@ class HummingGroupedExperts(HummingExpertsBase):
         )
         buffers["output"] = output
 
-        scratch = self._get_permute_scratch()
-        if a1q_scale is None:
+        expanded_offsets = (
+            expert_tokens_meta.expanded_expert_offsets
+            if expert_tokens_meta is not None
+            else None
+        )
+        inv_perm = None
+        if expanded_offsets is not None:
+            assert a1q_scale is not None and topk_ids.size(1) == 1
+            assert expanded_offsets.numel() == self.num_experts + 1
+            expert_offsets = expanded_offsets
+            scatter_idx = None
+            num_valid_tokens = expert_offsets[-1:]
+        elif a1q_scale is None:
+            scratch = self._get_permute_scratch()
             assert scratch is not None
             scatter_metadata = moe_prepare_scatter(topk_ids, expert_map, scratch)
             expert_offsets, scatter_idx = scatter_metadata
@@ -964,7 +982,7 @@ class HummingGroupedExperts(HummingExpertsBase):
                 n_local_expert=self.num_experts,
                 expert_map=expert_map,
                 permuted_hidden_states=permuted_hidden_states,
-                scratch=scratch,
+                scratch=self._get_permute_scratch(),
             )
             scatter_idx = None
             num_valid_tokens = None
@@ -1012,13 +1030,24 @@ class HummingGroupedExperts(HummingExpertsBase):
             tuning_config=self.w2_tuning_config_str,
         )
 
-        moe_unpermute(
-            out=output,
-            permuted_hidden_states=buffers["down_output"].view(*topk_ids.shape, -1),
-            topk_weights=topk_weights,
-            inv_permuted_idx=inv_perm,
-            expert_first_token_offset=expert_offsets,
-        )
+        down_output = buffers["down_output"].view(*topk_ids.shape, -1)
+        if expanded_offsets is not None:
+            # Combine reads only the expanded rows named by its dispatch handle.
+            moe_fused_mul_sum(
+                inputs=down_output,
+                topk_weights=topk_weights,
+                outputs=output,
+                num_valid_tokens=expert_offsets[-1:],
+            )
+        else:
+            assert inv_perm is not None
+            moe_unpermute(
+                out=output,
+                permuted_hidden_states=down_output,
+                topk_weights=topk_weights,
+                inv_permuted_idx=inv_perm,
+                expert_first_token_offset=expert_offsets,
+            )
 
 
 class BatchedHummingGroupedExperts(HummingExpertsBase):

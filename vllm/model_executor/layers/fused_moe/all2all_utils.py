@@ -284,20 +284,57 @@ def maybe_make_prepare_finalize(
     elif moe.use_deepep_v2_kernels:
         assert moe.dp_size == all2all_manager.dp_world_size
 
-        use_fp8_dispatch = (
+        vllm_config = get_current_vllm_config()
+        pcp_hybrid = vllm_config.is_dsv41_full_prefill_pcp_mooncake
+        rows = moe.max_num_tokens
+        if pcp_hybrid:
+            from vllm.v1.worker.gpu.pcp_manager import pcp_rank_token_upper_bound
+
+            spec = vllm_config.speculative_config
+            assert spec is not None
+            rows = pcp_rank_token_upper_bound(
+                rows,
+                vllm_config.scheduler_config.max_num_seqs,
+                moe.pcp_size,
+                vllm_config.parallel_config.decode_context_parallel_size,
+                1 + spec.num_speculative_tokens,
+            )
+        packed_mx = pcp_hybrid and getattr(quant_config, "pre_dispatch_mx", False)
+        use_fp8_dispatch = packed_mx or (
             quant_config is not None
             and quant_config.quant_dtype == current_platform.fp8_dtype()
             and quant_config.is_block_quantized
         )
         all_to_all_args = dict(
-            num_max_tokens_per_rank=moe.max_num_tokens,
+            num_max_tokens_per_rank=rows,
             hidden=moe.hidden_dim,
             num_topk=moe.experts_per_token,
             num_experts=moe.num_experts,
             use_fp8_dispatch=use_fp8_dispatch,
         )
+        if pcp_hybrid:
+            if not packed_mx or moe.experts_per_token != 6:
+                raise ValueError(
+                    "TK300 PCP Hybrid requires packed Humming MX routed MoE"
+                )
+            all_to_all_args["num_allocated_qps"] = 8
+            # Hybrid uses PCIe within each PIX domain. DeepEP
+            # cannot discover this link or the four CX8 ports.
+            all_to_all_args["sm_estimate_bandwidth"] = dict(
+                rdma_gbs=50.0, nvlink_gbs=47.3
+            )
         handle = all2all_manager.get_handle(all_to_all_args)
-        vllm_config = get_current_vllm_config()
+        if pcp_hybrid:
+            domains = tuple(handle.get_logical_domain_size())
+            if domains != (2, 4):
+                raise RuntimeError(f"Expected TK300 Hybrid (2, 4), got {domains}")
+            logger.info_once(
+                "PCP Hybrid MR1: rows=%d buffer_bytes=%d domains=%s qps=%d",
+                rows,
+                handle.num_bytes,
+                domains,
+                handle.num_allocated_qps,
+            )
         use_cudagraph = not vllm_config.model_config.enforce_eager
 
         prepare_finalize = DeepEPV2PrepareAndFinalize(
@@ -310,6 +347,8 @@ def maybe_make_prepare_finalize(
             use_fp8_dispatch=use_fp8_dispatch,
             use_cudagraph=use_cudagraph,
             sp_size=moe.moe_parallel_config.sp_size,
+            pcp_hybrid=pcp_hybrid,
+            pcp_dispatch_sms=all2all_manager.max_sms_used() if pcp_hybrid else None,
         )
 
     elif moe.use_moonep_kernels:

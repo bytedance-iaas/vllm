@@ -231,6 +231,12 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
         "nvfp4_ds_mla",
     ]
 
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        if kv_cache_dtype == "nvfp4_ds_mla":
+            return current_platform.is_device_capability_family(120)
+        return super().supports_kv_cache_dtype(kv_cache_dtype)
+
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         return [128]
@@ -741,6 +747,7 @@ def _get_sm120_decode_topk(
     kv_source: int,
     *,
     is_index_source: bool,
+    block_span: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert swa.is_valid_token is not None and swa.token_to_req_indices is not None
     num_tokens = swa.num_decode_tokens
@@ -756,6 +763,7 @@ def _get_sm120_decode_topk(
         index_source,
         kv_source,
         compress_ratio,
+        block_span or 0,
         id(local_topk),
         id(compressed),
         swa.num_decodes,
@@ -773,6 +781,7 @@ def _get_sm120_decode_topk(
             compressed.block_size // compress_ratio,
             swa.is_valid_token[:num_tokens],
             unmasked_lens_out=unmasked_lens,
+            block_span=block_span,
         )
         cache[key] = _SM120DecodeTopk(indices, unmasked_lens, {swa_group: lens})
         return indices, lens
@@ -782,6 +791,27 @@ def _get_sm120_decode_topk(
             swa.is_valid_token[:num_tokens], table.unmasked_lens, 0
         )
     return table.indices, table.lens_by_swa[swa_group]
+
+
+def _sm120_inline_swa_rows(
+    metadata: "DeepseekSparseSWAMetadata",
+    cache: torch.Tensor,
+    indices: torch.Tensor,
+    lens: torch.Tensor,
+    phase: str,
+) -> torch.Tensor:
+    block_size = metadata.block_size
+    block_span = _packed_block_span(cache)
+    if block_span == block_size:
+        return indices
+    key = f"dsv41_inline_swa_{phase}_{block_span}"
+    cached = metadata.flashinfer_sparse_index_cache.get(key)
+    if cached is not None:
+        return cached[0]
+    blocks = torch.div(indices, block_size, rounding_mode="floor")
+    rows = torch.where(indices >= 0, indices + blocks * (block_span - block_size), -1)
+    metadata.flashinfer_sparse_index_cache[key] = (rows, lens)
+    return rows
 
 
 class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
@@ -812,11 +842,19 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
 
     def __init__(self, vllm_config: VllmConfig, *args, **kwargs) -> None:
         super().__init__(vllm_config, *args, **kwargs)
-        from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120_config
+        from vllm.utils.flashinfer import (
+            has_flashinfer_sparse_mla_dsv41_inline,
+            has_flashinfer_sparse_mla_sm120_config,
+        )
 
         transfer = vllm_config.kv_transfer_config
         self.use_nvfp4_cake = self.kv_cache_dtype == "nvfp4_ds_mla" and (
             transfer is None or transfer.is_kv_consumer or not transfer.is_kv_producer
+        )
+        self.use_inline_nvfp4_prefill = (
+            self.kv_mxfp8
+            and not self.use_nvfp4_cake
+            and has_flashinfer_sparse_mla_dsv41_inline()
         )
 
         required_topk = _required_sm120_sparse_topk(vllm_config, self.window_size)
@@ -1063,6 +1101,10 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 )
             assert self.index_source_layer_id is not None
             assert self.kv_source_layer_id is not None
+            block_span = None
+            if self.use_inline_nvfp4_prefill:
+                assert kv_cache is not None
+                block_span = _packed_block_span(kv_cache)
             global_indices, extra_sparse_lengths = _get_sm120_decode_topk(
                 self.topk_indices_buffer,
                 swa_metadata,
@@ -1071,6 +1113,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 self.index_source_layer_id,
                 self.kv_source_layer_id,
                 is_index_source=self.is_index_source,
+                block_span=block_span,
             )
             extra_sparse_indices = global_indices.view(num_decode_tokens, 1, -1)
 
@@ -1095,7 +1138,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 self.scale,
             )
             return
-        if self.kv_cache_dtype == "nvfp4_ds_mla":
+        if self.kv_cache_dtype == "nvfp4_ds_mla" and not self.use_inline_nvfp4_prefill:
             self._forward_nvfp4(
                 q,
                 self.swa_cache_layer.kv_cache,
@@ -1113,6 +1156,10 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             raise RuntimeError(
                 "Compressed sparse MLA decode requires compressed sparse indices."
             )
+        if self.kv_mxfp8:
+            swa_indices = _sm120_inline_swa_rows(
+                swa_metadata, swa_cache, swa_indices, swa_lens, "decode"
+            )
         flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
             query=q,
             swa_kv_cache=swa_cache,
@@ -1126,6 +1173,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             swa_topk_lens=swa_lens,
             extra_sparse_indices=extra_sparse_indices,
             extra_sparse_topk_lens=extra_sparse_lengths,
+            kv_cache_format=self._sm120_cache_format(extra_cache is not None),
         )
 
     def _forward_prefill(
@@ -1173,6 +1221,10 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 num_decode_tokens, num_decode_tokens + num_prefill_tokens
             )
             block_size = attn_metadata.block_size // self.compress_ratio
+            block_span = None
+            if self.use_inline_nvfp4_prefill:
+                assert compressed_k_cache is not None
+                block_span = _packed_block_span(compressed_k_cache)
             extra_sparse_indices, extra_sparse_lengths = (
                 compute_global_topk_indices_and_lens(
                     local_topk_indices,
@@ -1180,11 +1232,13 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                     attn_metadata.block_table,
                     block_size,
                     swa_metadata.is_valid_token[prefill_token_slice],
+                    block_span=block_span,
                 )
             )
 
         assert swa_metadata.prefill_swa_indices is not None
         assert swa_metadata.prefill_swa_lens is not None
+        prefill_swa_indices = swa_metadata.prefill_swa_indices
 
         q = self._prepare_query(q, output)
         if self.use_nvfp4_cake and compressed_k_cache is not None:
@@ -1203,7 +1257,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 self.scale,
             )
             return
-        if self.kv_cache_dtype == "nvfp4_ds_mla":
+        if self.kv_cache_dtype == "nvfp4_ds_mla" and not self.use_inline_nvfp4_prefill:
             self._forward_nvfp4(
                 q,
                 swa_k_cache,
@@ -1216,6 +1270,14 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             )
             return
         swa_kv_paged = self._as_sparse_cache(swa_k_cache)
+        if self.kv_mxfp8:
+            prefill_swa_indices = _sm120_inline_swa_rows(
+                swa_metadata,
+                swa_kv_paged,
+                prefill_swa_indices,
+                swa_metadata.prefill_swa_lens,
+                "prefill",
+            )
         if swa_only:
             extra_kv_paged = None
         else:
@@ -1250,7 +1312,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             )
 
             q_chunk = q[query_start:query_end]
-            swa_indices_chunk = swa_metadata.prefill_swa_indices[query_start:query_end]
+            swa_indices_chunk = prefill_swa_indices[query_start:query_end]
             swa_lens_chunk = swa_metadata.prefill_swa_lens[query_start:query_end]
             if extra_kv_paged is not None and extra_sparse_indices_chunk is None:
                 raise RuntimeError(
@@ -1269,4 +1331,12 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 swa_topk_lens=swa_lens_chunk,
                 extra_sparse_indices=extra_sparse_indices_chunk,
                 extra_sparse_topk_lens=extra_sparse_lengths_chunk,
+                kv_cache_format=self._sm120_cache_format(extra_kv_paged is not None),
             )
+
+    def _sm120_cache_format(self, has_compressed_cache: bool) -> str:
+        if not self.kv_mxfp8:
+            return "fp8"
+        if has_compressed_cache and self.kv_cache_dtype == "nvfp4_ds_mla":
+            return "fp8_dsv41_inline_fp4_ca"
+        return "fp8_dsv41_inline"

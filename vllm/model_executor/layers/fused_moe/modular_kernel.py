@@ -107,6 +107,8 @@ class ExpertTokensMetadata:
     # local->global expert-id offset, set when globalization is deferred to the
     # experts' fused align kernel.
     rank_expert_offset: int | None = None
+    # GPU offsets with an initial zero for already grouped, unpadded rows.
+    expanded_expert_offsets: torch.Tensor | None = None
 
     @staticmethod
     def make_from_list(

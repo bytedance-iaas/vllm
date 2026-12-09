@@ -96,11 +96,20 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
                 "aiter with VLLM_ROCM_USE_AITER=1."
             )
         return True
+    if use_fp4 and current_platform.is_device_capability_family(120):
+        model = vllm_config.model_config
+        if (
+            model is not None
+            and model.hf_config.model_type == "deepseek_v41"
+            and vllm_config.cache_config.cache_dtype == "nvfp4_ds_mla"
+            and not vllm_config.attention_config.indexer_sparse_logits
+        ):
+            return True
     if use_fp4 and not current_platform.is_device_capability_family(100):
         raise ValueError(
             "indexer_kv_dtype='mxfp4' requires Blackwell datacenter GPUs "
-            "(sm_10x, e.g. B200/GB200); sm_120 (consumer Blackwell) and "
-            "earlier architectures are not supported."
+            "(sm_10x, e.g. B200/GB200) or the DeepSeek V4.1 SM120 inline "
+            "NVFP4 profile with dense Indexer logits."
         )
     return use_fp4
 
@@ -485,6 +494,11 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     max_local_total_seq_lens: int = 0
 
     pcp_deinterleave_idx: torch.Tensor | None = None
+    # Single-request ragged metadata for FlashInfer's fused SM120 prefill
+    # indexer. Multi-request chunks keep using the existing DeepGEMM + top-k
+    # path until their query segments can be represented without extra copies.
+    flashinfer_cu_seqlens_q: torch.Tensor | None = None
+    flashinfer_q_causal_offsets: torch.Tensor | None = None
 
 
 class BuildPrefillChunkMetadataKernel(
@@ -1052,6 +1066,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             else 0
         )
         self.indexer_uses_fp4 = dsa_indexer_uses_fp4(self.vllm_config)
+        self.use_ragged_for_paged_rows = (
+            self.indexer_uses_fp4
+            and current_platform.is_device_capability_family(120)
+            and self.vllm_config.is_dsv41_full_prefill_mooncake
+            and not self.use_pcp
+            and self.kv_cache_spec.num_states not in get_paged_mqa_page_sizes()
+        )
 
         next_n = self.num_speculative_tokens + 1
         self.decode_threshold = next_n
@@ -1505,14 +1526,26 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 decode=None,
             )
 
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(
-                common_attn_metadata,
-                decode_threshold=self.decode_threshold,
-                require_uniform=not (self.use_flattening or self.supports_varlen),
-                treat_short_extends_as_decodes=not self.use_pcp,
+        if self.use_ragged_for_paged_rows:
+            # SM120 paged logits cannot score 128-state MXFP4 pages. Splitting
+            # a view would address the wrong scales: values and scales occupy
+            # separate regions of each physical page. The ragged scorer uses
+            # the ordinary gather from the original page layout.
+            logger.info_once(
+                "Using ragged MXFP4 indexer for %d-state SM120 Prefill pages",
+                self.kv_cache_spec.num_states,
             )
-        )
+            num_decodes, num_prefills = 0, num_reqs
+            num_decode_tokens, num_prefill_tokens = 0, num_tokens
+        else:
+            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+                split_decodes_and_prefills(
+                    common_attn_metadata,
+                    decode_threshold=self.decode_threshold,
+                    require_uniform=not (self.use_flattening or self.supports_varlen),
+                    treat_short_extends_as_decodes=not self.use_pcp,
+                )
+            )
 
         assert num_decodes + num_prefills == num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
@@ -1979,6 +2012,32 @@ def build_prefill_chunk_metadata(
 
     pcp_deinterleave_idx = pcp_plan.deinterleave_idx if pcp_plan is not None else None
 
+    flashinfer_cu_seqlens_q = None
+    flashinfer_q_causal_offsets = None
+    if num_reqs == 1 and dcp_world_size == 1:
+        flashinfer_cu_seqlens_q = torch.tensor(
+            [0, output_query_len], dtype=torch.int32, device=device
+        )
+        # FlashInfer defines visibility as
+        # floor((q_causal_offset + row + 1) / compress_ratio). The existing
+        # row-bound kernel uses the same expression with start_pos + qs_start.
+        flashinfer_q_causal_offsets = uncompressed_seq_lens[
+            start_idx : start_idx + 1
+        ].to(torch.int64)
+        flashinfer_q_causal_offsets.sub_(total_query_len - qs_start)
+    elif (
+        num_reqs > 1
+        and dcp_world_size == 1
+        and qs_start == 0
+        and qs_stop == total_query_len
+    ):
+        # The request chunker emits whole requests when it can fit more than
+        # one. Keep the original per-request query starts and causal lengths.
+        flashinfer_cu_seqlens_q = query_start_loc.to(torch.int32)
+        flashinfer_q_causal_offsets = uncompressed_seq_lens[start_idx:end_idx].to(
+            torch.int64
+        ) - torch.diff(query_start_loc)
+
     token_start = query_start_loc_cpu[start_idx].item()
     if query_slice is not None:
         token_end = token_start + qs_stop
@@ -2003,6 +2062,8 @@ def build_prefill_chunk_metadata(
         local_cu_seq_lens=local_cu_seq_lens,
         local_total_seq_lens=local_total_seq_lens,
         max_local_total_seq_lens=max_local_total_seq_lens,
+        flashinfer_cu_seqlens_q=flashinfer_cu_seqlens_q,
+        flashinfer_q_causal_offsets=flashinfer_q_causal_offsets,
     )
 
 

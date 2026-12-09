@@ -1,7 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
+from contextvars import copy_context
+from functools import partial
+from time import perf_counter
+
 from vllm.config import VllmConfig
+from vllm.inputs import TextPrompt, TokensPrompt
+from vllm.logger import init_logger
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
@@ -14,7 +21,14 @@ from vllm.utils.async_utils import make_async
 from .base import BaseRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
-from .params import ChatParams
+from .params import ChatParams, TokenizeParams
+from .prefix_token_cache import (
+    LOG_PREFIX_TOKEN_CACHE_TIMING,
+    PREFIX_TOKEN_CACHE_ENABLED,
+    PrefixCacheText,
+)
+
+logger = init_logger(__name__)
 
 _FIM_BEGIN = "<｜fim▁begin｜>"
 _FIM_HOLE = "<｜fim▁hole｜>"
@@ -99,6 +113,67 @@ class DeepseekV4Renderer(BaseRenderer[DeepseekV4Tokenizer]):
 
 
 class DeepseekV41Renderer(DeepseekV4Renderer):
+    def __init__(self, config, tokenizer):
+        super().__init__(config, tokenizer)
+        if PREFIX_TOKEN_CACHE_ENABLED or LOG_PREFIX_TOKEN_CACHE_TIMING:
+            self._apply_chat_template_async = self._submit_chat_template
+
+    def _submit_chat_template(self, **kwargs):
+        queued = perf_counter()
+
+        def apply():
+            if LOG_PREFIX_TOKEN_CACHE_TIMING:
+                logger.info(
+                    "DSV41 render executor wait_ms=%.3f",
+                    (perf_counter() - queued) * 1_000,
+                )
+            return self._apply_chat_template(**kwargs)
+
+        run = partial(copy_context().run, apply)
+        return asyncio.get_running_loop().run_in_executor(self._executor, run)
+
+    def _tokenize_prompt(
+        self, prompt: TextPrompt, params: TokenizeParams
+    ) -> TokensPrompt:
+        started = perf_counter()
+        tagged = prompt["prompt"]
+        ids = None
+        if isinstance(tagged, PrefixCacheText):
+            text = prompt["prompt"] = str(tagged)
+            if (
+                not params.add_special_tokens
+                and params.truncate_prompt_tokens is None
+                and not params.return_token_offsets
+                and not params.do_lower_case
+                and not prompt.get("multi_modal_data")
+                and not prompt.get("multi_modal_uuids")
+                and (
+                    params.max_input_tokens is None
+                    or len(text) <= params.max_input_tokens
+                )
+                and tagged.cache.applies(text)
+            ):
+                ids = tagged.cache.encode(text, tagged.scope)
+                if (
+                    params.max_input_tokens is not None
+                    and len(ids) > params.max_input_tokens
+                ):
+                    ids = None
+        result = (
+            self._build_tokens_prompt(ids, prompt)
+            if ids is not None
+            else super()._tokenize_prompt(prompt, params)
+        )
+        if LOG_PREFIX_TOKEN_CACHE_TIMING:
+            logger.info(
+                "DSV41 tokenize chars=%d tokens=%d cache_path=%s tokenize_ms=%.3f",
+                len(prompt["prompt"]),
+                len(result["prompt_token_ids"]),
+                ids is not None,
+                (perf_counter() - started) * 1_000,
+            )
+        return result
+
     def _apply_chat_template(self, *args, **kwargs):
         image_order: list[int] = []
         kwargs["image_order"] = image_order

@@ -80,6 +80,8 @@ def _make_runner(**overrides: Any) -> Any:
         compilation_config=runner.compilation_config,
         load_config=runner.load_config,
         model_config=runner.model_config,
+        is_dsv41_encoder_only_prefill=False,
+        is_dsv41_encoder_only_prefill_benchmark=False,
     )
     runner.lora_config = None
     runner.use_aux_hidden_state_outputs = False

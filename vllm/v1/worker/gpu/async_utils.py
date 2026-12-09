@@ -149,6 +149,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.pending_aux_output = pending_aux_output
         # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
         self.copy_event = torch.cuda.Event(blocking=True)
+        self.compute_completion_event: torch.cuda.Event | None = None
         self._has_fault: torch.Tensor | None = None
 
         with stream(copy_stream, main_stream):
@@ -187,8 +188,21 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 self._has_fault = has_fault.to("cpu", non_blocking=True)
             self.copy_event.record(copy_stream)
 
+    def fence_gpu_step(self, compute_stream: torch.cuda.Stream) -> None:
+        """Keep publication behind GPU work, extending only before return.
+
+        A post-step controller may enqueue more work after the runner records
+        the event. Re-record the same event before exposing this output to its
+        consumer so that those writes are part of the publication boundary.
+        """
+        if self.compute_completion_event is None:
+            self.compute_completion_event = torch.cuda.Event(blocking=True)
+        self.compute_completion_event.record(compute_stream)
+
     def get_output(self) -> ModelRunnerOutput:
         self.copy_event.synchronize()
+        if self.compute_completion_event is not None:
+            self.compute_completion_event.synchronize()
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.

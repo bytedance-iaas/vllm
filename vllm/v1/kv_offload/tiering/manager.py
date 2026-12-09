@@ -111,6 +111,13 @@ class JobMetadata(NamedTuple):
     tier_idx: int
 
 
+class _DeferredRelease(NamedTuple):
+    event: threading.Event
+    tier_idx: int
+    chunk_ids: list[int]
+    deferred_at: float
+
+
 class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     """CPUOffloadingManager with a primary/secondary transfer interface.
 
@@ -144,6 +151,9 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         self.complete_read = self.complete_load
         self.prepare_write = self.prepare_store
         self.complete_write = self.complete_store
+        # Chunks of failed writes the writer may still be filling; their
+        # release to the free pool is deferred until release_deferred_write().
+        self._deferred_release_chunk_ids: set[int] = set()
 
         self._kv_memoryview = mmap_region.create_kv_memoryview()
 
@@ -156,6 +166,54 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         request accesses, so they must not alter request-scoped recency.
         """
         return self._prepare_load(keys, req_context, record_access=False)
+
+    def defer_write_release(self, keys: Collection[OffloadKey]) -> list[int]:
+        """Fail pending writes like ``complete_write(False)``, deferring the release.
+
+        The keys leave the cache (lookups miss and a later store allocates a
+        fresh chunk), while the chunks stay counted as write-pending and out
+        of the free pool. Returns the deferred chunk ids, to be passed to
+        ``release_deferred_write`` once the writer can no longer touch them.
+        """
+        chunk_ids: list[int] = []
+        for key in keys:
+            chunk = self._policy.get(key)
+            # Every key must still be pending, or a chunk the tier may still
+            # write to would go unheld.
+            assert chunk is not None and not chunk.is_ready, (
+                f"defer_write_release: key {key!r} is not a pending write"
+            )
+            self._policy.remove(key)
+            self._deferred_release_chunk_ids.add(chunk.chunk_id)
+            chunk_ids.append(chunk.chunk_id)
+        if chunk_ids and self.events is not None:
+            self.events.append(
+                OffloadingEvent(
+                    keys=list(keys),
+                    medium=self.medium,
+                    removed=True,
+                    metadata_only=True,
+                )
+            )
+        return chunk_ids
+
+    def release_deferred_write(self, chunk_ids: Iterable[int]) -> None:
+        """Complete a deferred release: return the chunks to the free pool."""
+        for chunk_id in chunk_ids:
+            self._deferred_release_chunk_ids.remove(chunk_id)
+            self._num_write_pending_chunks -= 1
+            self._free_list.append(chunk_id)
+
+    @property
+    def num_deferred_release_chunks(self) -> int:
+        return len(self._deferred_release_chunk_ids)
+
+    @override
+    def reset_cache(self) -> None:
+        assert not self._deferred_release_chunk_ids, (
+            "reset_cache with deferred-release chunks: a tier may still write to them"
+        )
+        super().reset_cache()
 
     def get_kv_memoryview(self) -> memoryview:
         """Return the memoryview over the primary tier's KV cache buffer.
@@ -250,6 +308,10 @@ class TieringOffloadingManager(OffloadingManager):
         #   True:  secondary → primary (promotion)
         #   False: primary → secondary (cascade)
         self._jobs: dict[JobId, JobMetadata] = {}
+        # Finished promotions whose failed chunks await release until the tier
+        # sets their JobResult.deferred_release event.
+        self._deferred_releases: dict[JobId, _DeferredRelease] = {}
+        self._background_stats_pending = False
         # Set by reset_cache() until on_reset_flushed(); see lookup().
         self._promotions_held = False
         primary_view = self.primary_tier.get_kv_memoryview()
@@ -401,11 +463,9 @@ class TieringOffloadingManager(OffloadingManager):
         counterpart has asked for -- the same two steps on_schedule_end() runs,
         narrowed to the tiers that opted in.
 
-        Excludes _flush_pending_promotions() and _flush_pending_cascades() by
-        design: both are per-step batching points, and running them here would
-        fragment batches the scheduler thread accumulated during schedule(). A
-        promotion that a lookup() from this path initiates therefore waits for
-        the next on_schedule_end() to be submitted.
+        Confirmed prefixes from a tier's background existence probe can be
+        promoted here while the GPU runs. Submit only these new batches. The
+        scheduler retains its normal batch flush for other lookups and stores.
 
         The caller must hold self.lock for the whole call. serve_external_requests()
         relies on that: it establishes lookup() HITs and then pins them, and the
@@ -419,13 +479,48 @@ class TieringOffloadingManager(OffloadingManager):
         for its duration and then puts it back untouched.
         """
         gate = self._processed_jobs_this_step
+        pending_before = (len(self._jobs), len(self._deferred_releases))
         self._processed_jobs_this_step = True
         try:
             self._process_finished_jobs(self._polled_tiers)
-            for tier in self._polled_tiers:
+            for tier_idx, tier in enumerate(self.secondary_tiers):
+                if tier not in self._polled_tiers:
+                    continue
+                self._promote_ready_lookups(tier_idx, tier)
                 tier.serve_external_requests(self._tier_parents[tier])
         finally:
             self._processed_jobs_this_step = gate
+            if pending_before != (len(self._jobs), len(self._deferred_releases)):
+                # Keep one scheduler step available to publish terminal
+                # counters and gauges if this poll completed the last work.
+                self._background_stats_pending = True
+
+    def _promote_ready_lookups(self, tier_idx: int, tier: SecondaryTierManager) -> None:
+        pending = self._pending_load_submissions.get(tier_idx, {})
+        for context, keys in tier.take_ready_promotions(len(pending)):
+            if (
+                self._promotions_held
+                or context.request_finished
+                or not context.load_tier_filter.allows(tier.medium, tier.locality)
+            ):
+                continue
+            if context.req_id in pending or not tier.can_stage_promotion(len(pending)):
+                continue
+            for key in keys:
+                hit = self.primary_tier.lookup(key, context)
+                if hit is LookupResult.HIT:
+                    continue
+                if hit is LookupResult.HIT_PENDING or not self._initiate_promotion(
+                    tier_idx, key, context
+                ):
+                    break
+            if entry := self._pending_load_submissions.get(tier_idx, {}).pop(
+                context.req_id, None
+            ):
+                self._submit_promotion(tier_idx, tier, entry)
+                logger.info_once(
+                    "Promoting %s lookups between engine steps", tier.tier_type
+                )
 
     @property
     def _transfer_jobs(self) -> dict[JobId, JobMetadata]:
@@ -491,7 +586,18 @@ class TieringOffloadingManager(OffloadingManager):
                 transfer_job.req_context,
                 True,
             )
-        if failed_keys:
+        if not failed_keys:
+            assert completed_job.deferred_release is None
+        elif completed_job.deferred_release is not None:
+            chunk_ids = self.primary_tier.defer_write_release(failed_keys)
+            self._deferred_releases[completed_job.job_id] = _DeferredRelease(
+                event=completed_job.deferred_release,
+                tier_idx=job_metadata.tier_idx,
+                chunk_ids=chunk_ids,
+                deferred_at=time.monotonic(),
+            )
+            self._metrics.on_release_deferred(job_metadata.tier_idx, len(chunk_ids))
+        else:
             self.primary_tier.complete_write(
                 failed_keys,
                 transfer_job.req_context,
@@ -534,6 +640,9 @@ class TieringOffloadingManager(OffloadingManager):
                     f" but belongs to tier #{job_metadata.tier_idx}"
                 )
                 transfer_job = job_metadata.transfer_job
+                assert (
+                    transfer_job.is_promotion or completed_job.deferred_release is None
+                )
                 self._metrics.on_job_finished(job_metadata, completed_job)
 
                 if transfer_job.is_promotion:
@@ -547,14 +656,43 @@ class TieringOffloadingManager(OffloadingManager):
                         transfer_job.keys, transfer_job.req_context
                     )
                     self._update_backpressure(tier, job_metadata, completed_job)
+            if self._deferred_releases:
+                self._complete_deferred_releases(i)
 
-    def _should_store_to_tier(
-        self, tier: SecondaryTierManager, num_blocks: int
-    ) -> bool:
+    def _complete_deferred_releases(self, tier_idx: int) -> None:
+        released = [
+            job_id
+            for job_id, deferred in self._deferred_releases.items()
+            if deferred.tier_idx == tier_idx and deferred.event.is_set()
+        ]
+        now = time.monotonic()
+        for job_id in released:
+            deferred = self._deferred_releases.pop(job_id)
+            self.primary_tier.release_deferred_write(deferred.chunk_ids)
+            self._metrics.on_deferred_release_done(
+                tier_idx, len(deferred.chunk_ids), now - deferred.deferred_at
+            )
+
+    def _select_cascade_keys(
+        self,
+        tier: SecondaryTierManager,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+    ) -> Collection[OffloadKey]:
+        if not tier.should_cascade(req_context):
+            return ()
+        selected = tier.select_cascade_keys(
+            keys,
+            lambda key: self.primary_tier.lookup(key, req_context) is LookupResult.HIT,
+        )
         detector = tier.bp_detector
-        if detector is None:
-            return True
-        return detector.should_store(num_blocks)
+        if (
+            selected
+            and detector is not None
+            and not detector.should_store(len(selected))
+        ):
+            return ()
+        return selected
 
     def _update_backpressure(
         self,
@@ -650,18 +788,6 @@ class TieringOffloadingManager(OffloadingManager):
             start_time = time.monotonic()
             result = tier.lookup(key, req_context)
             lookup_duration = time.monotonic() - start_time
-            if result is LookupResult.HIT:
-                self._metrics.on_lookup(
-                    req_context,
-                    key,
-                    labelvalues,
-                    result,
-                    lookup_duration,
-                )
-                promoted = self._initiate_promotion(i, key, req_context)
-                return LookupResult.MISS if not promoted else LookupResult.HIT_PENDING
-            if result is LookupResult.RETRY:
-                any_retry = True
             self._metrics.on_lookup(
                 req_context,
                 key,
@@ -669,6 +795,18 @@ class TieringOffloadingManager(OffloadingManager):
                 result,
                 lookup_duration,
             )
+            if result is LookupResult.HIT:
+                staged = self._pending_load_submissions.get(i, {})
+                if req_context.req_id not in staged and not tier.can_stage_promotion(
+                    len(staged)
+                ):
+                    # Retry the known hit without pinning Host slots while the
+                    # tier is busy. Existing jobs may take more pages.
+                    return LookupResult.RETRY
+                promoted = self._initiate_promotion(i, key, req_context)
+                return LookupResult.MISS if not promoted else LookupResult.HIT_PENDING
+            if result is LookupResult.RETRY:
+                any_retry = True
 
         if any_retry:
             return LookupResult.RETRY
@@ -749,18 +887,23 @@ class TieringOffloadingManager(OffloadingManager):
         for tier_idx, pending_by_ctx in self._pending_load_submissions.items():
             tier = self.secondary_tiers[tier_idx]
             for entry in pending_by_ctx.values():
-                job_id = self._next_job_id()
-                job_metadata = TransferJob(
-                    job_id=job_id,
-                    keys=entry.keys,
-                    chunk_ids=np.array(entry.chunk_ids, dtype=np.int32),
-                    is_promotion=True,
-                    req_context=entry.req_context,
-                )
-                self._register_job(job_metadata, tier_idx)
-                tier.submit_load(job_metadata)
+                self._submit_promotion(tier_idx, tier, entry)
 
         self._pending_load_submissions.clear()
+
+    def _submit_promotion(
+        self, tier_idx: int, tier: SecondaryTierManager, entry: PendingPromotion
+    ) -> None:
+        job_id = self._next_job_id()
+        job_metadata = TransferJob(
+            job_id=job_id,
+            keys=entry.keys,
+            chunk_ids=np.array(entry.chunk_ids, dtype=np.int32),
+            is_promotion=True,
+            req_context=entry.req_context,
+        )
+        self._register_job(job_metadata, tier_idx)
+        tier.submit_load(job_metadata)
 
     @override
     def prepare_load(
@@ -913,10 +1056,12 @@ class TieringOffloadingManager(OffloadingManager):
 
         for tier_idx in request_level_tiers:
             tier = self.secondary_tiers[tier_idx]
-            if not self._should_store_to_tier(tier, len(ready_keys)):
-                continue
-            job_metadata = self.create_store_job(ready_keys, req_context, tier_idx)
-            tier.submit_store(job_metadata)
+            selected = self._select_cascade_keys(tier, ready_keys, req_context)
+            if selected:
+                for batch in tier.cascade_batches(selected):
+                    tier.submit_store(
+                        self.create_store_job(batch, req_context, tier_idx)
+                    )
 
     def _flush_pending_cascades(self) -> None:
         """Retry request-level cascades parked on an in-flight primary write.
@@ -963,16 +1108,17 @@ class TieringOffloadingManager(OffloadingManager):
         self.primary_tier.complete_store(keys, req_context, success)
 
         if success:
-            # Step 2: Cascade to ALL secondary tiers
+            # Step 2: Cascade to eligible secondary tiers
             # For each secondary tier, call primary.prepare_read() to get the
             # LoadStoreSpec AND to increment ref_cnt (protecting chunks from
-            # eviction during the async transfer). One prepare_read() call per
-            # secondary tier.
+            # eviction during the async transfer). One prepare_read() per job.
             for tier_idx, tier in enumerate(self.secondary_tiers):
-                if not self._should_store_to_tier(tier, len(keys)):
-                    continue
-                job_metadata = self.create_store_job(keys, req_context, tier_idx)
-                tier.submit_store(job_metadata)
+                selected = self._select_cascade_keys(tier, keys, req_context)
+                if selected:
+                    for batch in tier.cascade_batches(selected):
+                        tier.submit_store(
+                            self.create_store_job(batch, req_context, tier_idx)
+                        )
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
@@ -1050,6 +1196,7 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> None:
         self.primary_tier.on_request_finished(req_context)
         state = self._req_state[req_context.req_id]
+        req_context.request_finished = True
         state.is_finished = True
         self._maybe_finalize_request(req_context.req_id, exclude_tier_idx)
 
@@ -1119,8 +1266,11 @@ class TieringOffloadingManager(OffloadingManager):
         # In-flight primary<->secondary transfers (pending promotions are
         # translated to transfer jobs in on_schedule_end), plus any work the
         # secondary tiers themselves still have outstanding.
+        # Deferred releases keep the tiers polled until they complete.
         return (
-            bool(self._jobs)
+            self._background_stats_pending
+            or bool(self._jobs)
+            or bool(self._deferred_releases)
             or any(state.pending_cascade_keys for state in self._req_state.values())
             or any(tier.has_pending_work() for tier in self.secondary_tiers)
         )
@@ -1167,6 +1317,9 @@ class TieringOffloadingManager(OffloadingManager):
         # so manager bookkeeping is consistent before the primary reset.
         self._process_finished_jobs()
         assert not self._jobs
+        assert not self._deferred_releases, (
+            "drain_jobs() returned with deferred releases still pending"
+        )
 
         # Deferred promotion submissions reserve primary slots that the
         # reset below invalidates; their submit_load() has not yet been
@@ -1225,6 +1378,7 @@ class TieringOffloadingManager(OffloadingManager):
             else:
                 stats.aggregate(tier_stats)
 
+        self._background_stats_pending = False
         return stats
 
     @override

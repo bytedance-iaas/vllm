@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Abstract interfaces and data types for the secondary tiering layer."""
 
+import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -66,6 +67,8 @@ class TieringOffloadingMetrics:
     BACKPRESSURE_STORES_DROPPED = "vllm:kv_offload_tiering_backpressure_stores_dropped"
     BACKPRESSURE_BLOCKS_DROPPED = "vllm:kv_offload_tiering_backpressure_blocks_dropped"
     PROMOTION_LATENCY = "vllm:kv_offload_tiering_promotion_latency_seconds"
+    DEFERRED_RELEASE_CHUNKS = "vllm:kv_offload_tiering_deferred_release_chunks"
+    DEFERRED_RELEASE_HOLD = "vllm:kv_offload_tiering_deferred_release_hold_seconds"
 
 
 @dataclass
@@ -93,6 +96,16 @@ class JobResult:
     successful_keys: Collection[OffloadKey] | None = None
     transfer_time: float | None = None
     transfer_bytes: int | None = None
+    # Only applicable to failed promotion jobs. Set when the tier's I/O may
+    # still write into the primary chunks of the failed keys: the manager fails
+    # those keys now but defers releasing their chunks to the free pool until
+    # the tier sets the event. The tier may set it from any thread, once its
+    # I/O can no longer touch those chunks; the manager applies the release on
+    # its own polling path.
+    deferred_release: threading.Event | None = None
+    # A policy may skip a promotion before submitting I/O. Skipped jobs must
+    # report success=False so the manager releases their unfilled chunks.
+    promotion_skipped: bool = False
 
 
 class ParentManager(ABC):
@@ -223,6 +236,26 @@ class SecondaryTierManager(ABC):
         """
         pass
 
+    def should_cascade(self, req_context: ReqContext) -> bool:
+        """Apply tier admission policy before budgeting or pinning a store."""
+        return True
+
+    def can_stage_promotion(self, staged_jobs: int) -> bool:
+        """Whether another job can be reserved before the next promotion flush."""
+        return True
+
+    def take_ready_promotions(
+        self, staged_jobs: int
+    ) -> Iterable[tuple[ReqContext, list[OffloadKey]]]:
+        """Return confirmed prefixes to promote during an off-thread poll."""
+        return ()
+
+    def select_cascade_keys(
+        self, ready_keys: Collection[OffloadKey], is_ready: Callable[[OffloadKey], bool]
+    ) -> Collection[OffloadKey]:
+        """Select already-readable primary keys, before they are pinned."""
+        return ready_keys
+
     @abstractmethod
     def submit_store(self, job_metadata: TransferJob) -> None:
         """Submit an async job to store chunks from the primary tier to this
@@ -297,6 +330,12 @@ class SecondaryTierManager(ABC):
         to be called even when no requests are scheduled.
         """
         return False
+
+    def cascade_batches(
+        self, keys: Collection[OffloadKey]
+    ) -> Iterable[Collection[OffloadKey]]:
+        """Partition cascade keys before the manager pins their Host slots."""
+        return (keys,)
 
     def take_events(self) -> Iterable[OffloadingEvent]:
         """Take KV events for storage state owned by this tier."""
@@ -384,6 +423,10 @@ class SecondaryTierManager(ABC):
         would corrupt either the primary memoryview or the secondary backing
         store. Queued (not-yet-started) transfers may be cancelled, but their
         failure result must still appear in `get_finished_jobs()`.
+
+        Likewise, every ``JobResult.deferred_release`` event must be set
+        before this returns, so the tier must bound how long it can defer a
+        release.
         """
         pass
 

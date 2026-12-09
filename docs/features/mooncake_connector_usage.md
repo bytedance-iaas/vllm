@@ -116,6 +116,18 @@ pages, and acknowledges the ranges before the decoder publishes the hit.
 This preserves local prefix-cache hits and respects each group's page size.
 Upgrade both endpoints together when using encoder-only handoff.
 
+## DeepSeek-V4.1 Full-Prefill with PCP
+
+The CUDA Mooncake producer supports the eager MRV2 profile with TP1, PP1,
+PCP8, DP1, DCP1, expert parallelism (`allgather_reducescatter`), bounded replay,
+and fixed-length DSpark (five draft tokens) with synchronous scheduling. Use
+RDMA and leave `dsv41_encoder_only_prefill` disabled. For CPU-offloaded Engram,
+use shared PCP storage on the same host and provision `/dev/shm` accordingly.
+
+The producer sends the replicated cache from PCP rank 0. Its advertised TP/PP
+layout remains TP1/PP1; the reader does not address PCP ranks. The send is held
+until GPU writes to the producer's target and draft KV have completed.
+
 ## Example Scripts/Code
 
 Refer to these example scripts in the vLLM repository:

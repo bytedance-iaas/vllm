@@ -1037,7 +1037,7 @@ class MoriAll2AllManager(All2AllManagerBase):
         return handle
 
 
-class DeepEPV2All2AllManager(All2AllManagerBase):
+class DeepEPV2All2AllManager(AgRsAll2AllManager):
     """All2All communication based on DeepEP v2 ElasticBuffer (unified API).
     Uses NCCL Gin backend with analytical SM calculation.
     """
@@ -1103,7 +1103,16 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
         import deep_ep  # type: ignore[import-not-found]
 
         num_experts = kwargs.pop("num_experts", 256)
+        num_allocated_qps = kwargs.pop("num_allocated_qps", None)
+        sm_estimate_bandwidth = kwargs.pop("sm_estimate_bandwidth", {})
         buffer_kwargs = self._make_all2all_kwargs(**kwargs)
+        if num_allocated_qps is not None:
+            buffer_kwargs["num_allocated_qps"] = num_allocated_qps
+        free_before_gin = (
+            torch.cuda.mem_get_info()[0]
+            if sm_estimate_bandwidth and not self._gin_checked
+            else None
+        )
         if not self._gin_checked:
             self._check_gin_support(buffer_kwargs["group"])
             self._gin_checked = True
@@ -1118,11 +1127,27 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
             if not current_platform.is_device_capability_family(120):
                 raise ValueError("The DeepEP v2 PCIe adapter requires SM120.")
             buffer_cls = DeepEPV2PCIeBuffer
+        free_before_buffer = (
+            torch.cuda.mem_get_info()[0] if free_before_gin is not None else None
+        )
         handle = self.handle_cache.get_or_create(buffer_kwargs, buffer_cls)
+        if free_before_gin is not None and free_before_buffer is not None:
+            free_after_buffer = torch.cuda.mem_get_info()[0]
+            logger.info(
+                "DeepEP Hybrid rank %d startup CUDA free bytes: before GIN %d, "
+                "before ElasticBuffer %d, after ElasticBuffer %d; "
+                "logical buffer bytes %d",
+                self.rank,
+                free_before_gin,
+                free_before_buffer,
+                free_after_buffer,
+                handle.num_bytes,
+            )
         if self._num_sms is None:
             self._num_sms = handle.get_theoretical_num_sms(
                 num_experts=num_experts,
                 num_topk=kwargs["num_topk"],
+                **sm_estimate_bandwidth,
             )
         return handle
 

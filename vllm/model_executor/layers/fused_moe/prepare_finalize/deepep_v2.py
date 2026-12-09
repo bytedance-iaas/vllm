@@ -70,6 +70,36 @@ def _unpack_mxfp8_scale(
     return scale
 
 
+@triton.jit
+def _expanded_global_expert_ids(
+    ends,
+    ids,
+    offsets,
+    rows,
+    expert_offset,
+    num_experts: tl.constexpr,
+    steps: tl.constexpr,
+    block: tl.constexpr,
+):
+    lane = tl.arange(0, block)
+    pid = tl.program_id(0)
+    if pid == 0:
+        tl.store(offsets, 0)
+        bound = tl.load(ends + lane, lane < num_experts, 0)
+        tl.store(offsets + lane + 1, bound, lane < num_experts)
+    row = pid * block + lane
+    lo = tl.full((block,), 0, tl.int32)
+    hi = tl.full((block,), num_experts, tl.int32)
+    for _ in tl.static_range(steps):
+        mid = (lo + hi) // 2
+        end = tl.load(ends + mid, mid < num_experts, rows)
+        right = row >= end
+        lo = tl.where(right, mid + 1, lo)
+        hi = tl.where(right, hi, mid)
+    result = tl.where(lo < num_experts, lo + expert_offset, -1)
+    tl.store(ids + row, result, row < rows)
+
+
 class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     """Prepare/Finalize using DeepEP v2 ElasticBuffer (unified API).
 
@@ -118,6 +148,8 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         use_fp8_dispatch: bool = False,
         use_cudagraph: bool = False,
         sp_size: int = 1,
+        pcp_hybrid: bool = False,
+        pcp_dispatch_sms: int | None = None,
     ):
         super().__init__()
         self.buffer = buffer
@@ -129,6 +161,8 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self.use_fp8_dispatch = use_fp8_dispatch
         self.use_cudagraph = use_cudagraph
         self.sp_size = sp_size
+        self.pcp_hybrid = pcp_hybrid
+        self.pcp_dispatch_sms = pcp_dispatch_sms
 
         # Set by FusedMoEKernelModularImpl when the experts globalize
         # recv_topk_idx themselves, letting the decode path skip the standalone
@@ -215,6 +249,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         a1_scale: torch.Tensor | None,
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool,
+        packed_fp4: bool = False,
     ) -> Callable:
         has_scales = token_scales is not None
 
@@ -225,7 +260,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # Decode: do_expand=False + do_cpu_sync=False (cudagraph-safe)
         # Prefill: do_expand=True + do_cpu_sync=True (memory-efficient)
         do_expand = not self.use_cudagraph
-        do_cpu_sync = not self.use_cudagraph
+        do_cpu_sync = not self.use_cudagraph and not self.pcp_hybrid
 
         # In do_expand=False mode, the recv buffer is the worst case
         # R * num_max_tokens_per_rank. Defaulting to the buffer's init value
@@ -251,6 +286,9 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 n = tokens.shape[0]
             num_max_tokens_per_rank = 1 << max(n - 1, 0).bit_length()
 
+        dispatch_geometry = (
+            {"num_sms": self.pcp_dispatch_sms, "num_qps": 8} if self.pcp_hybrid else {}
+        )
         (
             recv_x,
             recv_topk_idx,
@@ -266,10 +304,13 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             do_expand=do_expand,
             do_cpu_sync=do_cpu_sync,
             async_with_compute_stream=False,
+            **dispatch_geometry,
         )
 
         a2a_idx = dbo_current_ubatch_id()
         self.handles[a2a_idx] = handle
+        if self.pcp_hybrid:
+            assert handle.expert_alignment == 1
 
         return lambda: self._receiver(
             event,
@@ -283,6 +324,10 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             a1_scale,
             quant_config,
             defer_input_quant=defer_input_quant,
+            packed_fp4=packed_fp4,
+            psum_recv_per_expert=(
+                handle.psum_num_recv_tokens_per_expert if self.pcp_hybrid else None
+            ),
         )
 
     def _receiver(
@@ -298,6 +343,8 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         a1_scale: torch.Tensor | None,
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool,
+        packed_fp4: bool,
+        psum_recv_per_expert: torch.Tensor | None,
     ) -> mk.PrepareResultType:
         if event.event is not None:
             event.current_stream_wait()
@@ -306,6 +353,9 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             expert_x, expert_x_scale = recv_x
         else:
             expert_x, expert_x_scale = recv_x, None
+
+        if packed_fp4:
+            expert_x = expert_x.view(torch.uint8)
 
         if recv_expert_num_tokens:
             expert_tokens_meta = mk.ExpertTokensMetadata.make_from_list(
@@ -321,7 +371,33 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             expert_tokens_meta = None
 
         globalize_deferred = False
-        if recv_topk_idx is None:
+        if psum_recv_per_expert is not None:
+            rows = expert_x.size(0)
+            local_experts = psum_recv_per_expert.numel()
+            assert 0 < local_experts <= 128
+            recv_topk_idx = torch.empty(
+                (rows, 1), dtype=torch.int64, device=expert_x.device
+            )
+            offsets = psum_recv_per_expert.new_empty(
+                local_experts + 1, dtype=torch.int64
+            )
+            _expanded_global_expert_ids[(max(1, cdiv(rows, 128)),)](
+                psum_recv_per_expert,
+                recv_topk_idx,
+                offsets,
+                rows,
+                self.rank_expert_offset,
+                local_experts,
+                local_experts.bit_length(),
+                128,
+            )
+            if packed_fp4:
+                expert_tokens_meta = mk.ExpertTokensMetadata(
+                    expert_num_tokens=None,
+                    expert_num_tokens_cpu=None,
+                    expanded_expert_offsets=offsets,
+                )
+        elif recv_topk_idx is None:
             # do_expand=True (prefill mode): build topk_ids from
             # per-expert token counts.
             assert expert_tokens_meta is not None
@@ -429,6 +505,24 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 "apply_router_weight_on_input is only implemented for topk=1"
             )
             a1 = a1 * topk_weights.to(a1.dtype)
+
+        if self.pcp_hybrid:
+            if defer_input_quant or dbo_enabled():
+                raise ValueError("TK300 PCP Hybrid requires eager Humming MX dispatch")
+            packed, scales = quant_config.quantize_mx_for_dispatch(a1)
+            packed_fp4 = packed.dtype == torch.uint8
+            wire = packed.view(torch.float8_e4m3fn) if packed_fp4 else packed
+            return self._do_dispatch(
+                tokens=wire,
+                token_scales=scales,
+                rank_topk_ids=topk_ids,
+                rank_topk_weights=topk_weights,
+                num_experts=num_experts,
+                a1_scale=None,
+                quant_config=quant_config,
+                defer_input_quant=True,
+                packed_fp4=packed_fp4,
+            )
 
         if self._tk300_dispatch_process_input is not None:
             if not defer_input_quant:
@@ -551,12 +645,23 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # DBO drives its own hook/receiver schedule; keep the combine
         # synchronous there (the receiver then only performs the copy).
         combine_async = do_async and not dbo_enabled()
+        combine_geometry = {}
+        if self.pcp_hybrid:
+            assert self.pcp_dispatch_sms is not None
+            channels = handle.channel_linked_list.size(0)
+            combine_sms = next(
+                sms
+                for sms in range(self.pcp_dispatch_sms, channels + 1)
+                if channels % sms == 0 and channels // sms <= 4
+            )
+            combine_geometry = {"num_sms": combine_sms, "num_qps": 8}
         combined_x, _, event = self.buffer.combine(
             x=fused_expert_output,
             handle=handle,
             topk_weights=None,
             async_with_compute_stream=combine_async,
             allocate_on_comm_stream=combine_async,
+            **combine_geometry,
         )
 
         if do_async:

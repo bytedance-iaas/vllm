@@ -14,6 +14,10 @@ from vllm.entrypoints.serve.utils.api_utils import (
     validate_json_request,
 )
 from vllm.logger import init_logger
+from vllm.renderers.prefix_token_cache import (
+    PREFIX_TOKEN_CACHE_ENABLED,
+    prefix_token_cache_principal,
+)
 
 from ..token_in_token_out.protocol import GenerateRequest
 from .serving import ServingRender
@@ -45,8 +49,19 @@ async def render_chat_completion(request: ChatCompletionRequest, raw_request: Re
             "The model does not support Chat Completions Render API"
         )
 
-    result = await handler.render_chat_request(request, raw_request)
-
+    principal = getattr(raw_request.state, "vllm_authenticated_api_key", None)
+    if (
+        PREFIX_TOKEN_CACHE_ENABLED
+        and principal is not None
+        and request.truncate_prompt_tokens is None
+    ):
+        reset = prefix_token_cache_principal.set((principal, request.model))
+        try:
+            result = await handler.render_chat_request(request, raw_request)
+        finally:
+            prefix_token_cache_principal.reset(reset)
+    else:
+        result = await handler.render_chat_request(request, raw_request)
     return create_json_response(result)
 
 
