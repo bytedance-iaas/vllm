@@ -48,6 +48,7 @@ from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_offload.base import LookupResult
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.tiering.eic import EicTierManager
 from vllm.v1.kv_offload.tiering.eic_prefetch import EicPrefetchIntake
@@ -104,6 +105,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler: OffloadingConnectorScheduler | None = None
         self.connector_worker: OffloadingConnectorWorker | None = None
         self._request_prefetcher: KVRequestPrefetcher | None = None
+        self._admission_prefix_tier: EicTierManager | None = None
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = OffloadingConnectorScheduler(
                 spec, vllm_config, kv_cache_config
@@ -120,7 +122,6 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         manager = scheduler.manager
         if (
             not isinstance(manager, TieringOffloadingManager)
-            or not manager.primary_tier.transfer_only
             or len(manager.secondary_tiers) != 1
             or len(scheduler.config.kv_group_configs) != 1
         ):
@@ -133,6 +134,11 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             or group.sliding_window_size_in_chunks is not None
             or not tier.accepts_prefix_advisory(group.group_idx)
         ):
+            return
+
+        if tier.admission_promotion_enabled and not manager.primary_tier.transfer_only:
+            self._admission_prefix_tier = tier
+        if not manager.primary_tier.transfer_only:
             return
 
         def eligible(request: Request) -> bool:
@@ -198,7 +204,39 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
-        self.connector_scheduler.on_new_request(request)
+        state = self.connector_scheduler.on_new_request(request)
+        tier = self._admission_prefix_tier
+        if tier is None:
+            return
+        params = request.kv_transfer_params or {}
+        if (
+            request.resumable
+            or request.skip_reading_prefix_cache
+            or not 131_072 <= request.num_prompt_tokens <= 600_000
+            or "kv_load_tiers" in params
+            or "max_load_tokens" in params
+        ):
+            return
+        (group,) = self.connector_scheduler.config.kv_group_configs
+        first_idx = group.hashes_per_chunk - 1
+        assert self._kv_cache_manager is not None
+        pool = self._kv_cache_manager.block_pool
+        if len(request.block_hashes) <= first_idx or pool.get_cached_block(
+            request.block_hashes[first_idx], [group.group_idx]
+        ) is not None:
+            return
+        state.update_offload_keys()
+        pages = (request.num_prompt_tokens - 1) // group.tokens_per_chunk
+        keys = state.group_states[0].offload_keys[:pages]
+        manager = self.connector_scheduler.manager
+        assert isinstance(manager, TieringOffloadingManager)
+        with manager.lock:
+            if (
+                keys
+                and manager.primary_tier.lookup(keys[0], state.req_context)
+                is LookupResult.MISS
+            ):
+                tier.submit_admission_promotion(state.req_context, keys)
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int

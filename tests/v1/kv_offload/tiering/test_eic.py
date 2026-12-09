@@ -825,6 +825,35 @@ def test_large_read_requires_contiguous_recent_and_economical_progress(
     assert result == (pytest.approx(expected) if expected is not None else None)
 
 
+@pytest.mark.parametrize(
+    ("available", "cancelled", "expected"),
+    [(90, False, 90), (87, False, 0), (90, True, 0)],
+)
+def test_admission_promotion_accepts_only_live_long_verified_prefixes(
+    available: int, cancelled: bool, expected: int
+) -> None:
+    from queue import Queue
+
+    tier = EicTierManager.__new__(EicTierManager)
+    tier.admission_promotion_enabled = True
+    tier._early_promotions = Queue(maxsize=1)
+    probes = []
+    tier.submit_prefix_advisory = probes.append
+    keys = [make_offload_key(bytes([i]) * 32, 4) for i in range(100)]
+    tier.exists = lambda supplied, _: [i < available for i in range(len(supplied))]
+    context = ReqContext(req_id="admission-test")
+    tier.submit_admission_promotion(context, keys)
+    assert len(probes) == 1
+    context.request_finished = cancelled
+    probes[0]()
+    if not expected:
+        assert tier._early_promotions.empty()
+    else:
+        actual_context, promoted = tier._early_promotions.get_nowait()
+        assert actual_context is context
+        assert promoted == keys[:expected]
+
+
 def test_direct_page_accepts_any_single_certified_group() -> None:
     assert _is_certified_direct_page_group({4}, {4})
     assert _is_certified_direct_page_group({8}, {8})

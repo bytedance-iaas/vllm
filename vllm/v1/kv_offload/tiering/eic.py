@@ -248,7 +248,7 @@ class _EicLookup(AsyncLookupManager):
             # The worker owns the probe budget. The resulting hits remain
             # usable when the scheduler observes them after a model step.
             early = (
-                tier._early_promotions is not None
+                tier._foreground_early_enabled
                 and (not tier._early_prompt_limit or length <= tier._early_prompt_limit)
             )
             started_ns = time.monotonic_ns() if transfer_id else 0
@@ -757,12 +757,18 @@ class EicTierManager(SecondaryTierManager):
         self._read_deadlines: dict[str, float] = {}
         early_limit = os.getenv("EIC_EARLY_PROMOTE_MAX_PROMPT_TOKENS")
         self._early_prompt_limit = int(early_limit) if early_limit is not None else 0
-        self._early_promotions: Queue[tuple[ReqContext, list[OffloadKey]]] | None = (
-            Queue(maxsize=max(16, 2 * read_lanes))
-            if direct_pages
+        self._foreground_early_enabled = bool(
+            direct_pages
             and early_limit is not None
             and self._early_prompt_limit >= 0
             and read_lanes
+        )
+        self.admission_promotion_enabled = bool(
+            direct_pages and read_lanes and os.getenv("EIC_ADMISSION_PROMOTION") == "1"
+        )
+        self._early_promotions: Queue[tuple[ReqContext, list[OffloadKey]]] | None = (
+            Queue(maxsize=max(16, 2 * read_lanes))
+            if self._foreground_early_enabled or self.admission_promotion_enabled
             else None
         )
         self._lookup = _EicLookup(self, max_lookup_keys)
@@ -1863,6 +1869,33 @@ class EicTierManager(SecondaryTierManager):
             deadline = time.monotonic() + self._read_timeout_ms / 1000
             self._read_deadlines[req_id] = deadline
         return deadline
+
+    def submit_admission_promotion(
+        self, context: ReqContext, keys: list[OffloadKey]
+    ) -> None:
+        """Place a verified large prefix on the existing background promotion queue."""
+        assert self.admission_promotion_enabled and self._early_promotions is not None
+
+        def verify_prefix() -> None:
+            if context.request_finished:
+                return
+            span = context.stage_span
+            if span is not None:
+                span.mark_first(RequestStage.EIC_LOOKUP_START)
+            hits = self.exists(keys, time.monotonic() + 0.25)
+            if span is not None:
+                span.mark_first(RequestStage.EIC_LOOKUP_DONE)
+            prefix = hits.index(False) if False in hits else len(hits)
+            # An advisory timeout or cold prefix must leave foreground lookup
+            # untouched. The trial is scoped to mostly cached large prompts.
+            if context.request_finished or 100 * prefix < 88 * len(keys):
+                return
+            assert self._early_promotions is not None
+            with suppress(Full):
+                self._early_promotions.put_nowait((context, keys[:prefix]))
+                logger.info_once("EIC admission lookup verified a prefix before scheduling")
+
+        self.submit_prefix_advisory(verify_prefix)
 
     def accepts_prefix_advisory(self, group_id: int) -> bool:
         return (

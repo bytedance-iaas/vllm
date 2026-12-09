@@ -1204,8 +1204,8 @@ class OffloadingConnectorScheduler:
             )
         return True, False
 
-    def on_new_request(self, request: Request) -> None:
-        """Called when a new request is added to the scheduler."""
+    def on_new_request(self, request: Request) -> RequestOffloadState:
+        """Register the request and return its offloading state."""
         req_context = _create_req_context(request)
         with self._manager_locked():
             offloading_context = self.manager.on_new_request(req_context)
@@ -1216,6 +1216,7 @@ class OffloadingConnectorScheduler:
             offloading_context=offloading_context,
         )
         self._req_status[request.request_id] = req_status
+        return req_status
 
     def get_num_new_matched_tokens(
         self,
