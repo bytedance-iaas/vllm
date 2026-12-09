@@ -11,6 +11,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.models.deepseek_v4.common.ops.fused_inv_rope_fp8_quant import (
     fused_inv_rope_fp8_quant,
+    fused_inv_rope_mx_quant,
 )
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import fp8_einsum, get_tma_aligned_size
@@ -58,6 +59,22 @@ def deep_gemm_fp8_o_proj(
     kernel, one ``wo_a`` group per slot with the live groups first, so only
     the padding groups are sliced off.
     """
+    humming_bmm = getattr(wo_a, "_humming_bmm_kernel", None)
+    if humming_bmm is not None and humming_bmm.mx_activation:
+        assert isinstance(o, torch.Tensor)
+        activation, scale = fused_inv_rope_mx_quant(
+            o,
+            positions,
+            cos_sin_cache,
+            n_groups,
+            heads_per_group,
+            nope_dim,
+            rope_dim,
+            fp4=humming_bmm.mx_activation == "mxfp4",
+        )
+        z = humming_bmm.apply_weights(wo_a, activation, input_scale=scale)
+        return wo_b(z.flatten(1))
+
     use_fp8 = wo_a.weight.dtype == torch.float8_e4m3fn
     if isinstance(o, QuantizedActivation):
         assert use_fp8
@@ -93,7 +110,7 @@ def deep_gemm_fp8_o_proj(
             z,
             recipe=einsum_recipe,
         )
-    elif (humming_bmm := getattr(wo_a, "_humming_bmm_kernel", None)) is not None:
+    elif humming_bmm is not None:
         z = humming_bmm.apply_weights(wo_a, o_proj_input)
     else:
         z = torch.empty(
