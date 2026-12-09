@@ -2,7 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import Mock
+
+import torch
+
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
+    MooncakeConnector,
+    MooncakeConnectorMetadata,
+)
 
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pcp_sender import (
     PCPRelayLedger,
@@ -13,6 +22,37 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pcp_sender import (
     WriterUnsettledError,
     resolve_sender_devices,
 )
+
+
+def test_early_publication_consumes_the_preceding_step_writer_fence(monkeypatch):
+    created = []
+
+    def event():
+        result = Mock()
+        created.append(result)
+        return result
+
+    monkeypatch.setattr(torch.cuda, "Event", event)
+    connector = object.__new__(MooncakeConnector)
+    connector.connector_worker = SimpleNamespace(is_sender_worker=True)
+    connector._fence_pcp_saves = True
+    connector._publish_with_previous_fence = True
+    connector._previous_writer_fence = None
+    connector._publish_saves = Mock()
+    connector.bind_connector_metadata(MooncakeConnectorMetadata())
+    connector._publish_saves.assert_not_called()
+    connector.wait_for_save()
+    assert len(created) == 1
+    created[0].record.assert_called_once()
+    connector._publish_saves.assert_called_once_with(created[0])
+    connector._publish_saves.reset_mock()
+
+    connector.bind_connector_metadata(MooncakeConnectorMetadata())
+    connector._publish_saves.assert_called_once_with(created[0])
+    connector.wait_for_save()
+    assert len(created) == 2
+    created[1].record.assert_called_once()
+    connector._publish_saves.assert_called_once_with(created[0])
 
 
 class TestPCPSenderAssignments(TestCase):

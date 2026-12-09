@@ -878,6 +878,23 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         parallel = vllm_config.parallel_config
         self._fence_pcp_saves = vllm_config.is_dsv41_full_prefill_pcp_mooncake
         self._fenced_saves: deque[Future[None]] = deque()
+        self._publish_with_previous_fence = (
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "early_pcp_terminal_publish", False
+            )
+        )
+        if type(self._publish_with_previous_fence) is not bool or (
+            self._publish_with_previous_fence
+            and (
+                not self._fence_pcp_saves
+                or vllm_config.scheduler_config.async_scheduling
+            )
+        ):
+            raise ValueError(
+                "Early terminal publication requires synchronous Full-Prefill PCP"
+            )
+        self._previous_writer_fence: torch.cuda.Event | None = None
+        self._published_before_forward = False
         if parallel.prefill_context_parallel_size > 1 and not (
             self._fence_pcp_saves or self._supports_encoder_only_pcp(vllm_config)
         ):
@@ -1049,9 +1066,33 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         """MooncakeConnector does not save explicitly."""
         pass
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        if not self._publish_with_previous_fence:
+            return
+        self._published_before_forward = False
+        if self._previous_writer_fence is not None:
+            self._publish_saves(self._previous_writer_fence)
+            self._published_before_forward = True
+
     def wait_for_save(self):
         if not self._fence_pcp_saves:
             return
+        worker = self.connector_worker
+        assert worker is not None
+        if not worker.is_sender_worker:
+            return
+        if self._publish_with_previous_fence:
+            # The MRV2 finalize hook follows all joined attention/cache writers
+            # and the DSpark context update. Keep that exact event for the next
+            # step's terminal metadata, which already owns pinned source pages.
+            self._previous_writer_fence = torch.cuda.Event()
+            self._previous_writer_fence.record()
+            if self._published_before_forward:
+                return
+        self._publish_saves(self._previous_writer_fence)
+
+    def _publish_saves(self, writer_fence: torch.cuda.Event | None) -> None:
         worker = self.connector_worker
         assert worker is not None
         if not worker.is_sender_worker:
@@ -1071,10 +1112,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
             and worker.owns_pcp_transfer(metadata, transfer_id)
             for req_id, (transfer_id, block_ids) in metadata.reqs_to_send.items()
         ):
-            # MRV2 reaches this hook after DSpark's context writer is enqueued.
-            # This also orders a metadata-only step after the preceding writes.
-            kv_ready = torch.cuda.Event()
-            kv_ready.record()
+            kv_ready = writer_fence
+            if kv_ready is None:
+                kv_ready = torch.cuda.Event()
+                kv_ready.record()
         self._fenced_saves.append(
             asyncio.run_coroutine_threadsafe(
                 worker.record_send_reqs(metadata, kv_ready), worker.sender_loop
