@@ -194,7 +194,7 @@ def fake_eic_transport(monkeypatch, request):
             InitOption=SimpleNamespace,
             IOBuffers=Buffers,
             MemoryInfo=SimpleNamespace,
-            MemoryType=SimpleNamespace(MEMORY_CUDA=1),
+            MemoryType=SimpleNamespace(MEMORY_DEFAULT=0, MEMORY_CUDA=1),
             StatusCode=status,
             StringVector=list,
             ExistOption=SimpleNamespace,
@@ -215,8 +215,16 @@ def fake_eic_transport(monkeypatch, request):
 
 @pytest.mark.parametrize("timeout_ms", [0, 70])
 def test_pcp_single_batch_read_allows_retry_within_economic_budget(
-    fake_eic_transport, tmp_path, timeout_ms
+    fake_eic_transport, tmp_path, timeout_ms, monkeypatch
 ):
+    sdk = sys.modules["eic"]
+    registrations = []
+
+    def register_memory(self, buffers, info):
+        registrations.append((buffers, info))
+        return True
+
+    monkeypatch.setattr(sdk.Client, "register_memory", register_memory)
     options = {
         "type": "eic",
         "endpoint": "localhost:1",
@@ -248,11 +256,17 @@ def test_pcp_single_batch_read_allows_retry_within_economic_budget(
         ),
         packed_group_byte_ranges=((4, ((0, 8),)),),
         packed_pcp_replicated_groups=(4,),
+        packed_pcp_single_copy_host=True,
     )
     manager = TieringOffloadingSpec(config).get_manager()
     try:
         tier = manager.secondary_tiers[0]
         assert isinstance(tier, EicTierManager)
+        assert registrations
+        for buffers, info in registrations:
+            assert info.type == sdk.MemoryType.MEMORY_DEFAULT
+            assert not hasattr(info, "cuda_id")
+            assert all(address % 4096 == 0 for address, _ in buffers)
         patience, hard = tier._read_budgets_seconds(57, 57 * 128, 57 * 113_920)
         if timeout_ms:
             assert patience == hard == 0.07

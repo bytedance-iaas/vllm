@@ -604,6 +604,15 @@ class EicTierManager(SecondaryTierManager):
                 * _STAGING_ALIGNMENT
             )
 
+        # Single-copy PCP already pins the GPU-facing primary region in the
+        # workers. The SDK pins CPU staging for RDMA during registration.
+        # Avoid acquiring a CUDA context in the scheduler just to pin staging.
+        host_rdma_staging = (
+            self._direct_pages
+            and config.packed_pcp_single_copy_host
+            and config.parallel.pcp_size > 1
+        )
+
         def open_lane() -> _EicLane:
             client = open_client()
             staging_bytes = batch_chunks * self._staging_pitch
@@ -611,7 +620,7 @@ class EicTierManager(SecondaryTierManager):
                 backing = torch.empty(
                     staging_bytes + _STAGING_ALIGNMENT - 1,
                     dtype=torch.uint8,
-                    pin_memory=True,
+                    pin_memory=not host_rdma_staging,
                 )
                 offset = -backing.data_ptr() % _STAGING_ALIGNMENT
                 staging = backing.narrow(0, offset, staging_bytes)
@@ -622,8 +631,11 @@ class EicTierManager(SecondaryTierManager):
             registered = sdk.IOBuffers()
             registered.append(staging.data_ptr(), view.nbytes, True)
             memory_info = sdk.MemoryInfo()
-            memory_info.type = sdk.MemoryType.MEMORY_CUDA
-            memory_info.cuda_id = cuda_id
+            if host_rdma_staging:
+                memory_info.type = sdk.MemoryType.MEMORY_DEFAULT
+            else:
+                memory_info.type = sdk.MemoryType.MEMORY_CUDA
+                memory_info.cuda_id = cuda_id
             if client.storage.register_memory(registered, memory_info) is not True:
                 raise RuntimeError("EIC staging registration failed")
             self._resources.callback(client.storage.unregister_memory, registered)
