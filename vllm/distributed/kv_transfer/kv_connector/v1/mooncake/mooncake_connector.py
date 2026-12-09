@@ -14,6 +14,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import IntEnum
+from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Final
 
@@ -57,6 +58,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pcp_sender import (
     PCPSenderDirectory,
     WriterUnsettledError,
     resolve_sender_devices,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.readback_audit import (
+    MooncakeReadbackAudit,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.stats import (
     MooncakeKVConnectorStats,
@@ -806,6 +810,7 @@ class SendBlockMeta:
     awaiting_gpu_writes: bool = False
     pinned_at: float | None = None
     ready_ns: int = 0
+    verify_after_forward: Future[torch.cuda.Event] | None = None
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -895,6 +900,7 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
             )
         self._previous_writer_fence: torch.cuda.Event | None = None
         self._published_before_forward = False
+        self._verify_after_forward: Future[torch.cuda.Event] | None = None
         if parallel.prefill_context_parallel_size > 1 and not (
             self._fence_pcp_saves or self._supports_encoder_only_pcp(vllm_config)
         ):
@@ -1072,6 +1078,12 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
             return
         self._published_before_forward = False
         if self._previous_writer_fence is not None:
+            if (
+                ENGINE_LEVEL == ObsLevel.L3_CANARY
+                and self.connector_worker is not None
+                and self.connector_worker.is_sender_worker
+            ):
+                self._verify_after_forward = Future()
             self._publish_saves(self._previous_writer_fence)
             self._published_before_forward = True
 
@@ -1088,6 +1100,9 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
             # step's terminal metadata, which already owns pinned source pages.
             self._previous_writer_fence = torch.cuda.Event()
             self._previous_writer_fence.record()
+            if self._verify_after_forward is not None:
+                self._verify_after_forward.set_result(self._previous_writer_fence)
+                self._verify_after_forward = None
             if self._published_before_forward:
                 return
         self._publish_saves(self._previous_writer_fence)
@@ -1118,7 +1133,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
                 kv_ready.record()
         self._fenced_saves.append(
             asyncio.run_coroutine_threadsafe(
-                worker.record_send_reqs(metadata, kv_ready), worker.sender_loop
+                worker.record_send_reqs(
+                    metadata, kv_ready, self._verify_after_forward
+                ),
+                worker.sender_loop,
             )
         )
 
@@ -1545,6 +1563,7 @@ class MooncakeConnectorScheduler:
 
 class MooncakeConnectorWorker:
     _send_stage_ring: MooncakeSendStageRing | None = None
+    _send_audit: MooncakeReadbackAudit | None = None
     """Implementation of Worker side methods."""
 
     def __init__(
@@ -1645,6 +1664,15 @@ class MooncakeConnectorWorker:
         self.is_sender_worker = not self.is_kv_consumer and (
             self.pcp_rank == 0 or self._pcp_devices is not None
         )
+        if (
+            ENGINE_LEVEL == ObsLevel.L3_CANARY
+            and self.is_sender_worker
+            and kv_transfer_config.get_from_extra_config(
+                "early_pcp_terminal_publish", False
+            )
+        ):
+            self._send_audit = MooncakeReadbackAudit(self.engine, self.device_id)
+            self._audits_remaining = 8
         self._pcp_directory = (
             PCPSenderDirectory(
                 engine_id,
@@ -2405,6 +2433,23 @@ class MooncakeConnectorWorker:
 
             if src_ptrs:
                 remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+                send_blocks = self._send_blocks
+                audit = self._send_audit
+                if (
+                    audit is not None
+                    and self._audits_remaining
+                    and len(ok_ready_reqs) == 1
+                    and audit.eligible(lengths)
+                ):
+                    _, send = ok_ready_reqs[0]
+                    if send.verify_after_forward is not None:
+                        self._audits_remaining -= 1
+                        send_blocks = partial(
+                            self._send_blocks_with_audit,
+                            audit,
+                            send,
+                            send.verify_after_forward,
+                        )
                 send_stages = self._send_stage_ring
                 submitted_ns = (
                     time.monotonic_ns()
@@ -2413,7 +2458,7 @@ class MooncakeConnectorWorker:
                 )
                 transfer = self.sender_loop.run_in_executor(
                     self._sender_executor,
-                    self._send_blocks,
+                    send_blocks,
                     remote_session,
                     src_ptrs,
                     dst_ptrs,
@@ -2812,6 +2857,43 @@ class MooncakeConnectorWorker:
         correct CUDA device.  CUDA device selection is thread-local, so
         without this, NVLink transfers fail for TP ranks > 0."""
         current_platform.set_device(self.device_id)
+
+    def _send_blocks_with_audit(
+        self,
+        audit: MooncakeReadbackAudit,
+        send: SendBlockMeta,
+        current_writer: Future[torch.cuda.Event],
+        remote_session: str,
+        src_ptrs: list[int],
+        dst_ptrs: list[int],
+        lengths: list[int],
+    ) -> int:
+        try:
+            status, evidence = audit.run(
+                remote_session,
+                src_ptrs,
+                dst_ptrs,
+                lengths,
+                current_writer,
+                self._send_blocks,
+            )
+        except (OSError, RuntimeError, TimeoutError):
+            logger.exception("Mooncake canary readback failed for %s", send.transfer_id)
+            status, evidence = -1, {}
+        logger.info(
+            "MOONCAKE_READBACK %s",
+            json.dumps(
+                {
+                    "transfer_id": send.transfer_id,
+                    "pcp_rank": self.pcp_rank,
+                    "peer": remote_session,
+                    "success": status == 0,
+                    **evidence,
+                },
+                separators=(",", ":"),
+            ),
+        )
+        return status
 
     def _send_blocks(
         self,
@@ -3480,6 +3562,7 @@ class MooncakeConnectorWorker:
         self,
         metadata: MooncakeConnectorMetadata,
         kv_ready: torch.cuda.Event | None = None,
+        verify_after_forward: Future[torch.cuda.Event] | None = None,
     ) -> None:
         if not self.is_sender_worker:
             return
@@ -3531,6 +3614,7 @@ class MooncakeConnectorWorker:
                     ) != len(group_ids):
                         raise ValueError("Mooncake PCP transfer-group layout mismatch")
                     send_meta.awaiting_gpu_writes = True
+                    send_meta.verify_after_forward = verify_after_forward
                     send_meta.expire_time = float("inf")
                     fenced.append(send_meta)
                 else:

@@ -2,17 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import ctypes
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import Mock
 
+import pytest
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     MooncakeConnector,
     MooncakeConnectorMetadata,
 )
-
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pcp_sender import (
     PCPRelayLedger,
     PCPRelayReply,
@@ -22,9 +25,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pcp_sender import (
     WriterUnsettledError,
     resolve_sender_devices,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.readback_audit import (
+    MooncakeReadbackAudit,
+)
+from vllm.v1.observability.level import ObsLevel
 
 
-def test_early_publication_consumes_the_preceding_step_writer_fence(monkeypatch):
+@pytest.mark.parametrize("canary", [False, True])
+def test_early_publication_consumes_the_preceding_step_writer_fence(monkeypatch, canary):
     created = []
 
     def event():
@@ -33,11 +41,14 @@ def test_early_publication_consumes_the_preceding_step_writer_fence(monkeypatch)
         return result
 
     monkeypatch.setattr(torch.cuda, "Event", event)
+    level = ObsLevel.L3_CANARY if canary else ObsLevel.OFF
+    monkeypatch.setattr(mooncake_connector, "ENGINE_LEVEL", level)
     connector = object.__new__(MooncakeConnector)
     connector.connector_worker = SimpleNamespace(is_sender_worker=True)
     connector._fence_pcp_saves = True
     connector._publish_with_previous_fence = True
     connector._previous_writer_fence = None
+    connector._verify_after_forward = None
     connector._publish_saves = Mock()
     connector.bind_connector_metadata(MooncakeConnectorMetadata())
     connector._publish_saves.assert_not_called()
@@ -49,10 +60,73 @@ def test_early_publication_consumes_the_preceding_step_writer_fence(monkeypatch)
 
     connector.bind_connector_metadata(MooncakeConnectorMetadata())
     connector._publish_saves.assert_called_once_with(created[0])
+    current_writer = connector._verify_after_forward
+    if canary:
+        assert not current_writer.done()
     connector.wait_for_save()
     assert len(created) == 2
     created[1].record.assert_called_once()
     connector._publish_saves.assert_called_once_with(created[0])
+    assert connector._verify_after_forward is None
+    if canary:
+        assert current_writer.result() is created[1]
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_mooncake_canary_reads_actual_destination_and_checks_later_source(overwrite):
+    source = (ctypes.c_ubyte * 4)(1, 2, 3, 4)
+    destination = (ctypes.c_ubyte * 4)()
+    event = Mock()
+    if overwrite:
+        event.synchronize.side_effect = lambda: source.__setitem__(3, 99)
+    current_writer = Future()
+    current_writer.set_result(event)
+
+    def copy_async(dst, src, size, kind, stream):
+        ctypes.memmove(dst, src, size)
+        return (0,)
+
+    def transfer(peer, local, remote, lengths, *, read):
+        assert peer == "owner:1234"
+        for local_ptr, remote_ptr, length in zip(local, remote, lengths, strict=True):
+            dst, src = (local_ptr, remote_ptr) if read else (remote_ptr, local_ptr)
+            ctypes.memmove(dst, src, length)
+        return 0
+
+    audit = object.__new__(MooncakeReadbackAudit)
+    audit._device = 0
+    audit._unsafe_to_unmap = []
+    audit._rt = Mock()
+    audit._rt.cudaError_t.cudaSuccess = 0
+    audit._rt.cudaSetDevice.return_value = (0,)
+    audit._rt.cudaHostRegister.return_value = (0,)
+    audit._rt.cudaHostUnregister.return_value = (0,)
+    audit._rt.cudaStreamCreateWithFlags.return_value = (0, "stream")
+    audit._rt.cudaStreamSynchronize.return_value = (0,)
+    audit._rt.cudaMemcpyAsync.side_effect = copy_async
+    audit._engine = Mock()
+    audit._engine.register_memory.return_value = 0
+    audit._engine.unregister_memory.return_value = 0
+    audit._engine.batch_transfer_sync_read.side_effect = (
+        lambda *args: transfer(*args, read=True)
+    )
+    status, evidence = audit.run(
+        "owner:1234",
+        [ctypes.addressof(source), ctypes.addressof(source) + 2],
+        [ctypes.addressof(destination), ctypes.addressof(destination) + 2],
+        [2, 2],
+        current_writer,
+        lambda *args: transfer(*args, read=False),
+    )
+
+    assert bytes(destination) == bytes([1, 2, 3, 4])
+    assert evidence["early_source_sha256"] == evidence["destination_sha256"]
+    later_matches = evidence["post_forward_source_sha256"] == evidence["destination_sha256"]
+    assert later_matches is not overwrite
+    assert status == (-1 if overwrite else 0)
+    event.synchronize.assert_called_once()
+    audit._engine.unregister_memory.assert_called_once()
+    audit._rt.cudaHostUnregister.assert_called_once()
 
 
 class TestPCPSenderAssignments(TestCase):
