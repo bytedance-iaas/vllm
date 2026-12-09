@@ -71,6 +71,8 @@ _H2D_BYTES_PER_SECOND = 40_000_000_000
 _READ_SETUP_SECONDS = 0.10
 _SINGLE_V5_READ_WINDOW_SETUP_SECONDS = 0.01
 _PCP_SINGLE_BATCH_READ_SLACK_SECONDS = 0.05
+_V5_RECOMPUTE_FRACTION = 0.65
+_V5_IO_DEADLINE_MULTIPLIER = 2.75
 _BOUNDED_REPLAY_TOKENS = 134
 _WRITE_COOLDOWN_SECONDS = 1.0
 
@@ -1713,13 +1715,15 @@ class EicTierManager(SecondaryTierManager):
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         return RequestOffloadingContext()
 
-    def _read_budget_seconds(
+    def _read_budgets_seconds(
         self, n_pages: int, reusable_tokens: int, transfer_bytes: int
-    ) -> float:
+    ) -> tuple[float, float]:
+        """Return the scheduler patience and the SDK's absolute time budget."""
         rate = self._read_recompute_tokens_per_second
         rate_bytes = self._observed_read_rate
         queued = (
-            self._pending_reads / max(self._read_lane_count, 1)
+            max(self._pending_reads + 1 - self._read_lane_count, 0)
+            / max(self._read_lane_count, 1)
             if self._direct_pages
             else 0
         )
@@ -1736,20 +1740,26 @@ class EicTierManager(SecondaryTierManager):
         rebuild = (
             native_h2d if self._canonical_groups and self._host_rank_count > 1 else 0
         )
+        recompute_fraction = _V5_RECOMPUTE_FRACTION if self._direct_pages else 0.8
         economic = (
-            (0.8 * reusable_tokens - _BOUNDED_REPLAY_TOKENS) / rate
+            (recompute_fraction * reusable_tokens - _BOUNDED_REPLAY_TOKENS) / rate
             - native_h2d
             - rebuild
         )
         hard_limit = self._read_timeout_ms / 1000 if self._read_timeout_ms else 60.0
         bounded = min(economic, hard_limit)
+        if self._direct_pages:
+            if bounded < io:
+                return 0.0, 0.0
+            patience = _V5_IO_DEADLINE_MULTIPLIER * io
+            if single_batch and self._ranks > 1:
+                patience += _PCP_SINGLE_BATCH_READ_SLACK_SECONDS
+            return min(patience, bounded), bounded
         if not self._allow_dp_schedule_wait:
             transport_limit = math.ceil(io * 25) / 20
-            if single_batch and self._ranks > 1:
-                # Leave room for a transient retry within the recompute bound.
-                transport_limit += _PCP_SINGLE_BATCH_READ_SLACK_SECONDS
             bounded = min(bounded, transport_limit)
-        return bounded if bounded >= io else 0.0
+        budget = bounded if bounded >= io else 0.0
+        return budget, budget
 
     def _fixed_read_deadline(self, req_context: ReqContext) -> float | None:
         if not self._read_timeout_ms:
@@ -1937,7 +1947,9 @@ class EicTierManager(SecondaryTierManager):
             pages = transfer_bytes // self._staging_stride
             # Native promotion supplies only the missing contiguous spans.
             # Apply their transport and recompute budget starting at submit.
-            budget = self._read_budget_seconds(pages, 128 * pages, transfer_bytes)
+            patience, budget = self._read_budgets_seconds(
+                pages, 128 * pages, transfer_bytes
+            )
             if not budget:
                 logger.info(
                     "EIC request %s promotion %d skipped: "
@@ -1947,11 +1959,13 @@ class EicTierManager(SecondaryTierManager):
                 )
                 self._reject_job(job, "read_deadline", promotion_skipped=True)
                 return
-            deadline = time.monotonic() + budget
+            now = time.monotonic()
+            decision_deadline = now + patience
+            deadline = now + budget
         elif load:
-            deadline = self._fixed_read_deadline(job.req_context)
+            decision_deadline = deadline = self._fixed_read_deadline(job.req_context)
         else:
-            deadline = self._deadline(self._write_timeout_ms)
+            decision_deadline = deadline = self._deadline(self._write_timeout_ms)
         if self._host_budget is not None:
             lease = self._host_budget.reserve(transfer_bytes)
             if lease is None:
@@ -1977,7 +1991,7 @@ class EicTierManager(SecondaryTierManager):
                 self._pending_reads -= int(load)
                 self._release_budget(job.job_id)
                 raise
-        self._pending[job.job_id] = job, future, deadline
+        self._pending[job.job_id] = job, future, decision_deadline
         if progress is not None:
             self._read_progress[job.job_id] = progress
         if not load and self._write_resume_at:
@@ -2084,9 +2098,10 @@ class EicTierManager(SecondaryTierManager):
                         self._page_layout.partition(job.keys, job.chunk_ids).items()
                     )
                     prefix = self._verified_prefix(job.req_context, pages, loaded)
-                    if len(prefix) == len(job.keys):
-                        # All slots are complete. Wait for the final lane and
-                        # accounting cleanup before reporting full success.
+                    if 2 * len(prefix) > len(job.keys):
+                        # Most of the useful prefix is ready. The SDK retains
+                        # the economic deadline and the writer retains its slots.
+                        self._pending[job_id] = job, future, None
                         continue
                 del self._pending[job_id]
                 self._read_progress.pop(job_id, None)
@@ -2186,17 +2201,21 @@ class EicTierManager(SecondaryTierManager):
         state = context.get_state(_EicReadState)
         if state is not None and state.active_job == job.job_id:
             state.active_job = None
+        if (
+            isinstance(result, _EicDirectReadResult)
+            and result.transfer_bytes
+            and result.transfer_time
+            and result.transfer_bytes >= 16 * self._staging_stride
+        ):
+            # Use verified bytes over the wall time of the concurrent batches.
+            sample = result.transfer_bytes / result.transfer_time
+            self._observed_read_rate = (
+                0.75 * self._observed_read_rate + 0.25 * sample
+                if self._read_ema_initialized
+                else sample
+            )
+            self._read_ema_initialized = True
         if result.success:
-            if self._direct_pages and result.transfer_bytes and result.transfer_time:
-                sample = result.transfer_bytes / result.transfer_time
-                # Ignore tiny probes where the per-call fixed cost dominates.
-                if result.transfer_bytes >= 16 * self._staging_stride:
-                    self._observed_read_rate = (
-                        0.75 * self._observed_read_rate + 0.25 * sample
-                        if self._read_ema_initialized
-                        else sample
-                    )
-                    self._read_ema_initialized = True
             return
         missing = set(job.keys) - set(result.successful_keys or ())
         if state is None:

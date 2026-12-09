@@ -5,9 +5,11 @@ import ctypes
 import sys
 import threading
 import time
+from concurrent.futures import Future
 from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -19,8 +21,10 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadingGroupConfig
+from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
 from vllm.v1.kv_offload.tiering.eic import (
     EicTierManager,
+    _EicReadProgress,
     _is_certified_direct_page_group,
 )
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
@@ -50,8 +54,18 @@ def test_v5_read_budget_only_uses_the_assigned_lane():
     tier._host_rank_count = 8
     tier._read_timeout_ms = 0
     tier._allow_dp_schedule_wait = False
-    assert tier._read_budget_seconds(57, 57 * 128, 57 * 113_920) == 0.05
-    assert tier._read_budget_seconds(115, 115 * 128, 115 * 113_920) == 0.15
+    patience, hard = tier._read_budgets_seconds(57, 57 * 128, 57 * 113_920)
+    io = 0.01 + 57 * 113_920 / tier._observed_read_rate
+    assert patience == pytest.approx(2.75 * io)
+    assert hard == pytest.approx(
+        (0.65 * 57 * 128 - 134) / 44_512 - 2 * 57 * 117_216 / 40_000_000_000
+    )
+    assert patience < hard
+    tier._pending_reads = 4
+    queued_patience, queued_hard = tier._read_budgets_seconds(
+        57, 57 * 128, 57 * 113_920
+    )
+    assert patience < queued_patience < queued_hard == hard
 
 
 def test_v5_read_retries_transient_rows_in_the_same_registered_buffers():
@@ -195,9 +209,9 @@ def fake_eic_transport(monkeypatch, request):
     return started, release
 
 
-@pytest.mark.parametrize("timeout_ms, expected", [(0, 0.10), (70, 0.07)])
+@pytest.mark.parametrize("timeout_ms", [0, 70])
 def test_pcp_single_batch_read_allows_retry_within_economic_budget(
-    fake_eic_transport, tmp_path, timeout_ms, expected
+    fake_eic_transport, tmp_path, timeout_ms
 ):
     options = {
         "type": "eic",
@@ -235,11 +249,16 @@ def test_pcp_single_batch_read_allows_retry_within_economic_budget(
     try:
         tier = manager.secondary_tiers[0]
         assert isinstance(tier, EicTierManager)
-        assert tier._read_budget_seconds(57, 57 * 128, 57 * 113_920) == expected
-        assert tier._read_budget_seconds(1, 128, 113_920) == 0
-        assert tier._read_budget_seconds(115, 115 * 128, 115 * 113_920) == (
-            0 if timeout_ms else 0.15
-        )
+        patience, hard = tier._read_budgets_seconds(57, 57 * 128, 57 * 113_920)
+        if timeout_ms:
+            assert patience == hard == 0.07
+            assert tier._read_budgets_seconds(115, 115 * 128, 115 * 113_920) == (
+                0.0,
+                0.0,
+            )
+        else:
+            assert 0.08 < patience <= hard < 0.11
+        assert tier._read_budgets_seconds(1, 128, 113_920) == (0.0, 0.0)
     finally:
         manager.shutdown()
 
@@ -589,6 +608,53 @@ def test_transfer_only_slot_remains_reserved_until_its_last_ack(
     finally:
         release.set()
         manager.shutdown()
+
+
+@pytest.mark.parametrize("finished", [False, True])
+@pytest.mark.parametrize("ready_count", [2, 3])
+def test_partial_read_patience_preserves_majority_but_abort_retires(
+    finished, ready_count
+):
+    tier = object.__new__(EicTierManager)
+    context = ReqContext(req_id="deadline", prompt_tokens=512)
+    keys = [make_offload_key(bytes([i]), 4) for i in range(4)]
+    for i, key in enumerate(keys, start=1):
+        context.set_offload_key_position(key, i * 128)
+    job = TransferJob(1, keys, np.arange(4), True, context)
+    future = Future()
+    assert future.set_running_or_notify_cancel()
+    tier._page_layout = SimpleNamespace(
+        partition=lambda keys, chunks: {
+            key: {4: (key, chunk)} for key, chunk in zip(keys, chunks, strict=True)
+        }
+    )
+    tier._pending = {1: (job, future, time.monotonic() - 1)}
+    tier._rejected = []
+    tier._retired_reads = {}
+    tier._read_progress = {1: _EicReadProgress(keys[:ready_count])}
+    tier._pending_reads = 1
+    tier._read_admission_lock = threading.Lock()
+    tier._budget_leases = {}
+    tier._record_read_result = lambda job, result: None
+    context.request_finished = finished
+
+    results = list(tier.get_finished_jobs())
+    if not finished and ready_count == 3:
+        assert results == []
+        assert tier._pending[1][2] is None
+        assert not tier._retired_reads
+        future.set_result(JobResult(1, True, successful_keys=keys))
+        assert list(tier.get_finished_jobs())[0].success
+    else:
+        assert len(results) == 1
+        assert results[0].successful_keys == tuple(() if finished else keys[:2])
+        releasable = results[0].deferred_release
+        assert releasable is not None and not releasable.is_set()
+        future.set_result(JobResult(1, True, successful_keys=keys))
+        assert list(tier.get_finished_jobs()) == []
+        assert releasable.is_set()
+    assert not tier._pending and not tier._retired_reads
+    assert tier._pending_reads == 0
 
 
 def test_direct_page_accepts_any_single_certified_group() -> None:
