@@ -4,7 +4,8 @@ default_install_hook_types:
 default_stages:
   - pre-commit # Run locally
   - manual # Run in CI
-exclude: 'vllm/third_party/.*|vllm/models/kimi_k3/nvidia/ops/third_party/.*|vllm/models/kimi_k3/amd/ops/third_party/.*|tools/ep_kernels/humming-mega-moe/sources/.*'
+# Retained FlashInfer sources are byte-pinned by sources.json and stage.py.
+exclude: 'vllm/third_party/.*|vllm/models/kimi_k3/nvidia/ops/third_party/.*|vllm/models/kimi_k3/amd/ops/third_party/.*|tools/flashinfer_sm120_dsa/sm120_dsa_indexer/.*|tools/ep_kernels/humming-mega-moe/sources/.*'
 repos:
 - repo: https://github.com/astral-sh/ruff-pre-commit
   rev: v0.14.0

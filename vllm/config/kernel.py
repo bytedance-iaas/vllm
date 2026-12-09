@@ -293,8 +293,9 @@ class KernelConfig:
     enable_cutedsl_warmup: bool = True
     """Deprecated: run legacy CuTeDSL warmup providers."""
 
-    enable_jit_warmup: bool = True
-    """If True, run JIT compile warmup during kernel warmup."""
+    enable_jit_warmup: bool | None = None
+    """Run JIT compile warmup during kernel warmup. When unset, defaults to off
+    in eager mode without fault tolerance and on otherwise."""
 
     monokernel: bool = False
     """If True, run the eligible layers of decode steps on the model's

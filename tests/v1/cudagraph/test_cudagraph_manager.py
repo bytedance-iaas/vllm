@@ -104,6 +104,8 @@ def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
         yield SimpleNamespace(stream=MagicMock())
 
     fake_offloader = MagicMock()
+    capture_stream = MagicMock()
+    monkeypatch.setattr(gpu_cudagraph_utils, "current_stream", lambda: capture_stream)
 
     def cuda_graph_enter(*args, **kwargs):
         assert pynccl_allocator._graph_pool_id is graph_pool
@@ -492,6 +494,7 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
         nonlocal collective_calls
         collective_calls += 1
         assert collective_calls == 1, "Draft prefill must reuse the target's DP sync"
+        assert tensor.shape == (8, dp_size)
         tensor[:, 1] = torch.tensor(
             [
                 16,
@@ -503,6 +506,7 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
                 0,
                 4,
                 0,
+                int(peer_query_len is None),
             ]
         )
 
@@ -582,6 +586,7 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
         assert collective_calls == 1
         assert target_sync is not None
         assert target_sync.max_query_len == peer_query_len
+        assert target_sync.has_prefill == (peer_query_len is None)
 
 
 def test_mixed_batch_at_decode_only_token_count_still_gets_a_graph(monkeypatch):

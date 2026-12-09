@@ -169,7 +169,10 @@ class PCPManager:
             raise NotImplementedError(
                 "MRV2 PCP does not support encoder-decoder models yet."
             )
-        if supports_mm_inputs and not vllm_config.is_dsv41_encoder_only_prefill:
+        if supports_mm_inputs and not (
+            vllm_config.is_dsv41_encoder_only_prefill
+            or vllm_config.is_dsv41_full_prefill_pcp_mooncake
+        ):
             raise NotImplementedError("MRV2 PCP does not support MM inputs yet.")
         if vllm_config.lora_config is not None:
             raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
@@ -437,6 +440,23 @@ class PCPManager:
                 )
             )
             for rank in range(self.pcp_world_size)
+        )
+
+    def get_profile_num_tokens(
+        self, max_num_tokens: int, max_num_reqs: int, max_decode_query_len: int = 1
+    ) -> int:
+        """Conservatively bound the largest rank-local target forward."""
+        pcp_size = self.pcp_world_size
+        # Two ceil-rounded chunks add at most (2 * PCP - 1) / PCP rows
+        # per request. A replicated decode can be wider with speculation.
+        overhead = max(2 * pcp_size - 1, (pcp_size - 1) * max_decode_query_len)
+        if self.dcp_world_size > 1:
+            # The longest short prefill replicated by this layout has
+            # (2 * PCP - 1)**2 tokens.
+            overhead = max(overhead, (pcp_size - 1) * (2 * pcp_size - 1) ** 2)
+        return min(
+            max_num_tokens,
+            (max_num_tokens + max_num_reqs * overhead) // pcp_size,
         )
 
     @staticmethod
@@ -830,11 +850,15 @@ class PCPManager:
         )
         return gathered_kv_slot_mappings
 
-    def restore_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self._hidden_restore_idx is None:
+    def restore_hidden_states(
+        self, hidden_states: torch.Tensor, restore_idx: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if restore_idx is None:
+            restore_idx = self._hidden_restore_idx
+        if restore_idx is None:
             return hidden_states
         gathered = get_pcp_group().all_gather(hidden_states, dim=0)
-        return gathered[self._hidden_restore_idx]
+        return gathered[restore_idx]
 
     def get_draft_input_buffers(
         self, input_buffers: InputBuffers, num_tokens: int

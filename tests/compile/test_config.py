@@ -23,6 +23,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.compilation import CompilationMode, PassConfig
+from vllm.config.kernel import KernelConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
@@ -268,18 +269,18 @@ def test_enforce_eager(vllm_runner, monkeypatch):
 
 
 @pytest.mark.parametrize("enable_fault_tolerance", [False, True])
-def test_enforce_eager_jit_warmup(enable_fault_tolerance):
-    """Enforce-eager disables JIT warmup unless fault tolerance is on.
-
-    FT fault detection runs against deadlines that in-inference Triton
-    compilation latency spikes can blow past, so warmup stays enabled.
-    """
+@pytest.mark.parametrize("jit_warmup", [None, False, True])
+def test_enforce_eager_jit_warmup(enable_fault_tolerance, jit_warmup):
+    """An explicit warmup choice does not re-enable compile or CUDA graphs."""
     config = VllmConfig(
         model_config=ModelConfig(model="facebook/opt-125m", enforce_eager=True),
         parallel_config=ParallelConfig(enable_fault_tolerance=enable_fault_tolerance),
+        kernel_config=KernelConfig(enable_jit_warmup=jit_warmup),
     )
     assert config.compilation_config.mode == CompilationMode.NONE
-    assert config.kernel_config.enable_jit_warmup == enable_fault_tolerance
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+    expected = enable_fault_tolerance if jit_warmup is None else jit_warmup
+    assert config.kernel_config.enable_jit_warmup is expected
 
 
 @pytest.mark.forked
