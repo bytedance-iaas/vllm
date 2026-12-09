@@ -26,6 +26,8 @@ class RequestStage(IntEnum):
     HOST_TO_DEVICE_ACK = 10
     EIC_HOST_READY = 11
     HOST_TO_DEVICE_SCHEDULED = 12
+    EIC_ADMISSION_LOOKUP_START = 13
+    EIC_ADMISSION_LOOKUP_DONE = 14
 
 
 class RequestStageSpan:

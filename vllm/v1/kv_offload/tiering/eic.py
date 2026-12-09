@@ -178,6 +178,11 @@ class _EicAdvisoryPrefix:
     keys: frozenset[OffloadKey]
 
 
+@dataclass(frozen=True, slots=True)
+class _EicAdmissionMiss:
+    key: OffloadKey
+
+
 class _EicLookup(AsyncLookupManager):
     def __init__(self, tier: EicTierManager, max_outstanding_keys: int):
         self._tier = tier
@@ -879,6 +884,7 @@ class EicTierManager(SecondaryTierManager):
         deadline: float | None,
         *,
         retry_transient: bool = False,
+        confirmed_absent: set[str] | None = None,
     ) -> list[bool]:
         if not names:
             return []
@@ -895,6 +901,14 @@ class EicTierManager(SecondaryTierManager):
             hits = self._outcomes(
                 status, result, len(names), missing_ok=True, retryable=retryable
             )
+            if confirmed_absent is not None:
+                assert not retry_transient
+                self._remaining_ms(deadline)
+                confirmed_absent.update(
+                    name
+                    for name, item in zip(names, result.status_codes, strict=True)
+                    if item == self._sdk.StatusCode.KEY_NOT_EXIST
+                )
             retry_indices = [
                 i for i, item in enumerate(result.status_codes) if item in retryable
             ]
@@ -970,6 +984,7 @@ class EicTierManager(SecondaryTierManager):
         deadline: float | None,
         *,
         retry_transient: bool = False,
+        confirmed_absent: set[str] | None = None,
     ) -> list[bool]:
         names = [self._page_key(get_offload_block_hash(key)) for key in keys]
         unique = list(dict.fromkeys(names))
@@ -981,6 +996,7 @@ class EicTierManager(SecondaryTierManager):
                     self._lookup_client,
                     deadline,
                     retry_transient=retry_transient,
+                    confirmed_absent=confirmed_absent,
                 )
                 results.update(zip(batch, hits, strict=True))
         except Exception as exc:
@@ -1881,10 +1897,11 @@ class EicTierManager(SecondaryTierManager):
                 return
             span = context.stage_span
             if span is not None:
-                span.mark_first(RequestStage.EIC_LOOKUP_START)
-            hits = self.exists(keys, time.monotonic() + 0.25)
+                span.mark_first(RequestStage.EIC_ADMISSION_LOOKUP_START)
+            absent: set[str] = set()
+            hits = self._pages_exist(keys, time.monotonic() + 0.25, confirmed_absent=absent)
             if span is not None:
-                span.mark_first(RequestStage.EIC_LOOKUP_DONE)
+                span.mark_first(RequestStage.EIC_ADMISSION_LOOKUP_DONE)
             prefix = hits.index(False) if False in hits else len(hits)
             # An advisory timeout or cold prefix must leave foreground lookup
             # untouched. The trial is scoped to mostly cached large prompts.
@@ -1893,6 +1910,10 @@ class EicTierManager(SecondaryTierManager):
             assert self._early_promotions is not None
             with suppress(Full):
                 self._early_promotions.put_nowait((context, keys[:prefix]))
+                if prefix < len(keys):
+                    frontier = keys[prefix]
+                    if self._page_key(get_offload_block_hash(frontier)) in absent:
+                        context.set_state(_EicAdmissionMiss(frontier))
                 logger.info_once("EIC admission lookup verified a prefix before scheduling")
 
         self.submit_prefix_advisory(verify_prefix)
@@ -1957,6 +1978,11 @@ class EicTierManager(SecondaryTierManager):
             if local_tokens == 0 and (verified := ticket.consume()):
                 req_context.set_state(_EicAdvisoryPrefix(verified))
         if local_tokens == 0:
+            if self.admission_promotion_enabled:
+                frontier = req_context.get_state(_EicAdmissionMiss)
+                if frontier is not None and frontier.key == key:
+                    logger.info_once("Reused an explicit EIC admission prefix boundary")
+                    return LookupResult.MISS
             advisory = req_context.get_state(_EicAdvisoryPrefix)
             if advisory is not None and key in advisory.keys:
                 return LookupResult.HIT

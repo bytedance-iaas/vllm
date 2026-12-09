@@ -29,6 +29,7 @@ from vllm.v1.kv_offload.config import OffloadingGroupConfig
 from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
 from vllm.v1.kv_offload.tiering.eic import (
     EicTierManager,
+    _EicAdmissionMiss,
     _EicReadProgress,
     _is_certified_direct_page_group,
 )
@@ -826,11 +827,16 @@ def test_large_read_requires_contiguous_recent_and_economical_progress(
 
 
 @pytest.mark.parametrize(
-    ("available", "cancelled", "expected"),
-    [(90, False, 90), (87, False, 0), (90, True, 0)],
+    ("available", "confirmed", "cancelled", "expected"),
+    [
+        (90, True, False, 90),
+        (90, False, False, 90),
+        (87, True, False, 0),
+        (90, True, True, 0),
+    ],
 )
 def test_admission_promotion_accepts_only_live_long_verified_prefixes(
-    available: int, cancelled: bool, expected: int
+    available: int, confirmed: bool, cancelled: bool, expected: int
 ) -> None:
     from queue import Queue
 
@@ -840,7 +846,14 @@ def test_admission_promotion_accepts_only_live_long_verified_prefixes(
     probes = []
     tier.submit_prefix_advisory = probes.append
     keys = [make_offload_key(bytes([i]) * 32, 4) for i in range(100)]
-    tier.exists = lambda supplied, _: [i < available for i in range(len(supplied))]
+    tier._page_key = bytes.hex
+
+    def pages_exist(supplied, deadline, *, confirmed_absent):
+        if confirmed:
+            confirmed_absent.add((bytes([available]) * 32).hex())
+        return [i < available for i in range(len(supplied))]
+
+    tier._pages_exist = pages_exist
     context = ReqContext(req_id="admission-test")
     tier.submit_admission_promotion(context, keys)
     assert len(probes) == 1
@@ -852,6 +865,39 @@ def test_admission_promotion_accepts_only_live_long_verified_prefixes(
         actual_context, promoted = tier._early_promotions.get_nowait()
         assert actual_context is context
         assert promoted == keys[:expected]
+    frontier = context.get_state(_EicAdmissionMiss)
+    assert frontier == (
+        _EicAdmissionMiss(keys[available]) if expected and confirmed else None
+    )
+
+
+def test_eic_existence_marks_only_explicit_unexpired_misses():
+    status = SimpleNamespace(
+        SUCCESS=0, PARTIAL_FAILED=1, KEY_NOT_EXIST=2, FAILED=3, TIMEOUT=4
+    )
+    tier = EicTierManager.__new__(EicTierManager)
+    tier._sdk = SimpleNamespace(
+        StatusCode=status, ExistOption=SimpleNamespace, StringVector=list
+    )
+    tier._namespace = "test"
+    codes = [status.SUCCESS, status.TIMEOUT, status.KEY_NOT_EXIST]
+    storage = SimpleNamespace(
+        mexist=lambda keys, options: (
+            status.PARTIAL_FAILED,
+            SimpleNamespace(status_codes=codes),
+        )
+    )
+    client = SimpleNamespace(lock=threading.Lock(), storage=storage)
+    absent: set[str] = set()
+    names = ("cached", "unknown", "fresh")
+    assert tier._exist_names(
+        names, client, time.monotonic() + 2, confirmed_absent=absent
+    ) == [True, False, False]
+    assert absent == {"fresh"}
+    absent.clear()
+    with pytest.raises(TimeoutError):
+        tier._exist_names(names, client, time.monotonic() - 1, confirmed_absent=absent)
+    assert not absent
 
 
 def test_direct_page_accepts_any_single_certified_group() -> None:
