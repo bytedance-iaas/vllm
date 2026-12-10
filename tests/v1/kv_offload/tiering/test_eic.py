@@ -121,12 +121,19 @@ def test_v5_read_retries_transient_rows_in_the_same_registered_buffers():
     )
     deadline = time.monotonic() + 1.0
 
-    assert tier._retry_direct_read(lane, rows, deadline, status.FAILED, start) == [
+    failures = {}
+    assert tier._retry_direct_read(
+        lane, rows, deadline, status.FAILED, start, failures=failures
+    ) == [
         True,
         True,
         False,
         False,
     ]
+    assert failures == {
+        2: (str(status.FAILED), str(status.KEY_NOT_EXIST)),
+        3: (str(status.PARTIAL_FAILED), str(status.CLIENT_INTERNAL_ERROR)),
+    }
     [(keys, buffers, atomic, timeout_ms)] = calls
     assert keys == ["b", "d"]
     assert buffers == [(514, 8), (516, 8)]
@@ -532,18 +539,20 @@ def test_direct_eic_probes_only_the_first_page_after_a_local_hit(
                 yield first
                 pytest.fail("scanned beyond the pending first EIC suffix probe")
 
-            assert scheduler._maximal_prefix_lookup(
-                long_suffix(), long, None, None, 512
-            ) is None
+            assert (
+                scheduler._maximal_prefix_lookup(long_suffix(), long, None, None, 512)
+                is None
+            )
             assert tier.lookup(later, long) is LookupResult.RETRY
             manager.on_schedule_end(_SCHEDULE_END)
 
         _wait_for(lambda: not tier._lookup._pending_results.empty())
         with manager.lock:
             assert not started[1].is_set()
-            assert scheduler._maximal_prefix_lookup(
-                iter(keys), long, None, None, 512
-            ) is None
+            assert (
+                scheduler._maximal_prefix_lookup(iter(keys), long, None, None, 512)
+                is None
+            )
             assert all(
                 manager.primary_tier.lookup(key, long) is LookupResult.MISS
                 for key in keys
@@ -556,7 +565,9 @@ def test_direct_eic_probes_only_the_first_page_after_a_local_hit(
         manager.shutdown()
 
 
-@pytest.mark.parametrize("cancel,resident", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize(
+    "cancel,resident", [(False, False), (True, False), (False, True)]
+)
 def test_input_prefetch_respects_abort_and_a_local_prefix(cancel, resident):
     pending = []
     probes = []
@@ -570,9 +581,7 @@ def test_input_prefetch_respects_abort_and_a_local_prefix(cancel, resident):
         probes.extend(keys)
         return frozenset(keys)
 
-    tier = SimpleNamespace(
-        submit_prefix_advisory=submit, lookup_prefix_advisory=exists
-    )
+    tier = SimpleNamespace(submit_prefix_advisory=submit, lookup_prefix_advisory=exists)
     pool = BlockPool(2, enable_caching=True, hash_block_size=128)
     request = SimpleNamespace(
         request_id="read-ahead",

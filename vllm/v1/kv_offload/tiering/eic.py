@@ -91,7 +91,6 @@ class _EicSuffixObserved:
     """Marker for a request counted once on its first deferred suffix lookup."""
 
 
-
 def _is_certified_direct_page_group(
     active_groups: Collection[int], canonical_groups: Collection[int]
 ) -> bool:
@@ -236,7 +235,8 @@ class _EicLookup(AsyncLookupManager):
                 if probe is not None
                 and probe.found is True
                 and probe.local_tokens == req_context.local_cache_hit_tokens
-                and req_context.get_offload_key_position(keys[0]) == probe.position + 128
+                and req_context.get_offload_key_position(keys[0])
+                == probe.position + 128
                 else None
             )
             if discovery:
@@ -254,9 +254,8 @@ class _EicLookup(AsyncLookupManager):
                 return [False] * len(keys)
             # The worker owns the probe budget. The resulting hits remain
             # usable when the scheduler observes them after a model step.
-            early = (
-                tier._foreground_early_enabled
-                and (not tier._early_prompt_limit or length <= tier._early_prompt_limit)
+            early = tier._foreground_early_enabled and (
+                not tier._early_prompt_limit or length <= tier._early_prompt_limit
             )
             started_ns = time.monotonic_ns() if transfer_id else 0
             if span is not None:
@@ -1130,6 +1129,7 @@ class EicTierManager(SecondaryTierManager):
         deadline: float | None,
         *,
         load: bool,
+        failures: dict[int, tuple[str, str]] | None = None,
     ) -> list[bool]:
         if not rows:
             return []
@@ -1146,7 +1146,7 @@ class EicTierManager(SecondaryTierManager):
                 status, _, outcome = lane.client.storage.mget(vector, options, buffers)
                 if self._direct_pages:
                     return self._retry_direct_read(
-                        lane, rows, deadline, status, outcome
+                        lane, rows, deadline, status, outcome, failures=failures
                     )
             else:
                 options = self._sdk.SetOption()
@@ -1180,10 +1180,18 @@ class EicTierManager(SecondaryTierManager):
         deadline,
         status,
         outcome,
+        *,
+        failures: dict[int, tuple[str, str]] | None = None,
     ) -> list[bool]:
         # The blocking SDK call has returned. Reuse only the staging spans
         # that got transient errors, under the original job and byte lease.
         retryable = self._retryable_status_codes()
+        if failures is not None:
+            failures.update(
+                (i, (str(status), str(code)))
+                for i, code in enumerate(outcome.status_codes)
+                if i < len(rows) and code != self._sdk.StatusCode.SUCCESS
+            )
         hits = self._outcomes(
             status, outcome, len(rows), missing_ok=True, retryable=retryable
         )
@@ -1212,8 +1220,15 @@ class EicTierManager(SecondaryTierManager):
                 "EIC v5 retry for %d read objects failed: %s", len(retry_rows), exc
             )
             return hits
-        for i, hit in zip(retry_indices, recovered, strict=True):
+        for i, code, hit in zip(
+            retry_indices, outcome.status_codes, recovered, strict=True
+        ):
             hits[i] = hit
+            if failures is not None:
+                if hit:
+                    failures.pop(i, None)
+                else:
+                    failures[i] = (str(status), str(code))
         if self._read_receipts or not all(recovered):
             logger.info(
                 "EIC v5 retry recovered %d/%d read objects",
@@ -1456,11 +1471,23 @@ class EicTierManager(SecondaryTierManager):
                 view[end : end + 4] = self._crc32c(bytes(view[start:end])).to_bytes(4)
 
         started = time.monotonic_ns() if observed_job is not None else 0
-        hits = self._transfer_objects(lane, rows, deadline, load=load)
+        failures: dict[int, tuple[str, str]] | None = (
+            {} if observed_job is not None and load else None
+        )
+        try:
+            hits = self._transfer_objects(
+                lane, rows, deadline, load=load, failures=failures
+            )
+        except (RuntimeError, TimeoutError):
+            if observed_job is not None and failures:
+                self._log_first_read_failure(observed_job, pages, failures)
+            raise
         fetched = time.monotonic_ns() if observed_job is not None else 0
         successful = []
         accepted = 0
-        for (_, start, _), chunks, hit in zip(rows, entries, hits, strict=True):
+        for index, ((_, start, _), chunks, hit) in enumerate(
+            zip(rows, entries, hits, strict=True)
+        ):
             if not hit:
                 continue
             if load:
@@ -1470,6 +1497,8 @@ class EicTierManager(SecondaryTierManager):
                         view[end : end + 4]
                     ):
                         logger.warning("EIC v5 page failed CRC32C verification")
+                        if failures is not None:
+                            failures[index] = ("SUCCESS", "CRC32C_MISMATCH")
                         continue
                 for group, (_, slot) in chunks.items():
                     self._copy_spans(
@@ -1484,6 +1513,8 @@ class EicTierManager(SecondaryTierManager):
             accepted += 1
 
         if observed_job is not None:
+            if failures:
+                self._log_first_read_failure(observed_job, pages, failures)
             done = time.monotonic_ns()
             context = observed_job.req_context
             logger.info(
@@ -1512,6 +1543,35 @@ class EicTierManager(SecondaryTierManager):
                 ),
             )
         return successful, sum(hits) * self._staging_stride
+
+    @staticmethod
+    def _log_first_read_failure(
+        job: TransferJob,
+        pages: list[tuple[bytes, EicPageChunks]],
+        failures: dict[int, tuple[str, str]],
+    ) -> None:
+        context = job.req_context
+        first = min(failures)
+        token_hash, chunks = pages[first]
+        positions = (
+            position
+            for key, _ in chunks.values()
+            if (position := context.get_offload_key_position(key)) is not None
+        )
+        batch_status, item_status = failures[first]
+        logger.info(
+            "EIC v5 first failed page request=%s transfer=%s job=%d page=%s "
+            "position=%s batch_index=%d batch_status=%s item_status=%s failed_pages=%d",
+            context.req_id,
+            (context.kv_transfer_params or {}).get("transfer_id"),
+            job.job_id,
+            token_hash.hex(),
+            min(positions, default=None),
+            first,
+            batch_status,
+            item_status,
+            len(failures),
+        )
 
     def _copy_spans(
         self,
@@ -1901,7 +1961,9 @@ class EicTierManager(SecondaryTierManager):
             if span is not None:
                 span.mark_first(RequestStage.EIC_ADMISSION_LOOKUP_START)
             absent: set[str] = set()
-            hits = self._pages_exist(keys, time.monotonic() + 0.25, confirmed_absent=absent)
+            hits = self._pages_exist(
+                keys, time.monotonic() + 0.25, confirmed_absent=absent
+            )
             if span is not None:
                 span.mark_first(RequestStage.EIC_ADMISSION_LOOKUP_DONE)
             prefix = hits.index(False) if False in hits else len(hits)
@@ -1918,7 +1980,9 @@ class EicTierManager(SecondaryTierManager):
                         context.set_state(
                             _EicAdmissionMiss(frontier, keys[0], keys[prefix - 1])
                         )
-                logger.info_once("EIC admission lookup verified a prefix before scheduling")
+                logger.info_once(
+                    "EIC admission lookup verified a prefix before scheduling"
+                )
 
         self.submit_prefix_advisory(verify_prefix)
 
@@ -2336,9 +2400,8 @@ class EicTierManager(SecondaryTierManager):
                                 _READ_PROGRESS_DECISION, labelvalues=("continue",)
                             )
                         continue
-                    if (
-                        progress.economic_deadline is None
-                        and 2 * len(prefix) > len(job.keys)
+                    if progress.economic_deadline is None and 2 * len(prefix) > len(
+                        job.keys
                     ):
                         # Most of the useful prefix is ready. The SDK retains
                         # the economic deadline and the writer retains its slots.
