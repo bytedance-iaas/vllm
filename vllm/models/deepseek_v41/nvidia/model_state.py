@@ -518,6 +518,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 DeepseekSparseSWAFlashInferMetadataBuilder,
             )
             by_spec: dict[Any, list[int]] = defaultdict(list)
+            builder: Any
             for i, groups in enumerate(attn_groups):
                 if len(groups) != 1 or groups[0].kv_cache_spec.is_draft:
                     continue
@@ -615,7 +616,7 @@ class DeepseekV41ModelState(DefaultModelState):
             and not input_batch.is_prefilling_np[: input_batch.num_reqs].any()
         ):
             for ids in self._swa_siblings:
-                builders = [
+                builders: list[Any] = [
                     attn_groups[i][0].get_metadata_builder(ubatch_idx) for i in ids
                 ]
                 if all(max_query_len <= b.decode_threshold for b in builders):
@@ -634,7 +635,7 @@ class DeepseekV41ModelState(DefaultModelState):
         )
         for first, *rest in siblings:
             leader = attn_metadata[attn_groups[first][0].layer_names[0]]
-            leader_builder = attn_groups[first][0].get_metadata_builder(ubatch_idx)
+            leader_builder: Any = attn_groups[first][0].get_metadata_builder(ubatch_idx)
             assert leader.decode_swa_indices.data_ptr() == (
                 leader_builder.decode_swa_indices.data_ptr()
             ), "SWA sibling fusion requires the causal target buffer"

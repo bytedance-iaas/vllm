@@ -914,6 +914,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             assert self.intermediate_tensors is not None
             intermediate_tensors = self.intermediate_tensors[:num_tokens]
 
+        pcp_profile_tokens = None
+        if is_profile and self.vllm_config.is_dsv41_full_prefill_pcp_mooncake:
+            assert self.pcp_manager is not None
+            pcp_profile_tokens = self.pcp_manager.get_profile_num_tokens(
+                num_tokens, num_reqs, self.decode_query_len
+            )
+            # Autotune uses a profiling dummy with attention enabled and
+            # runs after KV allocation. Apply the same bound to both paths.
+            logger.info_once(
+                "PCP memory profile: %d global rows, at most %d rows per target "
+                "rank, %d global DSpark context rows (skip_attn=%s).",
+                num_tokens,
+                pcp_profile_tokens,
+                num_tokens,
+                skip_attn,
+            )
+
         max_loras = self.lora_config.max_loras if self.lora_config is not None else 0
         with self.maybe_dummy_run_with_lora(
             self.lora_config,
@@ -932,6 +949,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 context_len=context_len,
                 valid_dummy_state_slots=valid_dummy_state_slots,
                 randomize_inputs=randomize_inputs,
+                pcp_profile_tokens=pcp_profile_tokens,
             )
         self.kv_connector.set_disabled(False)
 
@@ -949,6 +967,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.execute_model_state = None
 
         self.step_timing.forward_end()
+
+        if pcp_profile_tokens is not None:
+            assert self.pcp_manager is not None and hidden_states is not None
+            # The target only holds rank-local rows, but DSpark's context
+            # projection runs on the global batch after the hidden-state gather.
+            restore_idx = torch.arange(num_tokens, device=self.device)
+            hidden_states = self.pcp_manager.restore_hidden_states(
+                hidden_states, restore_idx
+            )
+            if aux_hidden_states is not None:
+                aux_hidden_states = [
+                    self.pcp_manager.restore_hidden_states(states, restore_idx)
+                    for states in aux_hidden_states
+                ]
+            input_batch = InputBatch.make_dummy(
+                num_reqs, num_tokens, self.input_buffers, is_padding=False
+            )
 
         # dummy run the eagle speculator's propose to ensure DP/EP sync.
         if self.speculator is not None:
@@ -1782,7 +1817,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
+        pcp_profile_tokens: int | None = None,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        if pcp_profile_tokens is not None:
+            assert dummy_run and is_profile and self.pcp_manager is not None
         if not dummy_run:
             # Update the request states.
             self.update_pp_decode_requests()
@@ -1809,7 +1847,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
-        num_toks = scheduler_output.total_num_scheduled_tokens
+        num_toks = (
+            scheduler_output.total_num_scheduled_tokens
+            if pcp_profile_tokens is None
+            else pcp_profile_tokens
+        )
         max_query_len: int | None = max(scheduler_output.num_scheduled_tokens.values())
         batch_req_state, uniform_tok_count = self.gather_batch_req_state(
             scheduler_output, dummy_run
@@ -2346,9 +2388,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.observe_verification(
                     input_batch.idx_mapping, num_sampled, num_rejected
                 )
-            spec_hidden_states = get_drafter_hidden_states(
-                self.model, draft_hidden_states
-            )
+            if self.vllm_config.is_dsv41_full_prefill_pcp_mooncake:
+                # DSpark's no-aux fallback must use the same restored rows as
+                # its positions and context slots, not the rank-local tensor.
+                spec_hidden_states = hidden_states
+            else:
+                spec_hidden_states = get_drafter_hidden_states(
+                    self.model, draft_hidden_states
+                )
             if isinstance(self.sampler, GPUWatermarkSampler):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
