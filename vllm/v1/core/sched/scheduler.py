@@ -109,7 +109,11 @@ class Scheduler(SchedulerInterface):
         self.kv_cache_config = kv_cache_config
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
-        if RECORD_REQUEST_STAGES and vllm_config.is_dsv41_full_prefill_pcp_mooncake:
+        kv_transfer = vllm_config.kv_transfer_config
+        if RECORD_REQUEST_STAGES and (
+            vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            or (kv_transfer is not None and kv_transfer.is_kv_consumer)
+        ):
             try:
                 self.request_stage_ring = RequestStageRing(
                     self.parallel_config.data_parallel_index
@@ -3694,10 +3698,11 @@ class Scheduler(SchedulerInterface):
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
-                if self.pd_timing_epoch and req_id not in (
-                    kv_connector_output.failed_recving or ()
-                ):
-                    self._record_pd_stage(req, "rdma_ready_at_scheduler")
+                if req_id not in (kv_connector_output.failed_recving or ()):
+                    if req.stage_span is not None:
+                        req.stage_span.mark_first(RequestStage.RDMA_READY)
+                    if self.pd_timing_epoch:
+                        self._record_pd_stage(req, "rdma_ready_at_scheduler")
             else:
                 assert RequestStatus.is_finished(req.status)
                 self._free_blocks(self.requests[req_id])

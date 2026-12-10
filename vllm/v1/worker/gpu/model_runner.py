@@ -1005,6 +1005,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 valid_dummy_state_slots=valid_dummy_state_slots,
                 randomize_inputs=randomize_inputs,
                 pcp_profile_tokens=pcp_profile_tokens,
+                idle_dp_rank=idle_dp_rank,
             )
         self.kv_connector.set_disabled(False)
 
@@ -1956,6 +1957,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
         pcp_profile_tokens: int | None = None,
+        idle_dp_rank: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
         if pcp_profile_tokens is not None:
             assert dummy_run and is_profile and self.pcp_manager is not None
@@ -2285,16 +2287,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             self.step_timing.forward_start()
 
-        forward_step_ring = self.forward_step_ring if not dummy_run else None
+        forward_step_ring = (
+            self.forward_step_ring if not dummy_run or idle_dp_rank else None
+        )
         if forward_step_ring is not None and not runtime_allows(ObsLevel.L1_STEP):
             forward_step_ring = None
         if forward_step_ring is not None:
             forward_sample = forward_step_ring.begin(
-                input_batch.num_tokens,
+                0 if dummy_run else input_batch.num_tokens,
                 input_batch.num_tokens_after_padding,
-                input_batch.num_reqs,
+                0 if dummy_run else input_batch.num_reqs,
                 batch_desc.cg_mode.value,
-                pcp=self.pcp_manager is not None,
+                pcp=self.pcp_manager is not None and not dummy_run,
+                is_dummy=dummy_run,
                 pcp_tokens_before_graph=(
                     input_batch.pcp.num_tokens_before_graph
                     if input_batch.pcp is not None

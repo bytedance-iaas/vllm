@@ -112,6 +112,7 @@ def trace(
         )
         for step, row in sorted(records.items()):
             args = asdict(row)
+            args["capture_bucket"] = row.capture_bucket
             if step in complete_steps:
                 slowest = slowest_by_step[step]
                 if step not in spreads:

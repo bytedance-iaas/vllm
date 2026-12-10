@@ -21,6 +21,7 @@ _SEQUENCE = struct.Struct("<Q")
 _PAYLOAD = struct.Struct("<QQQIIIIIIq")
 _RECORD_BYTES = _SEQUENCE.size + _PAYLOAD.size
 _UNKNOWN_PADDING = (1 << 32) - 1
+_DUMMY_FLAG = 1 << 31
 
 
 @dataclass(slots=True)
@@ -34,6 +35,7 @@ class _Forward:
     graph_padding: int
     num_reqs: int
     graph_mode: int
+    is_dummy: bool
     launch_ns: int = 0
 
 
@@ -78,6 +80,7 @@ class ForwardStepRing:
         *,
         pcp: bool,
         pcp_tokens_before_graph: int | None = None,
+        is_dummy: bool = False,
     ) -> _Forward | None:
         self._step += 1
         self._harvest()
@@ -103,6 +106,7 @@ class ForwardStepRing:
             graph_padding,
             num_reqs,
             graph_mode,
+            is_dummy,
         )
         self._events[slot][0].record()
         return sample
@@ -145,7 +149,7 @@ class ForwardStepRing:
             sample.pcp_padding,
             sample.graph_padding,
             sample.num_reqs,
-            sample.graph_mode,
+            sample.graph_mode | (_DUMMY_FLAG if sample.is_dummy else 0),
             gap_ns,
         )
         _SEQUENCE.pack_into(self._ring, offset, sequence)
@@ -168,6 +172,11 @@ class ForwardStepRecord:
     num_reqs: int
     cudagraph_mode: int
     inter_forward_gap_gpu_ns: int | None
+    is_dummy: bool = False
+
+    @property
+    def capture_bucket(self) -> int | None:
+        return self.num_tokens_padded if self.cudagraph_mode else None
 
 
 def read_forward_step_ring(path: Path) -> dict[int, ForwardStepRecord]:
@@ -210,7 +219,8 @@ def read_forward_step_ring(path: Path) -> dict[int, ForwardStepRecord]:
                 None if pcp_padding == _UNKNOWN_PADDING else pcp_padding,
                 None if graph_padding == _UNKNOWN_PADDING else graph_padding,
                 num_reqs,
-                graph_mode,
+                graph_mode & ~_DUMMY_FLAG,
                 None if gap_ns < 0 else gap_ns,
+                bool(graph_mode & _DUMMY_FLAG),
             )
     return records
