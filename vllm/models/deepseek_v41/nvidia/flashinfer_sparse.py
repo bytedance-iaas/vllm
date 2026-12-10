@@ -128,6 +128,21 @@ def _mixed_decode_remap(
         tl.store(extra_rows + offset, slots, mask)
 
 
+@functools.cache
+def _cake_prefill_chunk_rows(
+    device: torch.device, heads: int, compressed_topk: int, swa_topk: int
+) -> int:
+    if (heads, compressed_topk, swa_topk) != (64, 512, 128):
+        return 128
+    props = torch.cuda.get_device_properties(device)
+    # The pinned Cake plan was enumerated at every tail width through 2048.
+    if (props.major, props.minor) == (12, 0) and props.multi_processor_count in (
+        110, 188
+    ):
+        return 2048
+    return 128
+
+
 def _run_nvfp4_cake_attention(
     query: torch.Tensor,
     swa: torch.Tensor,
@@ -140,6 +155,8 @@ def _run_nvfp4_cake_attention(
     workspace: torch.Tensor,
     sink: torch.Tensor,
     scale: float,
+    *,
+    expand_prefill_chunks: bool = False,
 ) -> None:
     swa_indices = swa_indices.reshape(query.shape[0], -1).contiguous()
     extra_indices = extra_indices.reshape(query.shape[0], -1).contiguous()
@@ -168,8 +185,13 @@ def _run_nvfp4_cake_attention(
     logger.info_once("Using FlashInfer V4.1 mixed FP4 attention with Cake.")
     swa_view = _as_single_row_pages(swa, swa_span)
     extra_view = _as_single_row_pages(extra, extra_span)
-    for start in range(0, query.shape[0], 128):
-        chunk = slice(start, start + 128)
+    chunk_rows = 128
+    if expand_prefill_chunks:
+        chunk_rows = _cake_prefill_chunk_rows(
+            query.device, query.shape[1], extra_indices.shape[1], swa_indices.shape[1]
+        )
+    for start in range(0, query.shape[0], chunk_rows):
+        chunk = slice(start, start + chunk_rows)
         flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
             query=query[chunk],
             swa_kv_cache=swa_view,
@@ -848,14 +870,27 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         )
 
         transfer = vllm_config.kv_transfer_config
-        self.use_nvfp4_cake = self.kv_cache_dtype == "nvfp4_ds_mla" and (
-            transfer is None or transfer.is_kv_consumer or not transfer.is_kv_producer
+        sparse_backend = vllm_config.attention_config.dsv41_sm120_nvfp4_mla_backend
+        is_nvfp4 = self.kv_cache_dtype == "nvfp4_ds_mla"
+        if sparse_backend != "auto" and not is_nvfp4:
+            raise ValueError("Explicit SM120 mixed MLA requires nvfp4_ds_mla")
+        self.expand_cake_prefill_chunks = sparse_backend == "cake"
+        self.use_nvfp4_cake = self.expand_cake_prefill_chunks or (
+            is_nvfp4 and sparse_backend == "auto" and (
+                transfer is None
+                or transfer.is_kv_consumer
+                or not transfer.is_kv_producer
+            )
         )
         self.use_inline_nvfp4_prefill = (
             self.kv_mxfp8
             and not self.use_nvfp4_cake
             and has_flashinfer_sparse_mla_dsv41_inline()
         )
+        if sparse_backend == "inline" and not self.use_inline_nvfp4_prefill:
+            raise ValueError(
+                "Explicit inline SM120 mixed MLA requires the FlashInfer inline kernel"
+            )
 
         required_topk = _required_sm120_sparse_topk(vllm_config, self.window_size)
         if not has_flashinfer_sparse_mla_sm120_config(self.padded_heads, required_topk):
@@ -1255,6 +1290,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 self._get_workspace(q.device),
                 self.attn_sink,
                 self.scale,
+                expand_prefill_chunks=self.expand_cake_prefill_chunks,
             )
             return
         if self.kv_cache_dtype == "nvfp4_ds_mla" and not self.use_inline_nvfp4_prefill:
