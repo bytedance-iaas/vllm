@@ -2050,7 +2050,7 @@ def build_prefill_chunk_metadata(
     flashinfer_cu_seqlens_q = None
     flashinfer_q_causal_offsets = None
     if num_reqs == 1 and dcp_world_size == 1:
-        flashinfer_cu_seqlens_q = torch.tensor(
+        flashinfer_cu_seqlens_q = async_tensor_h2d(
             [0, output_query_len], dtype=torch.int32, device=device
         )
         # FlashInfer defines visibility as
