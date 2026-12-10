@@ -81,6 +81,7 @@ class TransferJob:
     is_promotion: bool
     req_context: ReqContext
     submit_time: float = field(default_factory=time.monotonic)
+    speculative_admission: bool = False
 
 
 @dataclass
@@ -243,6 +244,10 @@ class SecondaryTierManager(ABC):
     def can_stage_promotion(self, staged_jobs: int) -> bool:
         """Whether another job can be reserved before the next promotion flush."""
         return True
+
+    def can_stage_admission_promotion(self, staged_jobs: int) -> bool:
+        """Whether speculative admission can use this tier without delaying consumers."""
+        return self.can_stage_promotion(staged_jobs)
 
     def take_ready_promotions(
         self, staged_jobs: int

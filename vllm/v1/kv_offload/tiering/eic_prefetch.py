@@ -19,7 +19,6 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 # Advisory work shares the SDK owner with real lookups. Limit it to one RPC.
-_MAX_PROBE_PAGES = 256
 _PROBE_SECONDS = 0.04
 _MAX_HINT_AGE_SECONDS = 2.0
 
@@ -60,8 +59,10 @@ class EicPrefetchIntake:
     def submit(self, request: Request) -> None:
         if request.resumable or request.skip_reading_prefix_cache:
             return
-        pages = (request.num_prompt_tokens - 1) // 128
-        if not 2 <= pages <= _MAX_PROBE_PAGES or not self._eligible(request):
+        pages = min(
+            (request.num_prompt_tokens - 1) // 128, self._tier.advisory_page_budget
+        )
+        if pages < 2 or not self._eligible(request):
             return
         ticket = EicPrefetchTicket(
             request.request_id, time.monotonic() + _MAX_HINT_AGE_SECONDS

@@ -10,6 +10,24 @@ import pytest
 from vllm.v1.kv_offload.tiering.host_budget import HostByteBudget, RankByteBudget
 
 
+def test_speculative_leases_leave_capacity_for_foreground(tmp_path):
+    for budget in (HostByteBudget("reserved", 100, tmp_path), RankByteBudget(100)):
+        try:
+            speculative = budget.reserve(60, reserve_bytes=40)
+            assert speculative is not None
+            assert budget.reserve(1, reserve_bytes=40) is None
+            foreground = budget.reserve(40)
+            assert foreground is not None
+            assert budget.reserve(1) is None
+            foreground.release()
+            speculative.release()
+            restored = budget.reserve(100)
+            assert restored is not None
+            restored.release()
+        finally:
+            budget.close()
+
+
 def _reserve_then_exit(root: str, ready: Connection) -> None:
     budget = HostByteBudget("shared", 100, root)
     assert budget.reserve(100) is not None

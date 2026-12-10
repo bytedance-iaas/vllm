@@ -220,6 +220,12 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
                 self._num_evictable_cache_chunks -= 1
                 self._free_chunk(chunk)
 
+    def can_reserve_admission(self, chunks: int) -> bool:
+        # Speculation cannot evict cache or spend the capacity needed for
+        # a foreground restore and a write-back to make progress together.
+        reserve = max(chunks, self._num_chunks // 4, 1)
+        return 0 < chunks <= self._get_num_free_chunks() - reserve
+
     def prepare_read(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> LoadStoreSpec:
@@ -567,23 +573,26 @@ class TieringOffloadingManager(OffloadingManager):
                 or not context.load_tier_filter.allows(tier.medium, tier.locality)
             ):
                 continue
-            if context.req_id in pending or not tier.can_stage_promotion(len(pending)):
+            if context.req_id in pending or not tier.can_stage_admission_promotion(
+                len(pending)
+            ):
                 continue
+            missing = []
             for key in keys:
                 hit = self.primary_tier.lookup(key, context)
-                if hit is LookupResult.HIT:
-                    continue
-                if hit is LookupResult.HIT_PENDING or not self._initiate_promotion(
-                    tier_idx, key, context
-                ):
+                if hit is LookupResult.MISS:
+                    missing.append(key)
+                elif hit is not LookupResult.HIT:
                     break
-            if entry := self._pending_load_submissions.get(tier_idx, {}).pop(
-                context.req_id, None
-            ):
-                self._submit_promotion(tier_idx, tier, entry)
-                logger.info_once(
-                    "Promoting %s lookups between engine steps", tier.tier_type
-                )
+            else:
+                if self.primary_tier.can_reserve_admission(
+                    len(missing)
+                ) and self._initiate_promotion(tier_idx, missing, context):
+                    entry = self._pending_load_submissions[tier_idx].pop(context.req_id)
+                    self._submit_promotion(tier_idx, tier, entry, speculative=True)
+                    logger.info_once(
+                        "Promoting %s lookups between engine steps", tier.tier_type
+                    )
 
     @property
     def _transfer_jobs(self) -> dict[JobId, JobMetadata]:
@@ -879,7 +888,7 @@ class TieringOffloadingManager(OffloadingManager):
                     # Retry the known hit without pinning Host slots while the
                     # tier is busy. Existing jobs may take more pages.
                     return LookupResult.RETRY
-                promoted = self._initiate_promotion(i, key, req_context)
+                promoted = self._initiate_promotion(i, [key], req_context)
                 return LookupResult.MISS if not promoted else LookupResult.HIT_PENDING
             if result is LookupResult.RETRY:
                 any_retry = True
@@ -900,10 +909,10 @@ class TieringOffloadingManager(OffloadingManager):
     def _initiate_promotion(
         self,
         tier_idx: int,
-        key: OffloadKey,
+        keys: list[OffloadKey],
         req_context: ReqContext,
     ) -> bool:
-        """Queue a chunk for promotion from a secondary tier to the primary tier.
+        """Queue contiguous chunks for promotion from a secondary tier.
 
         Allocates space in the primary tier immediately (sets ref_cnt=-1 so
         subsequent lookups within the same step see the slot as in-flight),
@@ -913,7 +922,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         Args:
             tier_idx: The secondary tier index to promote from
-            key: Chunk to promote
+            keys: Missing chunks within the verified contiguous prefix.
             req_context: Per-request context forwarded to primary.prepare_write().
 
         Returns:
@@ -924,7 +933,7 @@ class TieringOffloadingManager(OffloadingManager):
         # Must happen immediately so primary.lookup() returns None (in-flight)
         # for this key on any subsequent lookup() call within the same step,
         # preventing duplicate promotion attempts.
-        primary_write_result = self.primary_tier.prepare_write([key], req_context)
+        primary_write_result = self.primary_tier.prepare_write(keys, req_context)
 
         if primary_write_result is None:
             # Primary tier is full; caller should treat the chunk as unavailable
@@ -968,7 +977,12 @@ class TieringOffloadingManager(OffloadingManager):
         self._pending_load_submissions.clear()
 
     def _submit_promotion(
-        self, tier_idx: int, tier: SecondaryTierManager, entry: PendingPromotion
+        self,
+        tier_idx: int,
+        tier: SecondaryTierManager,
+        entry: PendingPromotion,
+        *,
+        speculative: bool = False,
     ) -> None:
         job_id = self._next_job_id()
         job_metadata = TransferJob(
@@ -977,6 +991,7 @@ class TieringOffloadingManager(OffloadingManager):
             chunk_ids=np.array(entry.chunk_ids, dtype=np.int32),
             is_promotion=True,
             req_context=entry.req_context,
+            speculative_admission=speculative,
         )
         self._register_job(job_metadata, tier_idx)
         tier.submit_load(job_metadata)

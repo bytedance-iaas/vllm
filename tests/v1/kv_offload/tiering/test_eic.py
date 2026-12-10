@@ -581,7 +581,11 @@ def test_input_prefetch_respects_abort_and_a_local_prefix(cancel, resident):
         probes.extend(keys)
         return frozenset(keys)
 
-    tier = SimpleNamespace(submit_prefix_advisory=submit, lookup_prefix_advisory=exists)
+    tier = SimpleNamespace(
+        advisory_page_budget=2,
+        submit_prefix_advisory=submit,
+        lookup_prefix_advisory=exists,
+    )
     pool = BlockPool(2, enable_caching=True, hash_block_size=128)
     request = SimpleNamespace(
         request_id="read-ahead",
@@ -601,7 +605,7 @@ def test_input_prefetch_respects_abort_and_a_local_prefix(cancel, resident):
     if cancel:
         intake.cancel([request.request_id])
     pending[0]()
-    keys = [make_offload_key(block_hash, 4) for block_hash in request.block_hashes]
+    keys = [make_offload_key(block_hash, 4) for block_hash in request.block_hashes[:2]]
     if cancel or resident:
         assert not probes and not request.eic_prefetch_ticket.consume()
     else:
@@ -648,9 +652,9 @@ def transfer_only_manager(fake_eic_transport, tmp_path):
         manager.shutdown()
 
 
-@pytest.mark.parametrize("abort", [False, True])
+@pytest.mark.parametrize("terminal", ["consumed", "abort_inflight", "abort_ready"])
 def test_transfer_only_slot_remains_reserved_until_its_last_ack(
-    fake_eic_transport, transfer_only_manager, abort
+    fake_eic_transport, transfer_only_manager, terminal
 ):
     started, release = fake_eic_transport
     manager = transfer_only_manager
@@ -680,13 +684,13 @@ def test_transfer_only_slot_remains_reserved_until_its_last_ack(
         _wait_for(submitted)
         with manager.lock:
             assert primary._get_num_free_chunks() == initial_free - 1
-            if abort:
+            if terminal == "abort_inflight":
                 manager.on_request_finished(ctx)
                 manager.poll_tiers()
                 assert primary.lookup(key, ctx) is LookupResult.MISS
                 assert primary._get_num_free_chunks() == initial_free - 1
         release.set()
-        if not abort:
+        if terminal != "abort_inflight":
 
             def ready():
                 with manager.lock:
@@ -695,12 +699,13 @@ def test_transfer_only_slot_remains_reserved_until_its_last_ack(
 
             _wait_for(ready)
             with manager.lock:
-                manager.prepare_load([key], ctx)
-                manager.prepare_load([key], ctx)
-                manager.complete_load([key], ctx)
-                assert primary.lookup(key, ctx) is LookupResult.HIT
-                assert primary._get_num_free_chunks() == initial_free - 1
-                manager.complete_load([key], ctx)
+                if terminal == "consumed":
+                    manager.prepare_load([key], ctx)
+                    manager.prepare_load([key], ctx)
+                    manager.complete_load([key], ctx)
+                    assert primary.lookup(key, ctx) is LookupResult.HIT
+                    assert primary._get_num_free_chunks() == initial_free - 1
+                    manager.complete_load([key], ctx)
                 manager.on_request_finished(ctx)
         wait_for_slots(initial_free)
         with manager.lock:

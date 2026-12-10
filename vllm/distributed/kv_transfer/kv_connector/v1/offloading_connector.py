@@ -136,20 +136,19 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         ):
             return
 
-        if tier.admission_promotion_enabled and not manager.primary_tier.transfer_only:
+        if tier.admission_promotion_enabled:
             self._admission_prefix_tier = tier
-        if not manager.primary_tier.transfer_only:
-            return
+        elif manager.primary_tier.transfer_only:
 
-        def eligible(request: Request) -> bool:
-            params = request.kv_transfer_params
-            return not params or (
-                "kv_load_tiers" not in params and "max_load_tokens" not in params
+            def eligible(request: Request) -> bool:
+                params = request.kv_transfer_params
+                return not params or (
+                    "kv_load_tiers" not in params and "max_load_tokens" not in params
+                )
+
+            self._request_prefetcher = EicPrefetchIntake(
+                tier, gpu_block_pool, group.group_idx, group.hashes_per_chunk, eligible
             )
-
-        self._request_prefetcher = EicPrefetchIntake(
-            tier, gpu_block_pool, group.group_idx, group.hashes_per_chunk, eligible
-        )
 
     def get_request_prefetcher(self) -> KVRequestPrefetcher | None:
         return self._request_prefetcher
@@ -212,7 +211,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if (
             request.resumable
             or request.skip_reading_prefix_cache
-            or not 131_072 <= request.num_prompt_tokens <= 600_000
+            or not tier.accepts_admission_prompt(request.num_prompt_tokens)
             or "kv_load_tiers" in params
             or "max_load_tokens" in params
         ):

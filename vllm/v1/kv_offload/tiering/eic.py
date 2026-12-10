@@ -770,7 +770,9 @@ class EicTierManager(SecondaryTierManager):
             and read_lanes
         )
         self.admission_promotion_enabled = bool(
-            direct_pages and read_lanes and os.getenv("EIC_ADMISSION_PROMOTION") == "1"
+            direct_pages
+            and min(read_lanes, self._max_pending_reads) > 1
+            and os.getenv("EIC_ADMISSION_PROMOTION") == "1"
         )
         self._early_promotions: Queue[tuple[ReqContext, list[OffloadKey]]] | None = (
             Queue(maxsize=max(16, 2 * read_lanes))
@@ -1986,6 +1988,16 @@ class EicTierManager(SecondaryTierManager):
 
         self.submit_prefix_advisory(verify_prefix)
 
+    def accepts_admission_prompt(self, prompt_tokens: int) -> bool:
+        pages = (prompt_tokens - 1) // 128
+        return self.admission_promotion_enabled and (
+            prompt_tokens >= self._read_min_prompt_tokens
+            and (
+                self._host_budget is None
+                or pages * self._staging_stride <= self._host_budget.capacity_bytes // 2
+            )
+        )
+
     def admission_ready_endpoints(
         self, context: ReqContext
     ) -> tuple[OffloadKey, OffloadKey] | None:
@@ -2005,6 +2017,10 @@ class EicTierManager(SecondaryTierManager):
 
     def submit_prefix_advisory(self, probe: Callable[[], None]) -> bool:
         return self._lookup.submit_prefetch(probe)
+
+    @property
+    def advisory_page_budget(self) -> int:
+        return self._lookup_batch_keys
 
     def lookup_prefix_advisory(
         self, keys: list[OffloadKey], budget: float
@@ -2133,13 +2149,21 @@ class EicTierManager(SecondaryTierManager):
         # A queued or retired read holds Host L2 until it is safe to release.
         return self._pending_reads + staged_jobs < self._max_pending_reads
 
+    def can_stage_admission_promotion(self, staged_jobs: int) -> bool:
+        if not self.admission_promotion_enabled:
+            return self.can_stage_promotion(staged_jobs)
+        if not self._direct_pages or not self._read_lane_count:
+            return False
+        available = min(self._max_pending_reads, self._read_lane_count)
+        return self._pending_reads + staged_jobs < available - 1
+
     def take_ready_promotions(
         self, staged_jobs: int
     ) -> Iterable[tuple[ReqContext, list[OffloadKey]]]:
         queue = self._early_promotions
         if queue is None:
             return
-        while self.can_stage_promotion(staged_jobs):
+        while self.can_stage_admission_promotion(staged_jobs):
             try:
                 context, prefix = queue.get_nowait()
             except Empty:
@@ -2253,7 +2277,11 @@ class EicTierManager(SecondaryTierManager):
         else:
             decision_deadline = deadline = self._deadline(self._write_timeout_ms)
         if self._host_budget is not None:
-            lease = self._host_budget.reserve(transfer_bytes)
+            if job.speculative_admission:
+                spare = max(transfer_bytes, self._host_budget.capacity_bytes // 4)
+                lease = self._host_budget.reserve(transfer_bytes, reserve_bytes=spare)
+            else:
+                lease = self._host_budget.reserve(transfer_bytes)
             if lease is None:
                 logger.info(
                     "EIC host byte budget rejected job %d (%s)",

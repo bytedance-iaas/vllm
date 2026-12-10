@@ -38,9 +38,11 @@ class RankByteBudget:
         self._leases: set[RankByteLease] = set()
         self._closed = False
 
-    def reserve(self, nbytes: int) -> RankByteLease | None:
+    def reserve(self, nbytes: int, *, reserve_bytes: int = 0) -> RankByteLease | None:
+        if reserve_bytes < 0:
+            raise ValueError("Reserved capacity must be non-negative")
         with self._lock:
-            if self._closed or not 0 < nbytes <= self._remaining:
+            if self._closed or not 0 < nbytes <= self._remaining - reserve_bytes:
                 return None
             lease = RankByteLease(self, nbytes)
             self._leases.add(lease)
@@ -171,12 +173,14 @@ class HostByteBudget:
                 os.close(fd)
         return usage
 
-    def reserve(self, nbytes: int) -> HostByteLease | None:
+    def reserve(self, nbytes: int, *, reserve_bytes: int = 0) -> HostByteLease | None:
+        if reserve_bytes < 0:
+            raise ValueError("Reserved capacity must be non-negative")
         if nbytes <= 0 or nbytes > self.capacity_bytes:
             return None
         with self._gate():
             usage = self._reap_and_measure()
-            if usage + nbytes > self.capacity_bytes:
+            if usage + nbytes + reserve_bytes > self.capacity_bytes:
                 return None
             path = self._path / f"lease-{uuid.uuid4().hex}"
             fd = os.open(
