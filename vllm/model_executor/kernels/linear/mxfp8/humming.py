@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import Any
+
 import torch
 
 from vllm.model_executor.layers.quantization.utils.humming import (
@@ -132,7 +134,9 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
         )
         for name, tensor in tensors.items():
             replace_parameter(layer, name, tensor)
-        self.compute_config = {"gemm_type": GemmType.GROUPED_CONTIGUOUS.value}
+        self.grouped_compute_config: dict[str, Any] = {
+            "gemm_type": GemmType.GROUPED_CONTIGUOUS.value
+        }
         self.locks = create_humming_locks(weight.device)
         self.group_ids = torch.arange(
             groups + 1, device=weight.device, dtype=torch.int32
@@ -174,7 +178,7 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
                 if m <= self.max_cached_rows
                 else self.group_ids * m
             )
-        compute_config = self.compute_config
+        compute_config = self.grouped_compute_config
         if self.use_interleaved_output:
             compute_config = {
                 **compute_config,
