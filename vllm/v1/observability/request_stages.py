@@ -8,7 +8,7 @@ from time import monotonic_ns
 
 from vllm.v1.observability.level import ENGINE_LEVEL, ObsLevel
 
-REQUEST_STAGE_SLOTS = 16
+REQUEST_STAGE_SLOTS = 17
 RECORD_REQUEST_STAGES = ENGINE_LEVEL is not None and ENGINE_LEVEL >= ObsLevel.L1_STEP
 
 
@@ -29,6 +29,7 @@ class RequestStage(IntEnum):
     EIC_ADMISSION_LOOKUP_START = 13
     EIC_ADMISSION_LOOKUP_DONE = 14
     FULL_STEP_ASYNC_LOAD = 15
+    EIC_LOAD_ENQUEUED = 16
 
 
 class RequestStageSpan:

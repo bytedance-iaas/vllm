@@ -2274,6 +2274,8 @@ class EicTierManager(SecondaryTierManager):
                 progress.economic_deadline = deadline
         with self._read_admission_lock:
             self._pending_reads += int(load)
+            if load and (span := job.req_context.stage_span) is not None:
+                span.mark_first(RequestStage.EIC_LOAD_ENQUEUED)
             try:
                 future = executor.submit(
                     self._transfer, job, deadline, load=load, progress=progress
