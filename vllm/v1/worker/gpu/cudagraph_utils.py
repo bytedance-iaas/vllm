@@ -55,6 +55,9 @@ from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatche
 from vllm.v1.worker.utils import AttentionGroup, clear_layer_kv_caches
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.humming_mega_moe import (
+        HummingMegaMoESession,
+    )
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
@@ -83,6 +86,8 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+    # Separate communication protocol; short extends keep ordinary graphs.
+    humming_mega_moe_pure_decode: bool = False
 
 
 def make_cudagraph_stats(
@@ -178,6 +183,9 @@ class CudaGraphManager:
         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
+        self.humming_mega_moe_session: HummingMegaMoESession | None = None
+        self.humming_mega_moe_inventory: tuple = ()
+        self.humming_mega_moe_replay_hits = 0
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
 
         self._graphs_captured = False
@@ -218,6 +226,27 @@ class CudaGraphManager:
                 case_idx += 1
             dispatch_map[n] = captured_with_lora[case_idx]
         return dispatch_map, captured_with_lora[-1]
+
+    def add_humming_mega_moe_candidates(self) -> None:
+        """Add decode graph variants after admission on every EP rank."""
+        from vllm.model_executor.layers.fused_moe.humming_mega_moe import admit_graph
+
+        twins = {}
+        for desc in self._capture_descs.get(CUDAGraphMode.FULL, []):
+            if desc.humming_mega_moe_pure_decode:
+                continue
+            twin = replace(desc, humming_mega_moe_pure_decode=True)
+            if admit_graph(self, twin):
+                twins[desc] = twin
+        captures = self._capture_descs.get(CUDAGraphMode.FULL, [])
+        captures.extend(twin for twin in twins.values() if twin not in captures)
+        for candidates in self._candidates.values():
+            candidates[:] = [
+                variant
+                for desc in candidates
+                if not desc.humming_mega_moe_pure_decode
+                for variant in ((twins[desc], desc) if desc in twins else (desc,))
+            ]
 
     def _resolve_effective_loras(self, num_active_loras: int) -> int:
         """Map an actual active-LoRA count to its captured graph case."""
@@ -460,11 +489,18 @@ class CudaGraphManager:
                 if is_global_first_rank():
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
                 for desc in descs:
+                    from vllm.model_executor.layers.fused_moe.humming_mega_moe import (
+                        admit_graph,
+                        capture_scope,
+                        configure_graph,
+                    )
+
                     # Prepare inputs and get forward function
                     forward_fn = create_forward_fn(desc, warmup=True)
 
                     # Warmup
-                    forward_fn(CUDAGraphMode.NONE)
+                    with capture_scope(self, desc):
+                        forward_fn(CUDAGraphMode.NONE)
 
                     # Capture
                     logger.debug(
@@ -486,7 +522,7 @@ class CudaGraphManager:
                         assert desc not in self.graphs, (
                             f"Graph already captured for {desc}"
                         )
-                        graph = torch.cuda.CUDAGraph()
+                        graph = torch.cuda.CUDAGraph(keep_graph=admit_graph(self, desc))
                         # Sync offloader's copy stream before capture.
                         # Ensure any pre-capture prefetches from offloader are complete.
                         get_offloader().sync_prev_onload()
@@ -495,6 +531,7 @@ class CudaGraphManager:
                             free_before = torch.accelerator.get_memory_info()[0]
                         with (
                             capture_pool(self.pool, self.vllm_config) as pool,
+                            capture_scope(self, desc) as mega_moe_scope,
                             torch.cuda.graph(
                                 graph, pool, stream=self._capture_stream(desc)
                             ),
@@ -505,6 +542,8 @@ class CudaGraphManager:
                             # forks copy_stream, but wait_prefetch only happens in
                             # the next forward pass.
                             get_offloader().join_after_forward()
+                        if mega_moe_scope is not None:
+                            configure_graph(graph, mega_moe_scope)
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
                             free_after = torch.accelerator.get_memory_info()[0]
@@ -528,12 +567,18 @@ class CudaGraphManager:
         num_active_loras: int,
         max_query_len: int | None = None,
         num_ubatches: int = 1,
+        humming_mega_moe_pure_decode: bool = False,
     ) -> BatchExecutionDescriptor:
         """Find matching cudagraph descriptor from priority-ordered candidates."""
         effective_loras = self._resolve_effective_loras(num_active_loras)
         key = (num_tokens, effective_loras)
         if self._graphs_captured and num_tokens > 0 and key in self._candidates:
             for desc in self._candidates[key]:
+                if (
+                    desc.humming_mega_moe_pure_decode
+                    and not humming_mega_moe_pure_decode
+                ):
+                    continue
                 if _is_compatible(
                     desc,
                     num_reqs,
@@ -566,6 +611,20 @@ class CudaGraphManager:
         # while those copies are still in flight.
         get_offloader().sync_prev_onload()
         self.graphs[desc].replay()
+        if desc.humming_mega_moe_pure_decode:
+            assert self.humming_mega_moe_session is not None
+            self.humming_mega_moe_replay_hits += 1
+            if (
+                self.humming_mega_moe_replay_hits == 1
+                or self.humming_mega_moe_replay_hits % 100 == 0
+            ):
+                logger.info(
+                    "humming-mega-moe target replay: rank=%d hits=%d "
+                    "rows=%d main_layers=40",
+                    self.humming_mega_moe_session.rank,
+                    self.humming_mega_moe_replay_hits,
+                    desc.num_tokens,
+                )
 
     def init_breakable_cg_runner(
         self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None

@@ -322,6 +322,19 @@ except Exception as e:
 
 ### DeepSeek V4.1 Decode on SM120 PCIe GPUs
 
+On SM120, set `--kv-cache-dtype nvfp4_ds_mla` on both Prefill and Decode to
+store DeepSeek V4.1 compressed KV as inline 288-byte NVFP4 records. The sliding
+window uses inline 528-byte MXFP8 records. With this dtype, the
+`FLASHINFER_MLA_SPARSE_DSV41` backend uses FlashInfer Cake for attention over
+both caches on Decode and standalone engines. Cake reads the packed caches and
+dequantizes them to BF16 on chip. This path requires a FlashInfer build with
+SM120 DeepSeek V4.1 mixed-cache Cake attention.
+
+A producer-only Prefill engine uses FlashInfer for sliding-window attention
+and SM120 NVFP4 tensor cores for compressed attention. This path requires
+Triton with SM120 NVFP4 `dot_scaled` support. Use the same KV cache and indexer
+cache formats on both engines for P/D KV transfer.
+
 For a single-node, TP1 DP8/EP8 DeepSeek-V4.1 Decode group, build the
 [DeepEP v2 PCIe Magic extension](../../tools/ep_kernels/deepep_sm120_pcie)
 against the serving image's CUDA, PyTorch and NCCL. Select
@@ -337,3 +350,49 @@ dedicated replay graphs for mixed live Decode and resumed Prefill rows with
 on the graph decision and bucket. Configure `decoder_replay_cudagraph_capture_sizes`
 separately from ordinary Decode buckets. The validated deployment uses SM120
 FP8 indexer support for adaptive verification and enables post-DP refill.
+
+#### humming-mega-moe
+
+`TK300_HUMMING_MEGA_MOE=1` opts the V2 GPU runner into humming-mega-moe, the retained R35 decode
+implementation. Build the assets from
+[`tools/ep_kernels/humming-mega-moe`](../../tools/ep_kernels/humming-mega-moe/README.md) and make the
+same complete bundle available at `TK300_HUMMING_MEGA_MOE_ASSETS` on every EP rank.
+`TK300_HUMMING_MEGA_MOE_MAX_SOURCE_ROWS` bounds padded source rows per rank: the defaults
+and hard limits are 96 for DEP32 and 192 for DEP16. A batch whose padded
+graph exceeds the limit uses the ordinary path.
+
+This component requires SM120, Humming FP4/UE8M0 expert weights, top-k 6, BF16 input and
+output, hidden size 5120, intermediate size 2304, SiLU with clamp 10, TP1,
+SP1 and `FULL_DECODE_ONLY`. The main model must have 40 routed layers.
+DEP32 requires two consecutive groups of 16 ranks on two hosts, with NCCL
+physical domains `(2, 16)`. It supports 384 physical experts without EPLB,
+or 416 with EPLB and 32 redundant slots. The source builder supplies the
+latter geometry. DEP16 accepts the retained 384-expert/24-slot bundle.
+LoRA, DBO, other quantization/activation layouts and other geometries are
+not admitted.
+
+```bash
+export TK300_HUMMING_MEGA_MOE=1
+export TK300_HUMMING_MEGA_MOE_ASSETS=/absolute/path/to/humming-mega-moe-assets
+export TK300_HUMMING_MEGA_MOE_MAX_SOURCE_ROWS=96
+# Use the DeepEP v2 PCIe configuration above with the V2 GPU runner,
+# FULL_DECODE_ONLY, DEP32, and EPLB num_redundant_experts=32.
+```
+
+The historical `TK300_R35_MEGAMOE`, `TK300_R35_ASSETS` and
+`TK300_R35_MAX_SOURCE_ROWS` settings remain accepted as aliases. Each canonical
+setting takes precedence over its alias, including an explicit disable with `0`.
+
+Admission runs after loading and repacking all main-model expert weights.
+Every EP rank compares its geometry, complete layer inventory, asset hashes,
+ABI and topology before creating the native0 collective. If any rank cannot
+admit the component, all ranks retain ordinary graphs and log the reason. The private
+native extension does not replace stock DeepEP.
+
+Pure decode receives a separate graph descriptor. DP synchronization checks
+that no participating rank has prefill before selecting it. Prefill, mixed
+batches, draft execution and unsupported graph sizes retain their original
+paths. During capture, all 40 W13/W2 nodes are checked, and only W13 receives
+the retained 60 MiB persisting-L2 weight window. Look for
+`humming-mega-moe target admitted` and `humming-mega-moe target replay` to confirm
+activation. Set `TK300_HUMMING_MEGA_MOE=0` and restart to disable it.

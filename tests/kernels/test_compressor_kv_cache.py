@@ -42,6 +42,123 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
 from .test_fused_indexer_q_rope_quant import quantize_to_mxfp4
 
 
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(120), reason="SM12x only"
+)
+def test_v41_sm120_cake_attention_reads_two_packed_caches():
+    from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
+        _run_nvfp4_cake_attention,
+    )
+
+    swa = torch.zeros((80, 528), device="cuda", dtype=torch.uint8).as_strided(
+        (2, 32, 528), (48 * 528, 528, 1)
+    )
+    swa[..., :512] = 0x38  # E4M3 1.0.
+    swa[0, :, 512:] = 127
+    swa[1, :, 512:] = 128  # UE8M0 scale 2.0.
+    compressed = torch.zeros((80, 288), device="cuda", dtype=torch.uint8).as_strided(
+        (2, 32, 288), (48 * 288, 288, 1)
+    )
+    compressed[..., :256] = 0x22  # E2M1 1.0 in both nibbles.
+    compressed[0, :, 256:] = 0x38
+    compressed[1, :, 256:] = 0x44  # E4M3 scale 3.0.
+    # Repeat the four cases so the last group crosses the workspace chunk limit.
+    repeats = 33
+    query = torch.zeros((4 * repeats, 64, 512), device="cuda", dtype=torch.bfloat16)
+    swa_indices = torch.full((4 * repeats, 128), 32, device="cuda", dtype=torch.int32)
+    compressed_indices = torch.full(
+        (4 * repeats, 512), 32, device="cuda", dtype=torch.int32
+    )
+    swa_lengths = torch.tensor([3, 1, 0, 0] * repeats, device="cuda", dtype=torch.int32)
+    compressed_lengths = torch.tensor(
+        [65, 0, 1, 0] * repeats, device="cuda", dtype=torch.int32
+    )
+    sink = torch.zeros((64,), device="cuda", dtype=torch.float32)
+    output = torch.empty_like(query)
+    workspace = torch.empty(128 * 1024 * 1024, device="cuda", dtype=torch.uint8)
+
+    def run():
+        _run_nvfp4_cake_attention(
+            query,
+            swa,
+            compressed,
+            swa_indices,
+            compressed_indices,
+            swa_lengths,
+            compressed_lengths,
+            output,
+            workspace,
+            sink,
+            512**-0.5,
+        )
+
+    run()
+    expected = torch.tensor(
+        [(3 * 2 + 65 * 3) / (3 + 65 + 1), 1.0, 1.5, 0.0] * repeats,
+        dtype=output.dtype,
+        device=output.device,
+    )
+    torch.testing.assert_close(
+        output, expected[:, None, None].expand_as(output), atol=0, rtol=0
+    )
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    compressed_indices[-2].zero_()
+    compressed_lengths[-2] = 2
+    swa_indices[-1].zero_()
+    swa_lengths[-1] = 1
+    graph.replay()
+    expected[-2] = 2 / 3
+    expected[-1] = 0.5
+    torch.testing.assert_close(
+        output, expected[:, None, None].expand_as(output), atol=0, rtol=0
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(120), reason="SM12x only"
+)
+def test_v41_sm120_nvfp4_attention_packed_pages_and_graph():
+    from vllm.models.deepseek_v41.nvidia.ops.sm120_nvfp4_attention import (
+        merge_sm120_nvfp4_attention,
+    )
+
+    # Use non-unit and distinct per-token scales so row-pitch mistakes or
+    # applying the scales along the wrong axis change the result.
+    cache = torch.empty_strided(
+        (2, 32, 288), (48 * 288, 288, 1), device="cuda", dtype=torch.uint8
+    )
+    cache[..., :256] = 0x22  # E2M1 1.0 in each nibble.
+    cache[0, :, 256:] = 0x38  # E4M3 1.0
+    cache[1, :, 256:] = 0x40  # E4M3 2.0
+    query = torch.zeros((2, 8, 512), device="cuda", dtype=torch.bfloat16)
+    indices = torch.tensor([[0] * 65, [32] * 65], device="cuda", dtype=torch.int32)
+    lengths = torch.tensor([65, 0], device="cuda", dtype=torch.int32)
+    output = torch.zeros_like(query)
+    swa_lse = torch.zeros((2, 8), device="cuda")
+
+    def run():
+        output.zero_()
+        merge_sm120_nvfp4_attention(
+            query, cache, indices, lengths, output, swa_lse, 512**-0.5
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    indices[0].fill_(32)
+    lengths[1] = 1
+    graph.replay()
+    # A length-zero split has no mass. Each valid logit is 0, and SWA
+    # contributes one unit of mass and a zero value.
+    expected = torch.stack(
+        [torch.full_like(output[0], 2 * 65 / 66), torch.ones_like(output[1])]
+    )
+    torch.testing.assert_close(output, expected, atol=0.02, rtol=0)
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
 @pytest.mark.parametrize(
     "cache_dtype,kv_mxfp8",
