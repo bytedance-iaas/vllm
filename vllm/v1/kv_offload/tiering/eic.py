@@ -203,7 +203,7 @@ class EicTierManager(SecondaryTierManager):
         batch_chunks: int = 8,
         max_queued_jobs: int = 64,
         max_store_pages_per_job: int = 0,
-        cuda_id: int = 0,
+        cuda_id: int | None = None,
         deduplicate_replicated_groups: bool = False,
         backpressure_detector: BackpressureDetector | None = None,
         read_lanes: int = 0,
@@ -486,6 +486,24 @@ class EicTierManager(SecondaryTierManager):
             self._resources.callback(self._deinit, storage)
             return _EicClient(storage)
 
+        staging_device = None
+        if (
+            cuda_id is None
+            and rank_local_host_budget
+            and self._ranks == 1
+            and torch.cuda.device_count() > 1
+        ):
+            # MP schedulers can see every local DP device. Pin each replica's
+            # buffers on its own device to avoid retaining every CUDA context on GPU 0.
+            staging_device = config.parallel.data_parallel_rank_local
+        if staging_device is not None:
+            logger.info(
+                "EIC staging uses CUDA device %d for DP replica %d",
+                staging_device,
+                config.parallel.data_parallel_index,
+            )
+        registration_device = cuda_id if cuda_id is not None else staging_device or 0
+
         def open_lane() -> _EicLane:
             client = open_client()
             staging = torch.empty(
@@ -497,20 +515,21 @@ class EicTierManager(SecondaryTierManager):
             registered.append(staging.data_ptr(), view.nbytes, True)
             memory_info = sdk.MemoryInfo()
             memory_info.type = sdk.MemoryType.MEMORY_CUDA
-            memory_info.cuda_id = cuda_id
+            memory_info.cuda_id = registration_device
             if client.storage.register_memory(registered, memory_info) is not True:
                 raise RuntimeError("EIC staging registration failed")
             self._resources.callback(client.storage.unregister_memory, registered)
             return _EicLane(client, staging, view)
 
         try:
-            self._write_lane = open_lane()
-            self._read_lanes: SimpleQueue[_EicLane] = SimpleQueue()
-            for _ in range(read_lanes):
-                self._read_lanes.put(open_lane())
-            self._lookup_client = (
-                open_client() if read_lanes else self._write_lane.client
-            )
+            with torch.cuda.device(staging_device):
+                self._write_lane = open_lane()
+                self._read_lanes: SimpleQueue[_EicLane] = SimpleQueue()
+                for _ in range(read_lanes):
+                    self._read_lanes.put(open_lane())
+                self._lookup_client = (
+                    open_client() if read_lanes else self._write_lane.client
+                )
         except BaseException:
             try:
                 self._resources.close()
