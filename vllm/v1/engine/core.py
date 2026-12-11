@@ -30,6 +30,9 @@ from vllm.distributed import (
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pd_terminal import (
+    make_pd_terminal_journal,
+)
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -136,6 +139,7 @@ class EngineCore:
         load_general_plugins()
 
         self.vllm_config = vllm_config
+        self._pd_terminal_journal = make_pd_terminal_journal(vllm_config)
         if not vllm_config.parallel_config.data_parallel_rank_local:
             logger.info(
                 "Initializing a V1 LLM engine (v%s) with config: %s",
@@ -541,8 +545,17 @@ class EngineCore:
                 fences[fence_key] = now + 14400
             self.abort_requests(list(matched))
         held = any(req_id in sched.requests for req_id in matched)
+        terminal_producer_epoch = None
         if transfer_id is not None:
             held |= transfer_id in sched.pd_transfer_free_fences
+            if self._pd_terminal_journal is not None and producer_epoch is not None:
+                bound = sched.kv_cache_manager.pd_bound_request(
+                    transfer_id, producer_epoch
+                )
+                if bound and self._pd_terminal_journal.has_success(
+                    transfer_id, producer_epoch, bound
+                ):
+                    terminal_producer_epoch = producer_epoch
         return {
             "epoch": epoch,
             "rank": self.vllm_config.parallel_config.data_parallel_index,
@@ -551,6 +564,7 @@ class EngineCore:
             "pending_page_fences": len(sched.pd_transfer_free_fences),
             "held": held,
             "cancel_fenced": cancel_fenced,
+            "terminal_producer_epoch": terminal_producer_epoch,
             "block_groups": self.get_kv_cache_group_metadata(),
             "page_group_limits": sched.kv_cache_manager.get_pd_page_group_limits(
                 tuple(matched) if transfer_id is not None else ()
@@ -590,6 +604,11 @@ class EngineCore:
                 producer_epoch,
             )
         else:
+            bound = (
+                manager.pd_bound_request(transfer_id, producer_epoch)
+                if producer_epoch is not None and self._pd_terminal_journal is not None
+                else None
+            )
             held_by_request = any(
                 (request.kv_transfer_params or {}).get("transfer_id") == transfer_id
                 for request in scheduler.requests.values()
@@ -599,6 +618,10 @@ class EngineCore:
                 and transfer_id not in scheduler.pd_transfer_free_fences
                 and manager.release_pd_pages(transfer_id, producer_epoch)
             )
+            if result["released"] and bound:
+                assert producer_epoch is not None
+                assert self._pd_terminal_journal is not None
+                self._pd_terminal_journal.discard(transfer_id, producer_epoch, bound)
         return result
 
     def get_kv_cache_group_metadata(self) -> list[dict[str, int | str | None]]:

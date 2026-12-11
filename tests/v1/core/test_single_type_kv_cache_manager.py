@@ -6,6 +6,9 @@ import random
 import pytest
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pd_terminal import (
+    PDTerminalJournal,
+)
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
@@ -433,6 +436,22 @@ def test_pd_page_hold_rejects_a_retired_producer_after_rebind():
     assert not manager.release_pd_pages("transfer")
     assert manager.bind_pd_pages("transfer", "new", 24, "prefill-new")
     assert manager.release_pd_pages("transfer", "prefill-new")
+
+
+def test_pd_terminal_receipt_survives_reopen_and_binds_local_request(tmp_path):
+    journal = PDTerminalJournal(tmp_path, "decode-current")
+    assert not journal.has_success("t", "prefill-current", "request")
+    journal.record_success("t", "prefill-current", "request")
+    journal.record_success("t", "prefill-current", "request")
+
+    reopened = PDTerminalJournal(tmp_path, "decode-current")
+    assert reopened.has_success("t", "prefill-current", "request")
+    assert not reopened.has_success("t", "prefill-retired", "request")
+    assert not reopened.has_success("t", "prefill-current", "request-retried")
+    replacement = PDTerminalJournal(tmp_path, "decode-replacement")
+    assert not replacement.has_success("t", "prefill-current", "request")
+    reopened.discard("t", "prefill-current", "request")
+    assert not journal.has_success("t", "prefill-current", "request")
 
 
 def test_pd_page_holds_credit_a_physically_shared_prefix_after_adoption():

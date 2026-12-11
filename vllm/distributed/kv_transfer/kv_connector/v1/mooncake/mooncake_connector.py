@@ -12,7 +12,7 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Collection
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from functools import partial
 from hashlib import sha256
@@ -58,6 +58,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pcp_sender import (
     PCPSenderDirectory,
     WriterUnsettledError,
     resolve_sender_devices,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pd_terminal import (
+    make_pd_terminal_journal,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.readback_audit import (
     MooncakeReadbackAudit,
@@ -792,6 +795,7 @@ class PullReqMeta:
     expire_time: float = float("inf")
     # Designed for one D pairing to multiple P
     pull_tasks_count: int = 0
+    completed_writers: set[str] = field(default_factory=set)
     # Set once any worker reports a failure, so a success from another worker
     # for the same request is not counted afterwards.
     failed: bool = False
@@ -1589,6 +1593,7 @@ class MooncakeConnectorWorker:
         self.hostname = get_ip()
 
         assert (kv_transfer_config := vllm_config.kv_transfer_config)
+        self._pd_terminal_journal = make_pd_terminal_journal(vllm_config)
         parallel_config = vllm_config.parallel_config
         self.pcp_rank = (
             get_pcp_group().rank_in_group
@@ -3376,7 +3381,7 @@ class MooncakeConnectorWorker:
                             response.err_msg or "transfer error",
                         )
                         return
-                    self.process_pulling_result(response, pull_metas)
+                    self.process_pulling_result(response, pull_metas, worker_addr)
                     if response.status == MooncakeXferResponseStatus.FINISH:
                         break
         except zmq.ContextTerminated:
@@ -3433,12 +3438,18 @@ class MooncakeConnectorWorker:
         self,
         response: MooncakeXferResponse,
         pull_metas: dict[ReqId, PullReqMeta],
+        worker_addr: str,
     ):
         ok_reqs: list[ReqId] = response.ok_reqs or []
+        failed_reqs = set(response.err_reqs or ())
 
         for req_id in ok_reqs:
             pull_meta = pull_metas[req_id]
-            if pull_meta.failed:
+            if (
+                pull_meta.failed
+                or req_id in failed_reqs
+                or worker_addr in pull_meta.completed_writers
+            ):
                 continue
             if pull_meta.block_ranges is not None and not response.block_ranges_applied:
                 self._handle_failed_recv(
@@ -3448,8 +3459,15 @@ class MooncakeConnectorWorker:
                 )
                 continue
             # No race because we are in async loop.
+            pull_meta.completed_writers.add(worker_addr)
             pull_meta.pull_tasks_count -= 1
             if pull_meta.pull_tasks_count == 0 and pull_meta.awaiting_kvs:
+                if self._pd_terminal_journal is not None:
+                    self._pd_terminal_journal.record_success(
+                        pull_meta.transfer_id,
+                        pull_meta.remote_engine_id,
+                        pull_meta.d_req_id,
+                    )
                 self.finished_recving_reqs.add(pull_meta.d_req_id)
                 if self._observe_d_ready:
                     logger.info(

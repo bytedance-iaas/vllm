@@ -856,6 +856,10 @@ class KVCacheManager:
             or hold.producer_epoch == producer_epoch
         )
 
+    def pd_bound_request(self, transfer_id: str, producer_epoch: str) -> str | None:
+        hold = self._pd_page_holds.get(transfer_id)
+        return hold.request_id if hold and hold.producer_epoch == producer_epoch else None
+
     def bind_pd_pages(
         self,
         transfer_id: str,
