@@ -383,7 +383,10 @@ def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
 
 
 @pytest.mark.parametrize("queue_depth", [None, 4])
-def test_eic_promotions_reap_between_steps(fake_eic_transport, tmp_path, queue_depth):
+def test_eic_promotions_reap_between_steps(
+    fake_eic_transport, tmp_path, queue_depth, monkeypatch
+):
+    monkeypatch.setenv("EIC_ADMISSION_PROMOTION", "1")
     started, release = fake_eic_transport
     tier_config = {
         "type": "eic",
@@ -447,14 +450,19 @@ def test_eic_promotions_reap_between_steps(fake_eic_transport, tmp_path, queue_d
 
     try:
         with manager.lock:
+            tier = manager.secondary_tiers[0]
+            assert tier.can_stage_admission_promotion(0)
+            assert tier.can_stage_admission_promotion(1) == (queue_depth is not None)
+            assert not tier.can_stage_admission_promotion(3)
             for _, ctx in requests:
                 manager.on_new_request(ctx)
         _wait_for(stage_promotions)
         assert started[0].wait(3)
+        with manager.lock:
+            assert not tier.can_stage_admission_promotion(0)
         if queue_depth:
             assert started[1].wait(3)
             with manager.lock:
-                tier = manager.secondary_tiers[0]
                 assert not tier.can_stage_promotion(0)
                 # Cancel both a real transfer and a queued job.
                 manager.on_request_finished(contexts[0])

@@ -2154,8 +2154,13 @@ class EicTierManager(SecondaryTierManager):
             return self.can_stage_promotion(staged_jobs)
         if not self._direct_pages or not self._read_lane_count:
             return False
-        available = min(self._max_pending_reads, self._read_lane_count)
-        return self._pending_reads + staged_jobs < available - 1
+        # Staged foreground jobs need queue capacity, but they do not occupy
+        # native lanes until the scheduler submits them. Budget each separately
+        # so both a foreground job and its lane remain available.
+        return (
+            self._pending_reads + self._borrowed_read_lanes < self._read_lane_count - 1
+            and self._pending_reads + staged_jobs < self._max_pending_reads - 1
+        )
 
     def take_ready_promotions(
         self, staged_jobs: int
