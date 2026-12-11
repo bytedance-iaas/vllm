@@ -396,3 +396,33 @@ paths. During capture, all 40 W13/W2 nodes are checked, and only W13 receives
 the retained 60 MiB persisting-L2 weight window. Look for
 `humming-mega-moe target admitted` and `humming-mega-moe target replay` to confirm
 activation. Set `TK300_HUMMING_MEGA_MOE=0` and restart to disable it.
+
+#### DeepSeek-V4.1 SM120 mHC tuning
+
+Set `VLLM_ENABLE_DSV41_SM120_MHC_TUNING=1` before starting every worker to
+enable the measured shifted TileLang mHC schedules on SM120 with hidden size
+5120 and four residual streams. The default is `0`; restart workers to change
+the setting because CUDA graphs retain the selected launches.
+This native switch replaces the experimental mHC runtime-hook candidate;
+use one implementation per worker.
+
+```bash
+export VLLM_ENABLE_DSV41_SM120_MHC_TUNING=1
+```
+
+At 32 local tokens, the fused post/pre projection uses `(tile_n, splits,
+threads) = (6, 4, 128)`. At 40 local tokens, the post kernel partitions hidden
+coordinates into five 1024-element tiles with 128 threads, and the existing
+DeepGEMM projection uses 32 splits. Startup JIT warmup covers the registered
+TileLang post, fused projection and normalization variants; the DeepGEMM
+projection may still compile when it first receives 40 tokens.
+Other token counts, shapes, devices, overlap and fused all-reduce retain their
+existing schedules. The six outputs, FP32 post accumulation, BF16 store,
+delayed normalization and Sinkhorn computation keep their existing contracts.
+
+The retained runtime-hook candidate reduced full captured mHC sequence time
+by about 24% at 40 tokens and 5.3–5.6% at 32 tokens. Formal same-map C176
+acceptance measured conservative throughput gains of 1.912653% at 8K and
+1.976857% at 64K, with TPOT reductions of 1.831760% and 1.810592%.
+These end-to-end results are from the retained candidate; they are not a
+new end-to-end measurement of the native integration.
