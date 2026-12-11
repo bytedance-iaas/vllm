@@ -406,6 +406,35 @@ def test_pd_page_hold_guards_allocator_growth_and_terminal_retries():
     assert manager.allocate_slots(unrelated, num_new_tokens=24) is not None
 
 
+def test_pd_page_hold_rejects_a_retired_producer_after_rebind():
+    spec = FullAttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    manager = KVCacheManager(
+        KVCacheConfig(
+            num_blocks=12,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["full"], spec)],
+        ),
+        max_model_len=128,
+        scheduler_block_size=4,
+        hash_block_size=4,
+        enable_caching=False,
+    )
+    assert manager.reserve_pd_pages("transfer", 24, 0, "prefill-old") == 6
+    assert manager.release_pd_pages("transfer", "prefill-old")
+    assert manager.reserve_pd_pages("transfer", 24, 0, "prefill-new") == 6
+    with pytest.raises(ValueError, match="already settled"):
+        manager.reserve_pd_pages("transfer", 24, 0, "prefill-old")
+    with pytest.raises(ValueError, match="changed its producer epoch"):
+        manager.reserve_pd_pages("transfer", 24, 0, "prefill-unknown")
+    assert not manager.bind_pd_pages("transfer", "old", 24, "prefill-old")
+    assert not manager.release_pd_pages("transfer", "prefill-old")
+    assert not manager.release_pd_pages("transfer")
+    assert manager.bind_pd_pages("transfer", "new", 24, "prefill-new")
+    assert manager.release_pd_pages("transfer", "prefill-new")
+
+
 def test_pd_page_holds_credit_a_physically_shared_prefix_after_adoption():
     init_none_hash(sha256)
     spec = FullAttentionSpec(

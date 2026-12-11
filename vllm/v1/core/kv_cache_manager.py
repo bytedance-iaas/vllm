@@ -139,6 +139,7 @@ class PDPageHold:
     token_horizon: int
     lookahead: int
     pages: int
+    producer_epoch: str | None = None
     request_id: str | None = None
     transport_pins: dict[int, KVCacheBlock] = field(default_factory=dict)
 
@@ -214,7 +215,7 @@ class KVCacheManager:
         self.block_pool = self.coordinator.block_pool
         self._pd_page_holds: dict[str, PDPageHold] = {}
         self._pd_request_holds: dict[str, str] = {}
-        self._retired_pd_holds: dict[str, float] = {}
+        self._retired_pd_holds: dict[tuple[str, str | None], float] = {}
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -808,7 +809,11 @@ class KVCacheManager:
         return pages
 
     def reserve_pd_pages(
-        self, transfer_id: str, token_horizon: int, lookahead: int
+        self,
+        transfer_id: str,
+        token_horizon: int,
+        lookahead: int,
+        producer_epoch: str | None = None,
     ) -> int | None:
         """Reserve context plus growth on the owner before dispatch.
 
@@ -819,10 +824,12 @@ class KVCacheManager:
         retired = self._retired_pd_holds
         while retired and retired[first := next(iter(retired))] <= now:
             del retired[first]
-        if transfer_id in retired:
+        if (transfer_id, producer_epoch) in retired or (transfer_id, None) in retired:
             raise ValueError("PD transfer has already settled")
         existing = self._pd_page_holds.get(transfer_id)
         if existing is not None:
+            if existing.producer_epoch != producer_epoch:
+                raise ValueError("PD hold retry changed its producer epoch")
             if (existing.token_horizon, existing.lookahead) != (
                 token_horizon,
                 lookahead,
@@ -834,14 +841,34 @@ class KVCacheManager:
         pages = self._pd_page_quote(token_horizon, lookahead)
         if self._pd_pages_unallocated() + pages > self.block_pool.get_num_free_blocks():
             return None
-        self._pd_page_holds[transfer_id] = PDPageHold(token_horizon, lookahead, pages)
+        self._pd_page_holds[transfer_id] = PDPageHold(
+            token_horizon, lookahead, pages, producer_epoch
+        )
         return pages
 
-    def bind_pd_pages(
-        self, transfer_id: str, request_id: str, token_horizon: int
+    def matches_pd_producer(
+        self, transfer_id: str, producer_epoch: str | None
     ) -> bool:
         hold = self._pd_page_holds.get(transfer_id)
-        if hold is None or hold.token_horizon != token_horizon:
+        return (
+            hold is None
+            or hold.producer_epoch is None
+            or hold.producer_epoch == producer_epoch
+        )
+
+    def bind_pd_pages(
+        self,
+        transfer_id: str,
+        request_id: str,
+        token_horizon: int,
+        producer_epoch: str | None = None,
+    ) -> bool:
+        hold = self._pd_page_holds.get(transfer_id)
+        if (
+            hold is None
+            or hold.token_horizon != token_horizon
+            or not self.matches_pd_producer(transfer_id, producer_epoch)
+        ):
             return False
         if hold.request_id is not None and hold.request_id != request_id:
             return False
@@ -877,10 +904,15 @@ class KVCacheManager:
         hold = self._pd_page_holds.get(transfer_id)
         return len(hold.transport_pins) if hold is not None else 0
 
-    def release_pd_pages(self, transfer_id: str) -> bool:
+    def release_pd_pages(
+        self, transfer_id: str, producer_epoch: str | None = None
+    ) -> bool:
         """Retire an empty hold; the caller must first verify transport settlement."""
         hold = self._pd_page_holds.get(transfer_id)
-        if transfer_id in self._retired_pd_holds:
+        if not self.matches_pd_producer(transfer_id, producer_epoch):
+            return False
+        settled = (transfer_id, hold.producer_epoch if hold else producer_epoch)
+        if settled in self._retired_pd_holds:
             return True
         if hold is None:
             if len(self._retired_pd_holds) + len(self._pd_page_holds) >= 65_536:
@@ -896,7 +928,7 @@ class KVCacheManager:
                 del self._pd_request_holds[hold.request_id]
             self.block_pool.free_blocks(reversed(tuple(hold.transport_pins.values())))
             del self._pd_page_holds[transfer_id]
-        self._retired_pd_holds[transfer_id] = time.monotonic() + 14_400
+        self._retired_pd_holds[settled] = time.monotonic() + 14_400
         return True
 
     def get_pd_page_group_limits(

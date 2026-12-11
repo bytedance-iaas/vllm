@@ -1312,23 +1312,32 @@ class AsyncMPClient(MPClient):
         )
 
     async def pd_lease_state_async(
-        self, transfer_id: str | None, cancel_epoch: str | None, rank: int | None
+        self,
+        transfer_id: str | None,
+        cancel_epoch: str | None,
+        rank: int | None,
+        producer_epoch: str | None = None,
     ) -> list[dict[str, Any]]:
         if rank is None:
             return await self.call_utility_all_async(
-                "pd_lease_state", transfer_id, cancel_epoch
+                "pd_lease_state", transfer_id, cancel_epoch, producer_epoch
             )
         return [
             await self._pd_rank_utility(
-                rank, "pd_lease_state", transfer_id, cancel_epoch
+                rank, "pd_lease_state", transfer_id, cancel_epoch, producer_epoch
             )
         ]
 
     async def pd_page_hold_async(
-        self, rank: int, transfer_id: str, epoch: str, token_horizon: int | None
+        self,
+        rank: int,
+        transfer_id: str,
+        epoch: str,
+        token_horizon: int | None,
+        producer_epoch: str | None = None,
     ) -> dict[str, Any]:
         return await self._pd_rank_utility(
-            rank, "pd_page_hold", transfer_id, epoch, token_horizon
+            rank, "pd_page_hold", transfer_id, epoch, token_horizon, producer_epoch
         )
 
     async def _pd_rank_utility(self, rank: int, method: str, *args) -> Any:

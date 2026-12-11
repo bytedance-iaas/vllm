@@ -79,6 +79,7 @@ class PDLeaseQuery(BaseModel):
     epoch: str | None = Field(default=None, min_length=1, max_length=256)
     rank: int | None = Field(default=None, ge=0)
     cancel: bool = False
+    producer_epoch: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 @router.post("/inference/v1/pd_lease_state")
@@ -89,7 +90,10 @@ async def pd_lease_state(query: PDLeaseQuery, raw_request: Request):
     if query_engine is None:
         raise HTTPException(501, "This engine does not expose PD lease state")
     return await query_engine(
-        query.transfer_id, query.epoch if query.cancel else None, query.rank
+        query.transfer_id,
+        query.epoch if query.cancel else None,
+        query.rank,
+        query.producer_epoch,
     )
 
 
@@ -98,6 +102,7 @@ class PDPageHoldQuery(BaseModel):
     epoch: str = Field(min_length=1, max_length=256)
     rank: int = Field(ge=0)
     token_horizon: int | None = Field(default=None, gt=0)
+    producer_epoch: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 @router.post(
@@ -107,7 +112,13 @@ async def pd_page_hold(query: PDPageHoldQuery, raw_request: Request):
     hold = getattr(engine_client(raw_request), "pd_page_hold", None)
     if hold is None:
         raise HTTPException(501, "This engine does not support owner page holds")
-    return await hold(query.rank, query.transfer_id, query.epoch, query.token_horizon)
+    return await hold(
+        query.rank,
+        query.transfer_id,
+        query.epoch,
+        query.token_horizon,
+        query.producer_epoch,
+    )
 
 
 abort_router = APIRouter()

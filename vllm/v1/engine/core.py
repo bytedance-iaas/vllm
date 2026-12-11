@@ -497,7 +497,10 @@ class EngineCore:
         )
 
     def pd_lease_state(
-        self, transfer_id: str | None, cancel_epoch: str | None
+        self,
+        transfer_id: str | None,
+        cancel_epoch: str | None,
+        producer_epoch: str | None = None,
     ) -> dict[str, Any]:
         """Snapshot one physical rank, optionally fencing a transfer before abort."""
         transfer_config = self.vllm_config.kv_transfer_config
@@ -511,7 +514,15 @@ class EngineCore:
             if transfer_id is not None
             and (request.kv_transfer_params or {}).get("transfer_id") == transfer_id
         }
-        if cancel_epoch is not None and cancel_epoch == epoch:
+        cancel_fenced = (
+            transfer_id is not None
+            and cancel_epoch is not None
+            and cancel_epoch == epoch
+            and sched.kv_cache_manager.matches_pd_producer(
+                transfer_id, producer_epoch
+            )
+        )
+        if cancel_fenced:
             assert transfer_id is not None
             fences = getattr(self, "_pd_abort_fences", None)
             if fences is None:
@@ -522,11 +533,12 @@ class EngineCore:
                 if fences[earliest] > now:
                     break
                 del fences[earliest]
-            if transfer_id not in fences:
+            fence_key = (transfer_id, producer_epoch)
+            if fence_key not in fences:
                 if len(fences) >= 65536:
                     raise RuntimeError("PD abort fence table is full")
                 # Scope is longer than the scale-out HTTP request deadline.
-                fences[transfer_id] = now + 14400
+                fences[fence_key] = now + 14400
             self.abort_requests(list(matched))
         held = any(req_id in sched.requests for req_id in matched)
         if transfer_id is not None:
@@ -538,7 +550,7 @@ class EngineCore:
             "active_requests": len(sched.requests),
             "pending_page_fences": len(sched.pd_transfer_free_fences),
             "held": held,
-            "cancel_fenced": cancel_epoch is not None and cancel_epoch == epoch,
+            "cancel_fenced": cancel_fenced,
             "block_groups": self.get_kv_cache_group_metadata(),
             "page_group_limits": sched.kv_cache_manager.get_pd_page_group_limits(
                 tuple(matched) if transfer_id is not None else ()
@@ -557,7 +569,11 @@ class EngineCore:
         }
 
     def pd_page_hold(
-        self, transfer_id: str, epoch: str, token_horizon: int | None
+        self,
+        transfer_id: str,
+        epoch: str,
+        token_horizon: int | None,
+        producer_epoch: str | None = None,
     ) -> dict[str, Any]:
         """Reserve or settle pages on the scheduler thread that owns the pool."""
         config = self.vllm_config.kv_transfer_config
@@ -571,6 +587,7 @@ class EngineCore:
                 transfer_id,
                 token_horizon,
                 scheduler.num_spec_tokens + scheduler.num_lookahead_tokens,
+                producer_epoch,
             )
         else:
             held_by_request = any(
@@ -580,7 +597,7 @@ class EngineCore:
             result["released"] = (
                 not held_by_request
                 and transfer_id not in scheduler.pd_transfer_free_fences
-                and manager.release_pd_pages(transfer_id)
+                and manager.release_pd_pages(transfer_id, producer_epoch)
             )
         return result
 
@@ -653,6 +670,9 @@ class EngineCore:
         kv_params = request.kv_transfer_params or {}
         transfer_id = kv_params.get("transfer_id")
         hold_epoch = kv_params.get("pd_page_hold_epoch")
+        remote_epoch = kv_params.get("remote_engine_id")
+        if not isinstance(remote_epoch, str):
+            remote_epoch = None
         hold_matches = True
         if hold_epoch is not None:
             config = self.vllm_config.kv_transfer_config
@@ -666,16 +686,21 @@ class EngineCore:
                     transfer_id,
                     request.request_id,
                     request.num_prompt_tokens + request.max_tokens,
+                    remote_epoch,
                 )
             )
         self.scheduler.add_request(request)
         abort_fences = getattr(self, "_pd_abort_fences", {})
+        now = time.monotonic()
         if (
             not hold_matches
             or request.abort_immediately
             or (
                 transfer_id is not None
-                and abort_fences.get(transfer_id, 0) > time.monotonic()
+                and (
+                    abort_fences.get((transfer_id, None), 0) > now
+                    or abort_fences.get((transfer_id, remote_epoch), 0) > now
+                )
             )
         ):
             # Immediately abort so the connector's request_finished hook runs
