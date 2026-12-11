@@ -49,6 +49,37 @@ class InMemoryLookupManager(AsyncLookupManager):
 
 
 class TestAsyncLookupManager:
+    def test_foreground_precedes_bounded_prefetch_queue(self):
+        events: list[str] = []
+        started = threading.Event()
+        unblock = threading.Event()
+        key = _key(1)
+
+        class OrderedLookupManager(InMemoryLookupManager):
+            def batch_lookup(self, keys, req_context):
+                events.append("foreground")
+                return super().batch_lookup(keys, req_context)
+
+        def active_prefetch():
+            events.append("active prefetch")
+            started.set()
+            assert unblock.wait(timeout=5)
+
+        manager = OrderedLookupManager({key}, max_prefetch_probes=2)
+        try:
+            assert manager.submit_prefetch(active_prefetch)
+            assert started.wait(timeout=5)
+            assert manager.submit_prefetch(lambda: events.append("queued prefetch"))
+            assert not manager.submit_prefetch(lambda: events.append("rejected prefetch"))
+            assert manager.lookup(key, _ctx()) is None
+            manager.flush()
+        finally:
+            unblock.set()
+            manager.shutdown()
+
+        assert events == ["active prefetch", "foreground", "queued prefetch"]
+        assert manager.lookup(key, _ctx()) is True
+
     @pytest.mark.parametrize("fail_after", [0, 1])
     def test_iterator_failure_returns_misses_and_preserves_progress(self, fail_after):
         class FailingIteratorLookupManager(AsyncLookupManager):

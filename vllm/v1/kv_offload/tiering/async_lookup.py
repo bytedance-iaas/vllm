@@ -43,17 +43,24 @@ are retained until their results are drained, allowing new requests to share
 the same probe.
 """
 
+import itertools
 import queue
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
-from enum import Enum, auto
+from enum import Enum, IntEnum, auto
 
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 
 logger = init_logger(__name__)
+
+
+class _WorkPriority(IntEnum):
+    FOREGROUND = 0
+    PREFETCH = 1
+    SHUTDOWN = 2
 
 
 class LookupPhase(Enum):
@@ -98,6 +105,7 @@ class AsyncLookupManager(ABC):
         *,
         max_outstanding_keys: int | None = None,
         context_independent: bool = False,
+        max_prefetch_probes: int = 1,
     ) -> None:
         if max_outstanding_keys is not None and max_outstanding_keys <= 0:
             raise ValueError("max_outstanding_keys must be positive")
@@ -119,12 +127,17 @@ class AsyncLookupManager(ABC):
         # Flushed as one queue item per step by flush().
         self._lookup_batch: list[tuple[OffloadKey, ReqContext, int]] = []
 
-        # Scheduler → worker: one full step's batch per item.
-        # None is used as a shutdown sentinel.
-        self._lookup_queue: queue.SimpleQueue[
-            list[tuple[OffloadKey, ReqContext, int]] | Callable[[], None] | None
-        ] = queue.SimpleQueue()
-        self._prefetch_slot = threading.BoundedSemaphore(1)
+        # Scheduler → worker. Preserve order within each priority and drain
+        # queued foreground batches before starting another advisory probe.
+        self._lookup_sequence = itertools.count()
+        self._lookup_queue: queue.PriorityQueue[
+            tuple[
+                _WorkPriority,
+                int,
+                list[tuple[OffloadKey, ReqContext, int]] | Callable[[], None] | None,
+            ]
+        ] = queue.PriorityQueue()
+        self._prefetch_slot = threading.BoundedSemaphore(max_prefetch_probes)
 
         # Worker → scheduler: completed result batches.
         # Each item is a list of (key, generation, found) triples.
@@ -218,7 +231,9 @@ class AsyncLookupManager(ABC):
             state.phase = LookupPhase.IN_FLIGHT
             in_flight_batch.append((key, req_context, generation))
         if in_flight_batch:
-            self._lookup_queue.put(in_flight_batch)
+            self._lookup_queue.put(
+                (_WorkPriority.FOREGROUND, next(self._lookup_sequence), in_flight_batch)
+            )
 
     def drain_results(self) -> None:
         """Apply pending worker results to _lookup_state.
@@ -280,7 +295,9 @@ class AsyncLookupManager(ABC):
 
     def shutdown(self) -> None:
         """Stop the worker thread and drain completed lookups."""
-        self._lookup_queue.put(None)  # unblock _worker from _lookup_queue.get()
+        self._lookup_queue.put(
+            (_WorkPriority.SHUTDOWN, next(self._lookup_sequence), None)
+        )
         self._thread.join()
         self.drain_results()
 
@@ -288,7 +305,9 @@ class AsyncLookupManager(ABC):
         """Run one advisory probe with the same SDK owner as normal lookups."""
         if not self._prefetch_slot.acquire(blocking=False):
             return False
-        self._lookup_queue.put(probe)
+        self._lookup_queue.put(
+            (_WorkPriority.PREFETCH, next(self._lookup_sequence), probe)
+        )
         return True
 
     # ------------------------------------------------------------------
@@ -297,7 +316,7 @@ class AsyncLookupManager(ABC):
 
     def _worker(self) -> None:
         while True:
-            pending = self._lookup_queue.get()
+            _, _, pending = self._lookup_queue.get()
             if pending is None:
                 break
             if callable(pending):
