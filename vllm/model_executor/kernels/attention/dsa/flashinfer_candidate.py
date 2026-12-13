@@ -62,9 +62,11 @@ def _audit_rows(
 @triton.jit
 def _fill_flagged(logits, lengths, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0)
-    if tl.load(lengths + row) > 0:
-        cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-        tl.store(logits + row * WIDTH + cols, -float("inf"), cols < WIDTH)
+    length = tl.minimum(tl.load(lengths + row), WIDTH)
+    start = tl.program_id(1) * BLOCK
+    for offset in range(start, length, tl.num_programs(1) * BLOCK):
+        cols = offset + tl.arange(0, BLOCK)
+        tl.store(logits + row * WIDTH + cols, -float("inf"), cols < length)
 
 
 @triton.jit
@@ -137,9 +139,12 @@ def select_candidate_topk(
         (rows, stock_width), dtype=torch.float32, device=output.device
     )
     fallback = torch.empty_like(output)
-    _fill_flagged[(rows, triton.cdiv(stock_width, 1024))](
-        stock_logits, lengths, stock_width, 1024
-    )
+    # The selector reads only the flagged prefix. Bound the grid even when
+    # the captured logits buffer spans a million tokens per row.
+    tiles = triton.cdiv(stock_width, 1024)
+    if rows >= 8:
+        tiles = min(tiles, 128)
+    _fill_flagged[(rows, tiles)](stock_logits, lengths, stock_width, 1024)
     _scatter_flagged[(rows, triton.cdiv(candidate_keys, 1024))](
         compact_logits,
         sorted_blocks,
