@@ -44,7 +44,9 @@ def _schedule(
 # These schedules use FP32 accumulation and keep the checkpoint's MXFP8 scales.
 _NARROW_N_T40 = _schedule((48, 64, 256), (48, 32, 128), 3)
 _NARROW_N_T32 = _schedule((32, 64, 256), (16, 32, 256), 3)
-
+_WO_A = _schedule(
+    (48, 128, 64), (48, 32, 32), 4, tma=True, evict_weights=False, grouped=True
+)
 
 DSV41_TK300_HUMMING_TUNING: dict[tuple[tuple[int, int], int | None], dict[int, str]] = {
     # WQ-B
@@ -61,4 +63,6 @@ DSV41_TK300_HUMMING_TUNING: dict[tuple[tuple[int, int], int | None], dict[int, s
     },
     # Indexer WQ-B
     ((4096, 1280), None): {32: _NARROW_N_T32, 40: _NARROW_N_T40},
+    # WO-A: eight groups of (N=1024, K=4096).
+    ((8192, 4096), 8): {32: _WO_A, 40: _WO_A},
 }
