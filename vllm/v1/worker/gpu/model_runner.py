@@ -1881,6 +1881,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        has_prefill = batch_req_state is not None and batch_req_state.has_prefill
+        allow_humming_mega_moe_prefill = bool(
+            batch_req_state is not None
+            and batch_req_state.has_prefill
+            and batch_req_state.decode_graph_eligible
+            and self.cudagraph_manager is not None
+            and self.cudagraph_manager.humming_mega_moe_session is not None
+            and np.all(
+                batch_req_state.prefill_len_np
+                - batch_req_state.num_computed_prefill_tokens_np
+                <= 1
+            )
+        )
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1897,7 +1910,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
-            has_prefill=batch_req_state is not None and batch_req_state.has_prefill,
+            has_prefill=has_prefill,
+            allow_humming_mega_moe_prefill=allow_humming_mega_moe_prefill,
         )
         if (
             envs.VLLM_ADAPTIVE_VERIFICATION_POST_DP_REFILL

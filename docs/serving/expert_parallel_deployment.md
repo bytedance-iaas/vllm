@@ -368,8 +368,9 @@ changing it so that CUDA graphs capture the new layout.
 
 Set `VLLM_ENABLE_DSV41_SM120_HUMMING_DENSE_TUNING=1` before starting the
 Decode workers. The flag defaults to `0`. It selects tuned Humming schedules
-for BF16 WQ-B on SM120 with 110 SMs and 32 or 40 local token rows.
-The tuning keeps the checkpoint's
+for BF16 WQ-B, WO-B, QKV-A, Indexer WQ-B and grouped WO-A on SM120 with 110 SMs
+and 32 or 40 local token rows. The grouped WO-A schedule also requires
+`VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED=1`. The tuning keeps the checkpoint's
 MXFP8 layout and FP32 accumulation. It was validated with Humming 0.1.19 on
 TK300. Restart all Decode workers after changing the flag to rebuild their
 CUDA graphs.
@@ -418,6 +419,13 @@ same complete bundle available at `TK300_HUMMING_MEGA_MOE_ASSETS` on every EP ra
 `TK300_HUMMING_MEGA_MOE_MAX_SOURCE_ROWS` bounds padded source rows per rank: the defaults
 and hard limits are 96 for DEP32 and 192 for DEP16. A batch whose padded
 graph exceeds the limit uses the ordinary path.
+
+Each DP rank also votes on terminal prompt tails before the model selects a
+Humming MegaMoE graph. A request can participate when its KV context is ready
+and its only remaining prompt work is one token. All ranks must agree and
+the batch must fit a captured Decode graph. The scheduler still records these
+requests as prefill for sampling and speculative verification. Use the same
+vLLM build on every Decode rank.
 
 This component requires SM120, Humming FP4/UE8M0 expert weights, top-k 6, BF16 input and
 output, hidden size 5120, intermediate size 2304, SiLU with clamp 10, TP1,

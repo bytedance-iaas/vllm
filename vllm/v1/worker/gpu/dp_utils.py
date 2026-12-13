@@ -44,6 +44,8 @@ class DPSyncState:
     has_prefill: bool = False
     # Agreed query-length bound. None disables varlen decode graphs.
     max_query_len: int | None = None
+    # Every prefill on this step can use the Humming MegaMoE decode graph.
+    prefill_allows_humming_mega_moe: bool = False
 
 
 def sync_cudagraph_and_dp_padding(
@@ -61,6 +63,7 @@ def sync_cudagraph_and_dp_padding(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     has_prefill: bool = False,
+    allow_humming_mega_moe_prefill: bool = False,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
@@ -78,7 +81,9 @@ def sync_cudagraph_and_dp_padding(
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
-    tensor[7][dp_rank] = int(has_prefill)
+    # Keep the existing vote slot. Values 0, 1 and 2 describe no prefill,
+    # prefill that requires the stock path and an eligible one-token tail.
+    tensor[7][dp_rank] = 2 if allow_humming_mega_moe_prefill else int(has_prefill)
     if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
@@ -92,7 +97,8 @@ def sync_cudagraph_and_dp_padding(
     num_reqs_across_dp = tensor[5]
     allow_skip_drafts_across_dp = tensor[6]
     skip_drafts = bool(torch.all(allow_skip_drafts_across_dp == 1))
-    any_prefill = bool(torch.any(tensor[7]))
+    prefill_votes = tensor[7].tolist()
+    any_prefill = any(prefill_votes)
 
     # If ranks disagree on the uniform token count, or its 0 (means None) set to None
     synced_uniform_token_count: int | None = int(uniform_token_counts_across_dp[0])
@@ -194,6 +200,7 @@ def sync_cudagraph_and_dp_padding(
         "where synced_cg_mode must be NONE across all DP ranks"
     )
     synced_num_tokens = int(num_tokens_across_dp.max())
+    humming_mega_moe_eligible = 1 not in prefill_votes
 
     # Dispatch for the final synced values, use num_reqs instead of synced_num_reqs
     # so we don't perform request padding for PIECEWISE graphs.
@@ -204,7 +211,7 @@ def sync_cudagraph_and_dp_padding(
         synced_uniform_token_count,
         num_active_loras=num_active_loras,
         max_query_len=synced_max_query_len,
-        humming_mega_moe_pure_decode=not any_prefill,
+        humming_mega_moe_pure_decode=humming_mega_moe_eligible,
     )
 
     # Update num_tokens_across_dp to reflect padded size.
@@ -218,6 +225,7 @@ def sync_cudagraph_and_dp_padding(
         num_reqs=int(num_reqs_across_dp.max()),
         skip_drafts=skip_drafts,
         has_prefill=any_prefill,
+        prefill_allows_humming_mega_moe=any_prefill and humming_mega_moe_eligible,
     )
 
 
@@ -237,6 +245,7 @@ def dispatch_cg_and_sync_dp(
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
     has_prefill: bool = False,
+    allow_humming_mega_moe_prefill: bool = False,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -273,6 +282,8 @@ def dispatch_cg_and_sync_dp(
             none of its requests can use this step's drafts. Agreed across ranks
             (all must allow it) into `DPSyncState.skip_drafts`.
         has_prefill: Whether this rank has any requests still in prefill.
+        allow_humming_mega_moe_prefill: All of this rank's prefill requests are
+            eligible terminal prompt tails for the Humming MegaMoE graph.
         dp_sync_state: Agreement from a prior dispatch over this same batch, to reuse.
             Must come from a batch with this same padded `num_tokens` and the
             same `uniform_token_count`; `num_reqs` may differ, as neither
@@ -306,11 +317,12 @@ def dispatch_cg_and_sync_dp(
             max_query_len=(
                 dp_sync_state.max_query_len if dp_sync_state else max_query_len
             ),
-            # The final dispatch uses the EP group's agreed prefill bit.
             humming_mega_moe_pure_decode=(
                 not dp_sync_state.has_prefill
+                or dp_sync_state.prefill_allows_humming_mega_moe
                 if dp_sync_state
-                else dp_size == 1 and not has_prefill
+                else dp_size == 1
+                and (not has_prefill or allow_humming_mega_moe_prefill)
             ),
         )
 
@@ -352,4 +364,5 @@ def dispatch_cg_and_sync_dp(
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
         has_prefill=has_prefill,
+        allow_humming_mega_moe_prefill=allow_humming_mega_moe_prefill,
     )

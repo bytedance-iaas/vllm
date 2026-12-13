@@ -123,8 +123,7 @@ class CaptureScope:
 
 
 def admit_graph(manager, desc) -> bool:
-    # Shared FULL/mixed keys must retain the stock path. V2 forwards NONE inside
-    # capture, so eligibility is conveyed by this descriptor, not ForwardContext.
+    # The descriptor carries the admission decision into FULL graph capture.
     return (
         getattr(manager, "humming_mega_moe_session", None) is not None
         and desc.humming_mega_moe_pure_decode
