@@ -5,6 +5,7 @@ from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.model_executor.layers.quantization.utils.humming import (
     apply_humming_linear,
     convert_linear_layer_to_humming_standard,
@@ -155,6 +156,12 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
         groups_cpu = torch.arange(groups + 1, dtype=torch.int32)
         self.group_offsets = (rows[:, None] * groups_cpu).to(weight.device)
         self.use_interleaved_output = False
+        self._interleave_wo_a = (
+            envs.VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED
+            and current_platform.is_device_capability(120)
+            and self.config.params_dtype == torch.bfloat16
+            and (groups, n, k) == (8, 1024, 4096)
+        )
         layer._humming_bmm_kernel = self
 
     def apply_weights(
@@ -179,7 +186,10 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
                 else self.group_ids * m
             )
         compute_config = self.grouped_compute_config
-        if self.use_interleaved_output:
+        interleaved = self.use_interleaved_output or (
+            self._interleave_wo_a and isinstance(m, int) and m in (32, 40)
+        )
+        if interleaved:
             compute_config = {
                 **compute_config,
                 "use_grouped_interleaved_output": True,
@@ -194,7 +204,7 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
             compute_config=compute_config,
         )
         n = self.config.weight_shape[0] // groups
-        if self.use_interleaved_output:
+        if interleaved:
             output = output.view(m, groups, n)
         else:
             output = output.view(groups, m, n).transpose(0, 1).contiguous()

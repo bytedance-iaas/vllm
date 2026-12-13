@@ -354,6 +354,16 @@ unrecognized Cake sources retain the existing implementation. Check the
 worker logs for `Loaded tuned SM120 V4.1 sparse MLA decode` on first use.
 The flag is independent of the mHC tuning flag.
 
+#### DeepSeek-V4.1 output projection
+
+Set `VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED=1` on all Decode workers
+before startup to write the SM120 Humming MXFP8 grouped projection
+directly in token-major order. This removes the layout copy into WO-B
+for BF16 outputs with 8 groups, K=4096, N=1024 per group and 32 or 40
+local tokens. This option defaults to `0` and requires a Humming build
+supporting `use_grouped_interleaved_output`. Restart the workers when
+changing it so that CUDA graphs capture the new layout.
+
 #### DeepEP v2 PCIe Magic
 
 For a single-node, TP1 DP8/EP8 DeepSeek-V4.1 Decode group, build the
