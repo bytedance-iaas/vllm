@@ -1753,7 +1753,7 @@ class Scheduler(SchedulerInterface):
                     req_to_new_blocks[req.request_id].get_block_ids(),
                     req._all_token_ids,
                     uses_mrope=self.model_uses_mrope,
-                    pack_block_ids=True,
+                    pack_block_ids=self.pcp_world_size > 1,
                 )
                 for req in scheduled_new_reqs
             ]

@@ -57,6 +57,7 @@ class NewRequestData:
     replay_start: int = 0
     # v2 model runner: workers receive block_ids as int32 arrays.
     pack_block_ids: bool = False
+    pack_token_ids: bool = False
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
@@ -64,6 +65,18 @@ class NewRequestData:
             # One int32 buffer per KV cache group instead of one Python int per
             # block; the v2 block tables stage buffers without unpacking them.
             state["block_ids"] = tuple(array("i", ids) for ids in self.block_ids)
+        prompt = self.prompt_token_ids
+        if (
+            self.pack_token_ids
+            and isinstance(prompt, list)
+            and isinstance(self.prefill_token_ids, list)
+            and prompt == self.prefill_token_ids
+        ):
+            # A new text request owns two lists. Share one read-only snapshot
+            # on the workers only. Resumes can have a different prefill history.
+            packed = array("i")
+            packed.fromlist(prompt)
+            state["prompt_token_ids"] = state["prefill_token_ids"] = packed
         return state
 
     @classmethod
@@ -93,6 +106,14 @@ class NewRequestData:
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
             pack_block_ids=pack_block_ids,
+            pack_token_ids=(
+                pack_block_ids
+                and not uses_mrope
+                and request.pooling_params is None
+                and request.prompt_embeds is None
+                and request.prompt_is_token_ids is None
+                and not request.mm_features
+            ),
         )
 
     @property
