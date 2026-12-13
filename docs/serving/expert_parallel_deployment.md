@@ -335,6 +335,27 @@ and SM120 NVFP4 tensor cores for compressed attention. This path requires
 Triton with SM120 NVFP4 `dot_scaled` support. Use the same KV cache and indexer
 cache formats on both engines for P/D KV transfer.
 
+To enable the tuned mixed-cache Sparse MLA kernel, set
+`VLLM_ENABLE_DSV41_SM120_SPARSE_MLA_TUNING=1` on all Decode workers before
+startup. The default is `0`. Restart the workers when changing the flag so
+that CUDA graphs capture the new launches.
+
+This optimization targets SM120, CUDA Toolkit 13.0 and the FlashInfer
+0.7.2.post1 Cake source layout. It uses FlashInfer's JIT cache and requires
+a writable cache and the CUDA compiler. The specialization decodes eight
+FP4 values per word, converts adjacent scale pairs together and shares
+scale loads within a warp. It preserves the inline cache format and the
+existing split and merge plan.
+
+The tuned path handles 64 BF16 query heads of dimension 512, 128 sliding
+window indices and 512 compressed indices. It covers 40 local tokens with
+one split and 32 local tokens with four splits. Prefill, other shapes and
+unrecognized Cake sources retain the existing implementation. Check the
+worker logs for `Loaded tuned SM120 V4.1 sparse MLA decode` on first use.
+The flag is independent of the mHC tuning flag.
+
+#### DeepEP v2 PCIe Magic
+
 For a single-node, TP1 DP8/EP8 DeepSeek-V4.1 Decode group, build the
 [DeepEP v2 PCIe Magic extension](../../tools/ep_kernels/deepep_sm120_pcie)
 against the serving image's CUDA, PyTorch and NCCL. Select

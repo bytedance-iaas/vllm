@@ -117,6 +117,61 @@ def test_v41_sm120_cake_attention_reads_two_packed_caches():
 
 
 @pytest.mark.skipif(
+    not current_platform.is_device_capability(120) or torch.version.cuda != "13.0",
+    reason="SM120 Cake CUDA 13.0 specialization",
+)
+@pytest.mark.parametrize("tokens", [32, 40])
+def test_v41_cake_word_decode_matches_flashinfer(tokens, monkeypatch):
+    """Check both split and direct paths with independent adjacent FP4 scales."""
+    from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
+        _run_nvfp4_cake_attention,
+    )
+    from vllm.models.deepseek_v41.nvidia.ops.sm120_cake import (
+        try_tuned_cake_decode,
+    )
+
+    rng = torch.Generator(device="cuda").manual_seed(42)
+    query = torch.randn(
+        tokens, 64, 512, device="cuda", dtype=torch.bfloat16, generator=rng
+    )
+    swa = torch.full((128, 1, 528), 0x38, device="cuda", dtype=torch.uint8)
+    swa[..., 512:] = 127
+    extra = torch.randint(
+        256, (512, 1, 288), device="cuda", dtype=torch.uint8, generator=rng
+    )
+    extra[..., 256:] %= 64
+    ids = torch.arange(512, device="cuda", dtype=torch.int32).repeat(tokens, 1)
+    ids[:, ::11] = -1
+    lengths = torch.arange(tokens, device="cuda", dtype=torch.int32)
+    output = torch.empty_like(query)
+    args = (
+        query,
+        swa,
+        extra,
+        ids[:, :128].contiguous(),
+        ids,
+        lengths,
+        lengths * 13,
+        output,
+        torch.empty(128 * 1024 * 1024, device="cuda", dtype=torch.uint8),
+        torch.zeros(64, device="cuda"),
+        512**-0.5,
+    )
+    monkeypatch.setenv("VLLM_ENABLE_DSV41_SM120_SPARSE_MLA_TUNING", "1")
+    _run_nvfp4_cake_attention(*args)
+    expected = output.clone()
+    output.fill_(float("nan"))
+    assert try_tuned_cake_decode(*args)
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _run_nvfp4_cake_attention(*args, is_decode=True)
+    output.fill_(float("nan"))
+    graph.replay()
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
     not current_platform.is_device_capability_family(120), reason="SM12x only"
 )
 def test_v41_sm120_nvfp4_attention_packed_pages_and_graph():

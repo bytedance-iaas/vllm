@@ -309,6 +309,7 @@ if TYPE_CHECKING:
     VLLM_DISABLE_SHARED_EXPERTS_STREAM: bool = False
     VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION: bool = False
     VLLM_ENABLE_DSV41_SM120_MHC_TUNING: bool = False
+    VLLM_ENABLE_DSV41_SM120_SPARSE_MLA_TUNING: bool = False
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
@@ -2130,6 +2131,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Set before starting DeepSeek-V4.1 workers and capturing CUDA graphs.
     "VLLM_ENABLE_DSV41_SM120_MHC_TUNING": lambda: bool(
         int(os.getenv("VLLM_ENABLE_DSV41_SM120_MHC_TUNING", "0"))
+    ),
+    # Select the SM120 V4.1 H64 mixed FP4 Cake specialization before graph capture.
+    "VLLM_ENABLE_DSV41_SM120_SPARSE_MLA_TUNING": lambda: bool(
+        int(os.getenv("VLLM_ENABLE_DSV41_SM120_SPARSE_MLA_TUNING", "0"))
     ),
     # Limits when we run shared_experts in a separate stream.
     # We found out that for large batch sizes, the separate stream

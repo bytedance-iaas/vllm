@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context
@@ -140,6 +141,8 @@ def _run_nvfp4_cake_attention(
     workspace: torch.Tensor,
     sink: torch.Tensor,
     scale: float,
+    *,
+    is_decode: bool = False,
 ) -> None:
     swa_indices = swa_indices.reshape(query.shape[0], -1).contiguous()
     extra_indices = extra_indices.reshape(query.shape[0], -1).contiguous()
@@ -168,6 +171,25 @@ def _run_nvfp4_cake_attention(
     logger.info_once("Using FlashInfer V4.1 mixed FP4 attention with Cake.")
     swa_view = _as_single_row_pages(swa, swa_span)
     extra_view = _as_single_row_pages(extra, extra_span)
+    if is_decode and envs.VLLM_ENABLE_DSV41_SM120_SPARSE_MLA_TUNING:
+        from vllm.models.deepseek_v41.nvidia.ops.sm120_cake import (
+            try_tuned_cake_decode,
+        )
+
+        if try_tuned_cake_decode(
+            query,
+            swa_view,
+            extra_view,
+            swa_indices,
+            extra_indices,
+            swa_lengths,
+            extra_lengths,
+            output,
+            workspace,
+            sink,
+            scale,
+        ):
+            return
     for start in range(0, query.shape[0], 128):
         chunk = slice(start, start + 128)
         flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
@@ -1093,6 +1115,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 self._get_workspace(q.device),
                 self.attn_sink,
                 self.scale,
+                is_decode=True,
             )
             return
         if self.kv_cache_dtype == "nvfp4_ds_mla":
