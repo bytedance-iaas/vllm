@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import queue
+import secrets
+import sqlite3
 import threading
 import time
 from collections import Counter, defaultdict, deque
@@ -796,6 +798,7 @@ class PullReqMeta:
     # Designed for one D pairing to multiple P
     pull_tasks_count: int = 0
     completed_writers: set[str] = field(default_factory=set)
+    terminal_tokens: dict[str, str] = field(default_factory=dict)
     # Set once any worker reports a failure, so a success from another worker
     # for the same request is not counted afterwards.
     failed: bool = False
@@ -1754,6 +1757,12 @@ class MooncakeConnectorWorker:
                 target=_async_loop, args=(self.receiver_loop,), daemon=True
             )
             self._mooncake_receiver_t.start()
+            if self._pd_terminal_journal is not None and hasattr(
+                self.engine, "get_notifies"
+            ):
+                self.receiver_loop.call_soon_threadsafe(
+                    self._poll_native_terminal_receipts
+                )
             logger.debug("Mooncake Decoder: start receiver thread")
 
         self.finished_sending_reqs: set[ReqId] = set()
@@ -3207,6 +3216,24 @@ class MooncakeConnectorWorker:
                     f"{ready_timeout:.0f}s."
                 )
 
+    def _poll_native_terminal_receipts(self) -> None:
+        # The request may have been aborted before the transport completed.
+        # Keep the receiver alive independently of model steps for late receipts.
+        try:
+            for notification in self.engine.get_notifies():
+                if notification.name != "vllm-pd-terminal-v1":
+                    continue
+                try:
+                    tokens = json.loads(notification.msg)
+                    if isinstance(tokens, list):
+                        for token in tokens:
+                            if isinstance(token, str) and len(token) == 32:
+                                self._pd_terminal_journal.record_writer_success(token)
+                except (ValueError, sqlite3.Error):
+                    logger.exception("Failed to persist a native PD terminal receipt")
+        finally:
+            self.receiver_loop.call_later(0.1, self._poll_native_terminal_receipts)
+
     async def fetch_finished_recving_reqs(self) -> set[ReqId]:
         finished_recving_reqs = self.finished_recving_reqs
         self.finished_recving_reqs = set()
@@ -3332,6 +3359,11 @@ class MooncakeConnectorWorker:
             remote_tp_size=self.tp_size,
             remote_tp_rank=self.tp_rank,
             remote_pp_size=self.pp_size,
+            terminal_tokens={
+                req_id: pull_meta.terminal_tokens[worker_addr]
+                for req_id, pull_meta in pull_metas.items()
+                if worker_addr in pull_meta.terminal_tokens
+            },
             req_blocks={
                 req_id: (pull_meta.transfer_id, pull_meta.local_block_ids)
                 for req_id, pull_meta in pull_metas.items()
@@ -3459,6 +3491,13 @@ class MooncakeConnectorWorker:
                 )
                 continue
             # No race because we are in async loop.
+            if token := pull_meta.terminal_tokens.get(worker_addr):
+                assert self._pd_terminal_journal is not None
+                try:
+                    self._pd_terminal_journal.record_writer_success(token)
+                except sqlite3.Error:
+                    # The native notification can still provide a receipt.
+                    logger.exception("Failed to persist the PD writer control receipt")
             pull_meta.completed_writers.add(worker_addr)
             pull_meta.pull_tasks_count -= 1
             if pull_meta.pull_tasks_count == 0 and pull_meta.awaiting_kvs:
@@ -3562,12 +3601,35 @@ class MooncakeConnectorWorker:
             remote_tp_ranks,
             selected_remote_pp,
         )
-        for pull_meta in pull_metas.values():
+        granted = {}
+        for req_id, pull_meta in pull_metas.items():
             pull_meta.pull_tasks_count = count
-        for worker_addr in worker_addrs:
-            asyncio.create_task(
-                self.receive_kv_from_single_worker(worker_addr, pull_metas)
-            )
+            if self._pd_terminal_journal is not None and pull_meta.awaiting_kvs:
+                try:
+                    if not worker_addrs or len(set(worker_addrs)) != count:
+                        raise ValueError("Invalid PD writer set")
+                    tokens = {writer: secrets.token_hex(16) for writer in worker_addrs}
+                    destination = self._encoder.encode((
+                        self.hostname, self.rpc_port, self.kv_caches_base_addr,
+                        pull_meta.local_block_ids, pull_meta.block_ranges,
+                    ))
+                    self._pd_terminal_journal.grant_writers(
+                        pull_meta.transfer_id, pull_meta.remote_engine_id,
+                        pull_meta.d_req_id, secrets.token_hex(16),
+                        sha256(destination).hexdigest(), tokens,
+                    )
+                    pull_meta.terminal_tokens = tokens
+                except (ValueError, sqlite3.Error) as error:
+                    self._handle_failed_recv(
+                        pull_metas, {req_id}, f"Could not grant PD writers: {error}"
+                    )
+                    continue
+            granted[req_id] = pull_meta
+        if granted:
+            for worker_addr in worker_addrs:
+                asyncio.create_task(
+                    self.receive_kv_from_single_worker(worker_addr, granted)
+                )
 
     async def handle_new_engine_id(
         self,
