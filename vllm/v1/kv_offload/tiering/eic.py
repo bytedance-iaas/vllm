@@ -1699,7 +1699,9 @@ class EicTierManager(SecondaryTierManager):
             _PROMOTION_PROBE_CAPABLE and runtime_allows(ObsLevel.L2_STAGE)
         )
         observed = job if observe else None
-        if self._read_batch_executor is not None:
+        # The outer read worker already owns this lane. Only fan out when
+        # a second batch could use a spare lane before the deadline.
+        if self._read_batch_executor is not None and len(pages) > self._batch_chunks:
             yield from self._load_page_window(lane, pages, deadline, observed)
             return
         batches = iter(batched(pages, self._batch_chunks))

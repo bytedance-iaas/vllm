@@ -47,6 +47,36 @@ def _wait_for(condition):
         time.sleep(0.001)
 
 
+@pytest.mark.parametrize("count", [57, 115, 128, 129])
+def test_v5_single_batch_uses_the_assigned_read_worker(count, monkeypatch):
+    tier = object.__new__(EicTierManager)
+    tier._read_receipts = True
+    tier._read_batch_executor = object()
+    tier._batch_chunks = 128
+    lane, job = object(), object()
+    pages = [(i.to_bytes(4, "little"), {}) for i in range(count)]
+    deadline = time.monotonic() + 5
+    caller = threading.get_ident()
+
+    def inline(assigned, rows, limit, *, observed_job):
+        assert count <= 128 and assigned is lane and rows == pages
+        assert limit == deadline and observed_job is job
+        assert threading.get_ident() == caller
+        return [], count
+
+    def window(assigned, rows, limit, observed_job):
+        assert count > 128 and assigned is lane and rows == pages
+        assert limit == deadline and observed_job is job
+        yield [], count
+
+    monkeypatch.setattr(tier, "_load_page_batch", inline)
+    monkeypatch.setattr(tier, "_load_page_window", window)
+    assert list(tier._load_page_batches(job, lane, pages, deadline)) == [([], count)]
+    if count <= 128:
+        with pytest.raises(TimeoutError):
+            list(tier._load_page_batches(job, lane, pages, time.monotonic() - 1))
+
+
 def test_v5_read_budget_only_uses_the_assigned_lane():
     tier = object.__new__(EicTierManager)
     tier._direct_pages = True
