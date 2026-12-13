@@ -71,14 +71,17 @@ MXFP4_BLOCK_SIZE = 32
 
 
 @cache
-def _has_flashinfer_candidate_indexer() -> bool:
+def _has_flashinfer_candidate_indexer(use_fp4_cache: bool = False) -> bool:
     try:
         native = importlib.import_module("flashinfer.experimental.sm120_dsa_indexer")
     except ImportError:
         return False
     entry = getattr(native, "dsa_indexer_det_topk_paged", None)
-    return entry is not None and (
-        "candidate_scratch" in inspect.signature(entry).parameters
+    if entry is None:
+        return False
+    parameters = inspect.signature(entry).parameters
+    return "candidate_scratch" in parameters and (
+        not use_fp4_cache or "q_scale" in parameters
     )
 
 
@@ -879,6 +882,21 @@ def sparse_attn_indexer(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
+        cache_row_bytes = head_dim // 2 + 4 if use_fp4_cache else head_dim + 4
+        if use_fp4_cache:
+            candidate_q_supported = (
+                padded_q_quant_cast.dtype == torch.int8
+                and padded_q_quant_cast.shape[-1] == head_dim // 2
+                and padded_q_scale is not None
+                and padded_q_scale.dtype == torch.int32
+                and padded_q_scale.shape == padded_q_quant_cast.shape[:-1]
+            )
+        else:
+            candidate_q_supported = (
+                padded_q_quant_cast.dtype == torch.float8_e4m3fn
+                and padded_q_quant_cast.shape[-1] == head_dim
+                and padded_q_scale is None
+            )
         if (
             current_platform.is_cuda()
             and current_platform.is_device_capability_family(120)
@@ -890,10 +908,8 @@ def sparse_attn_indexer(
             and not candidate_write
             and publisher_covers_topk
             and topk_backend in ("auto", "persistent")
-            and not use_fp4_cache
-            and q_scale is None
             and head_dim == 128
-            and padded_q_quant_cast.dtype == torch.float8_e4m3fn
+            and candidate_q_supported
             and padded_q_quant_cast.shape[2] in (32, 64)
             and next_n == 1
             and not needs_padded_path
@@ -906,6 +922,9 @@ def sparse_attn_indexer(
             and topk_tokens in (512, 1024, 2048)
             and kv_cache.shape[0] > 0
             and kv_cache.shape[1] in (32, 64, 128, 256)
+            and kv_cache.dtype == torch.uint8
+            and kv_cache.shape[2] == 1
+            and kv_cache.shape[3] >= cache_row_bytes
             and 8 <= candidate_block_size <= min(kv_cache.shape[1], 128)
             and candidate_block_size & (candidate_block_size - 1) == 0
             and candidate_blocks.shape[1] * candidate_block_size <= 16384
@@ -913,9 +932,11 @@ def sparse_attn_indexer(
             - (candidate_block_size - 1)
             >= topk_tokens
             and kv_cache[0].is_contiguous()
-            and kv_cache[0].numel() * kv_cache.element_size() >= kv_cache.shape[1] * 132
+            and kv_cache[0].numel() * kv_cache.element_size()
+            >= kv_cache.shape[1] * cache_row_bytes
             and kv_cache.data_ptr() % 16 == 0
-            and kv_cache.stride(0) * kv_cache.element_size() >= kv_cache.shape[1] * 132
+            and kv_cache.stride(0) * kv_cache.element_size()
+            >= kv_cache.shape[1] * cache_row_bytes
             and kv_cache.stride(0) * kv_cache.element_size() % 16 == 0
             and decode_metadata.block_table.dtype == torch.int32
             and decode_metadata.block_table.stride(1) == 1
@@ -936,6 +957,7 @@ def sparse_attn_indexer(
                 topk_indices_buffer[:batch_size, :topk_tokens],
                 attn_metadata_narrowed.max_seq_len,
                 topk_backend,
+                q_scale=padded_q_scale,
             )
             return topk_indices_buffer
         if current_platform.is_xpu():
@@ -1145,7 +1167,7 @@ class SparseAttnIndexer(CustomOp):
             and topk_tokens == getattr(config, "index_topk", 0)
             and current_platform.is_cuda()
             and current_platform.is_device_capability_family(120)
-            and _has_flashinfer_candidate_indexer()
+            and _has_flashinfer_candidate_indexer(use_fp4_cache)
         )
         self._parallel_config = parallel_config
         self.dcp_world_size = parallel_config.decode_context_parallel_size

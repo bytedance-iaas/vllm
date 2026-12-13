@@ -178,6 +178,7 @@ def candidate_topk_paged(
     output: torch.Tensor,
     max_seq_len: int,
     backend: str,
+    q_scale: torch.Tensor | None = None,
 ) -> None:
     from flashinfer.experimental.sm120_dsa_indexer import dsa_indexer_det_topk_paged
 
@@ -191,6 +192,7 @@ def candidate_topk_paged(
     )
     sorted_blocks = torch.empty_like(candidate_blocks)
     virtual_lens = torch.empty(rows, dtype=torch.int32, device=q.device)
+    scale_kwargs = {} if q_scale is None else {"q_scale": q_scale}
     _, scores = dsa_indexer_det_topk_paged(
         q,
         kv_cache,
@@ -206,6 +208,7 @@ def candidate_topk_paged(
         candidate_blocks=candidate_blocks,
         candidate_block_size=block_size,
         candidate_scratch=(compact, sorted_blocks, virtual_lens),
+        **scale_kwargs,
     )
     select_candidate_topk(
         compact,
