@@ -4,9 +4,9 @@
 
 import hashlib
 import sqlite3
+from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from pathlib import Path
-from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
@@ -33,6 +33,12 @@ class PDTerminalJournal:
             """)
 
             journal.executescript("""
+                CREATE TABLE IF NOT EXISTS cancelled (
+                    transfer TEXT NOT NULL,
+                    producer TEXT NOT NULL,
+                    request TEXT NOT NULL,
+                    PRIMARY KEY (transfer, producer, request)
+                ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS writer_grant (
                     transfer TEXT NOT NULL,
                     producer TEXT NOT NULL,
@@ -57,7 +63,9 @@ class PDTerminalJournal:
     ) -> None:
         """Bind the complete writer set before exposing the destination."""
         if not writer_tokens or not attempt or not region_digest:
-            raise ValueError("A terminal grant requires writers, attempt and destination")
+            raise ValueError(
+                "A terminal grant requires writers, attempt and destination"
+            )
         if not all(writer and token for writer, token in writer_tokens.items()):
             raise ValueError("A terminal grant requires nonempty writer identities")
         key = (transfer_id, producer_epoch, request_id)
@@ -133,13 +141,49 @@ class PDTerminalJournal:
             return False
         return receipt is not None
 
+    def record_cancel(
+        self, transfer_id: str, producer_epoch: str, request_id: str
+    ) -> None:
+        """Signal the receiver only after the scheduler has fenced this request."""
+        try:
+            with self._connect() as journal, journal:
+                journal.execute(
+                    "INSERT OR IGNORE INTO cancelled VALUES (?, ?, ?)",
+                    (transfer_id, producer_epoch, request_id),
+                )
+        except sqlite3.Error:
+            logger.exception("Could not signal a fenced PD cancellation")
+
+    def cancelled_and_complete(
+        self, transfer_id: str, producer_epoch: str, request_id: str, token: str
+    ) -> bool:
+        """Require this exact grant and all writers in the same snapshot."""
+        try:
+            with self._connect() as journal:
+                row = journal.execute(
+                    "SELECT MIN(completed), MAX(token=?) FROM writer_grant "
+                    "JOIN cancelled USING (transfer, producer, request) "
+                    "WHERE transfer=? AND producer=? AND request=?",
+                    (token, transfer_id, producer_epoch, request_id),
+                ).fetchone()
+                return row == (1, 1)
+        except sqlite3.Error:
+            logger.exception("Could not read PD cancellation")
+            return False
+
     def discard(
         self, transfer_id: str, producer_epoch: str, request_id: str
     ) -> None:
         try:
             with self._connect() as journal, journal:
                 journal.execute(
-                    "DELETE FROM writer_grant WHERE transfer=? AND producer=? AND request=?",
+                    "DELETE FROM cancelled "
+                    "WHERE transfer=? AND producer=? AND request=?",
+                    (transfer_id, producer_epoch, request_id),
+                )
+                journal.execute(
+                    "DELETE FROM writer_grant "
+                    "WHERE transfer=? AND producer=? AND request=?",
                     (transfer_id, producer_epoch, request_id),
                 )
                 journal.execute(

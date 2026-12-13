@@ -470,7 +470,9 @@ def test_pd_terminal_grant_requires_every_registered_writer_after_reopen(tmp_pat
     journal.record_success(*key)
     reopened = PDTerminalJournal(tmp_path, "decode-current")
     assert not reopened.has_success(*key)
-    assert not PDTerminalJournal(tmp_path, "decode-replacement").record_writer_success("t1")
+    assert not PDTerminalJournal(tmp_path, "decode-replacement").record_writer_success(
+        "t1"
+    )
     assert reopened.record_writer_success("t1")
     assert reopened.has_success(*key)
     assert not reopened.has_success("transfer", "prefill-old", "request")
@@ -1269,3 +1271,71 @@ def test_pop_blocks_for_free_trims_null_head():
     block_pool.free_blocks([null])
     assert null.ref_cnt == null_ref_cnt
     assert block_pool.get_num_free_blocks() == num_free_blocks
+
+
+def test_pd_terminal_cancel_requires_bound_writer_set(tmp_path):
+    key = ("transfer", "producer", "request")
+    journal = PDTerminalJournal(tmp_path, "consumer")
+    reader = PDTerminalJournal(tmp_path, "consumer")
+    journal.grant_writers(*key, "attempt", "region", {"w0": "t0", "w1": "t1"})
+    assert journal.record_writer_success("t0")
+    journal.record_cancel(*key)
+    journal.record_cancel(*key)
+    assert not reader.cancelled_and_complete(*key, "t0")
+    assert journal.record_writer_success("t1")
+    assert reader.cancelled_and_complete(*key, "t0")
+    assert not reader.cancelled_and_complete(*key, "stale")
+    assert not reader.cancelled_and_complete("transfer", "old", "request", "t0")
+    other = PDTerminalJournal(tmp_path, "new-consumer")
+    assert not other.cancelled_and_complete(*key, "t0")
+    journal.discard(*key)
+    assert not reader.cancelled_and_complete(*key, "t0")
+    journal.grant_writers(*key, "new", "region2", {"w0": "t2"})
+    assert journal.record_writer_success("t2")
+    assert not reader.cancelled_and_complete(*key, "t2")
+    journal.record_cancel(*key)
+    assert reader.cancelled_and_complete(*key, "t2")
+    assert not reader.cancelled_and_complete(*key, "t0")
+
+
+def test_pd_terminal_cancel_resolves_only_the_fenced_pull(tmp_path):
+    import asyncio
+
+    import zmq.asyncio
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
+        mooncake_connector as mc,
+    )
+
+    async def run():
+        journal = PDTerminalJournal(tmp_path, "consumer")
+        key = ("t", "p", "r")
+        journal.grant_writers(*key, "attempt", "region", {"addr": "a"})
+        assert journal.record_writer_success("a")
+        journal.record_cancel(*key)
+        meta = mc.PullReqMeta(
+            "r", "t", [[0]], "p", "host", terminal_tokens={"addr": "a"}
+        )
+        finished = []
+        with zmq.asyncio.Context() as ctx, ctx.socket(zmq.PAIR) as sock:
+            sock.bind("inproc://terminal")
+            result = await asyncio.wait_for(
+                mc.recv_or_cancel(journal, finished.append, sock, "addr", {"r": meta}),
+                timeout=5,
+            )
+            assert result is None and meta.failed
+            assert finished == ["r"]
+            other = mc.PullReqMeta("r2", "t2", [[1]], "p", "host")
+            with ctx.socket(zmq.PAIR) as peer:
+                peer.connect("inproc://terminal")
+                await peer.send(b"control")
+                msg = await asyncio.wait_for(
+                    mc.recv_or_cancel(
+                        journal, finished.append, sock, "addr", {"r": meta, "r2": other}
+                    ),
+                    timeout=5,
+                )
+            assert msg == b"control"
+            assert not other.failed and finished == ["r"]
+
+    asyncio.run(run())

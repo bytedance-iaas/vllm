@@ -556,6 +556,10 @@ class EngineCore:
                     transfer_id, producer_epoch, bound
                 ):
                     terminal_producer_epoch = producer_epoch
+                    if cancel_fenced and bound in matched:
+                        self._pd_terminal_journal.record_cancel(
+                            transfer_id, producer_epoch, bound
+                        )
         return {
             "epoch": epoch,
             "rank": self.vllm_config.parallel_config.data_parallel_index,

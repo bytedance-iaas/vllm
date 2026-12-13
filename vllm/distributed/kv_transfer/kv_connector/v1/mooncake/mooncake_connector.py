@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 from collections import Counter, defaultdict, deque
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -62,6 +62,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pcp_sender import (
     resolve_sender_devices,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pd_terminal import (
+    PDTerminalJournal,
     make_pd_terminal_journal,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.readback_audit import (
@@ -803,6 +804,47 @@ class PullReqMeta:
     # for the same request is not counted afterwards.
     failed: bool = False
     block_ranges: _GroupBlockRanges | None = None
+
+
+async def recv_or_cancel(
+    journal: PDTerminalJournal | None,
+    finish: Callable[[ReqId], None],
+    sock: zmq.asyncio.Socket,
+    worker_addr: str,
+    pull_metas: dict[ReqId, PullReqMeta],
+) -> bytes | None:
+    """Retire fenced pulls without treating a native receipt as KV readiness."""
+    if journal is None:
+        return await sock.recv()
+    # Keep the same recv and its original transport timeout. Only stalled
+    # control replies need a cross-process cancellation check.
+    pending = asyncio.ensure_future(sock.recv())
+    try:
+        while not pending.done():
+            done, _ = await asyncio.wait((pending,), timeout=1.0)
+            if done:
+                break
+            waiting = False
+            for meta in pull_metas.values():
+                if meta.failed or worker_addr in meta.completed_writers:
+                    continue
+                token = meta.terminal_tokens.get(worker_addr)
+                if token and journal.cancelled_and_complete(
+                    meta.transfer_id, meta.remote_engine_id, meta.d_req_id, token
+                ):
+                    # The scheduler already aborted this request. Its regular
+                    # finished-recv path owns the final local block fence.
+                    # Suppress any late control reply on another writer.
+                    meta.failed = True
+                    finish(meta.d_req_id)
+                else:
+                    waiting = True
+            if not waiting:
+                return None
+        return pending.result()
+    finally:
+        if not pending.done():
+            pending.cancel()
 
 
 @dataclass
@@ -3404,7 +3446,15 @@ class MooncakeConnectorWorker:
                 )
                 await sock.send(encoded_data)
                 while True:
-                    ret_msg = await sock.recv()
+                    ret_msg = await recv_or_cancel(
+                        self._pd_terminal_journal,
+                        lambda rid: self.finished_recving_reqs.add(rid),
+                        sock,
+                        worker_addr,
+                        pull_metas,
+                    )
+                    if ret_msg is None:
+                        return
                     response = self._xfer_resp_decoder.decode(ret_msg)
                     if response.status == MooncakeXferResponseStatus.ERROR:
                         self._handle_failed_recv(
