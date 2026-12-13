@@ -757,6 +757,8 @@ class MooncakeXferMetadata(
         default_factory=dict
     )
 
+    terminal_tokens: dict[ReqId, str] = msgspec.field(default_factory=dict)
+
 
 class MooncakeXferResponseStatus(IntEnum):
     # Transfer finished
@@ -2057,7 +2059,15 @@ class MooncakeConnectorWorker:
                 for req_id, owner in owners.items()
                 if owner == rank
             }
-            subset = msgspec.structs.replace(meta, req_blocks=req_blocks)
+            subset = msgspec.structs.replace(
+                meta,
+                req_blocks=req_blocks,
+                terminal_tokens={
+                    req_id: token
+                    for req_id, token in meta.terminal_tokens.items()
+                    if req_id in req_blocks
+                },
+            )
             settled: set[ReqId] = set()
             with make_zmq_socket(
                 self.async_zmq_ctx,
@@ -2450,6 +2460,15 @@ class MooncakeConnectorWorker:
                             send,
                             send.verify_after_forward,
                         )
+                terminal_tokens = [
+                    meta.terminal_tokens[req_id]
+                    for req_id, _ in ok_ready_reqs
+                    if req_id in meta.terminal_tokens
+                ]
+                if terminal_tokens:
+                    send_blocks = partial(
+                        send_blocks, terminal_tokens=terminal_tokens
+                    )
                 send_stages = self._send_stage_ring
                 if send_stages is not None and not runtime_details():
                     send_stages = None
@@ -2869,6 +2888,8 @@ class MooncakeConnectorWorker:
         src_ptrs: list[int],
         dst_ptrs: list[int],
         lengths: list[int],
+        *,
+        terminal_tokens: list[str] | None = None,
     ) -> int:
         try:
             status, evidence = audit.run(
@@ -2877,7 +2898,7 @@ class MooncakeConnectorWorker:
                 dst_ptrs,
                 lengths,
                 current_writer,
-                self._send_blocks,
+                partial(self._send_blocks, terminal_tokens=terminal_tokens),
             )
         except (OSError, RuntimeError, TimeoutError):
             logger.exception("Mooncake canary readback failed for %s", send.transfer_id)
@@ -2903,11 +2924,25 @@ class MooncakeConnectorWorker:
         src_ptrs: list[int],
         dst_ptrs: list[int],
         lengths: list[int],
+        *,
+        terminal_tokens: list[str] | None = None,
     ) -> int:
         start_time = time.perf_counter() if _TIME_TRANSFERS and runtime_details() else None
-        ret_value = self.engine.batch_transfer_sync_write(
-            remote_session, src_ptrs, dst_ptrs, lengths
-        )
+        if terminal_tokens:
+            from mooncake.engine import TransferNotify
+
+            ret_value = self.engine.batch_transfer_sync(
+                remote_session,
+                src_ptrs,
+                dst_ptrs,
+                lengths,
+                self.engine.TransferOpcode.Write,
+                TransferNotify("vllm-pd-terminal-v1", json.dumps(terminal_tokens)),
+            )
+        else:
+            ret_value = self.engine.batch_transfer_sync_write(
+                remote_session, src_ptrs, dst_ptrs, lengths
+            )
         duration = None if start_time is None else time.perf_counter() - start_time
         if ret_value == 0:
             if duration is not None:
