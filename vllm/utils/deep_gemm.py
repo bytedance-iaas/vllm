@@ -9,8 +9,12 @@ import contextlib
 import functools
 import importlib
 import os
+import re
+import shutil
+import subprocess
 from collections.abc import Callable
 from enum import Enum
+from pathlib import Path
 from typing import Any, NoReturn
 
 import torch
@@ -215,6 +219,81 @@ def _import_deep_gemm():
         logger.warning_once("Failed to import vendored deep_gemm: %s", e)
 
     return None
+
+
+@functools.cache
+def has_deep_gemm_sm120_fp4_mqa() -> bool:
+    """Check the selected DeepGEMM package for SM120 MXFP4 MQA assets."""
+    if not is_deep_gemm_supported():
+        return False
+    module = _import_deep_gemm()
+    module_file = getattr(module, "__file__", None)
+    if module_file is None or not all(
+        callable(getattr(module, name, None))
+        for name in (
+            "fp8_fp4_mqa_logits",
+            "fp8_fp4_paged_mqa_logits",
+            "get_paged_mqa_logits_metadata",
+        )
+    ):
+        return False
+    includes = Path(module_file).parent / "include" / "deep_gemm" / "impls"
+    if not all(
+        (includes / name).is_file()
+        for name in ("sm120_fp4_mqa_logits.cuh", "sm120_fp4_paged_mqa_logits.cuh")
+    ):
+        return False
+    try:
+        compiler_version = _deep_gemm_jit_cuda_version(module)
+    except ValueError as error:
+        logger.warning_once("Invalid DeepGEMM SM120 JIT configuration: %s", error)
+        return False
+    if compiler_version is not None and compiler_version < (13, 0):
+        logger.warning_once(
+            "DeepGEMM SM120 MXFP4 MQA requires a CUDA 13.0 or newer JIT "
+            "compiler; selected compiler reports CUDA %s.%s.",
+            *compiler_version,
+        )
+        return False
+    return True
+
+
+def _deep_gemm_jit_cuda_version(module: Any) -> tuple[int, int] | None:
+    """Inspect the selected DeepJIT NVCC without initializing its runtime."""
+    # Older DeepGEMM JIT implementations do not expose DeepJIT's get_jit.
+    if not callable(getattr(getattr(module, "_C", None), "get_jit", None)):
+        return None
+    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    if not cuda_home:
+        path_nvcc = shutil.which("nvcc")
+        cuda_home = (
+            os.path.dirname(os.path.dirname(path_nvcc)) if path_nvcc else ""
+        ) or "/usr/local/cuda"
+    if not os.path.exists(cuda_home):
+        raise ValueError(f"DeepJIT CUDA toolkit root does not exist: {cuda_home}")
+    cuda_home = os.path.abspath(cuda_home)
+    compiler = os.environ.get(
+        "DG_JIT_NVCC_COMPILER", os.environ.get("DJ_JIT_NVCC_COMPILER", "")
+    ) or str(Path(cuda_home) / "bin" / "nvcc")
+    if os.path.basename(compiler) in ("", ".", ".."):
+        raise ValueError(f"DeepJIT NVCC compiler path denotes a directory: {compiler}")
+    compiler = os.path.abspath(compiler)
+    if not Path(compiler).is_file() or not os.access(compiler, os.X_OK):
+        raise ValueError(f"DeepJIT NVCC compiler is not executable: {compiler}")
+    try:
+        result = subprocess.run(
+            [compiler, "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.search(r"release (\d+)\.(\d+)", result.stdout + result.stderr)
+    if result.returncode != 0 or match is None:
+        return None
+    return int(match[1]), int(match[2])
 
 
 def _apply_pdl(mod, enable: bool = True) -> None:
@@ -1095,6 +1174,7 @@ __all__ = [
     "fp8_fp4_mqa_logits",
     "fp8_fp4_paged_mqa_logits",
     "get_paged_mqa_logits_metadata",
+    "has_deep_gemm_sm120_fp4_mqa",
     "mqa_logits_mx_inputs",
     "mqa_logits_use_mx_scales",
     "native_next_n_supported",

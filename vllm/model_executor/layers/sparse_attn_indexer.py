@@ -847,8 +847,10 @@ def sparse_attn_indexer(
                     q_quant[:num_decode_tokens], decode_lens, pad_value=0
                 )
                 padded_q_scale = pack_seq_triton(
-                    q_scale[:num_decode_tokens], decode_lens, pad_value=0
-                )
+                    q_scale[:num_decode_tokens].view(torch.uint8),
+                    decode_lens,
+                    pad_value=0,
+                ).view(torch.int32)
             else:
                 padded_q_quant_decode_tokens = pack_seq_triton(
                     q_quant[:num_decode_tokens], decode_lens

@@ -95,7 +95,12 @@ class AttentionConfig:
     model's default (bf16 for MiniMax M3, fp8 for the DeepSeek sparse
     indexer, mxfp4 for DeepSeek-V4 on ROCm CDNA4 with aiter). Quantized
     formats (fp8, mxfp4, nvfp4) require indexer kernel support in the
-    backend."""
+    backend. DeepSeek-V4.1 on SM120 can opt into mxfp4 with DeepGEMM's
+    SM120 FP4 MQA kernels and a CUDA 13.0 or newer JIT compiler; Q and K
+    use E2M1 values and UE8M0 scales per 32 dimensions. With model
+    block_size=128, compression-1 indexer pools use independent 64-token
+    blocks and require the hybrid KV cache manager. The main attention
+    KV dtype is independent."""
 
     indexer_sparse_logits: bool = False
     """DeepSeek V4.1 two-level indexer: score only the candidate blocks with

@@ -30,6 +30,7 @@ from vllm.utils.deep_gemm import (
     get_paged_mqa_logits_metadata,
     get_paged_mqa_page_sizes,
     has_deep_gemm,
+    has_deep_gemm_sm120_fp4_mqa,
     native_next_n_supported,
 )
 from vllm.utils.math_utils import round_down
@@ -96,11 +97,43 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
                 "aiter with VLLM_ROCM_USE_AITER=1."
             )
         return True
+    if use_fp4 and current_platform.is_device_capability_family(120):
+        model_config = vllm_config.model_config
+        config = getattr(model_config, "hf_text_config", None)
+        if (
+            getattr(config, "model_type", None)
+            not in (
+                "deepseek_v41",
+                "deepseek_v41_text",
+            )
+            or getattr(config, "index_head_dim", None) != 128
+        ):
+            raise ValueError(
+                "indexer_kv_dtype='mxfp4' on SM120 requires DeepSeek-V4.1 "
+                "with index_head_dim=128."
+            )
+        if getattr(config, "index_n_heads", None) not in (16, 32, 64):
+            raise ValueError(
+                "indexer_kv_dtype='mxfp4' on SM120 requires "
+                "index_n_heads in (16, 32, 64)."
+            )
+        if not has_deep_gemm_sm120_fp4_mqa():
+            raise ValueError(
+                "indexer_kv_dtype='mxfp4' on SM120 requires enabled DeepGEMM "
+                "with dense/paged MQA APIs, SM120 FP4 JIT headers and a "
+                "CUDA 13.0 or newer JIT compiler."
+            )
+        cache_config = vllm_config.cache_config
+        if cache_config.user_specified_block_size and cache_config.block_size != 128:
+            raise ValueError(
+                "indexer_kv_dtype='mxfp4' on SM120 requires model block_size=128; "
+                "compression=1 indexer pools use independent 64-token blocks."
+            )
+        return True
     if use_fp4 and not current_platform.is_device_capability_family(100):
         raise ValueError(
             "indexer_kv_dtype='mxfp4' requires Blackwell datacenter GPUs "
-            "(sm_10x, e.g. B200/GB200); sm_120 (consumer Blackwell) and "
-            "earlier architectures are not supported."
+            "(sm_10x, e.g. B200/GB200) or DeepSeek-V4.1 on SM120."
         )
     return use_fp4
 
@@ -375,6 +408,13 @@ class DeepseekV41IndexerBackend(DeepseekV4IndexerBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
+        if (
+            current_platform.is_device_capability_family(120)
+            and isinstance(kv_cache_spec, MLAAttentionSpec)
+            and kv_cache_spec.head_size == 68
+            and kv_cache_spec.tokens_per_state == 1
+        ):
+            return [64]
         return [64 if current_platform.is_device_capability_family(90) else 128]
 
 
@@ -981,16 +1021,21 @@ def _supports_native_decode(next_n: int) -> bool:
 
 
 def _sm120_dsv41_supports_flattened_decode(vllm_config: VllmConfig | None) -> bool:
-    return (
+    if not (
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(120)
         and vllm_config is not None
         and vllm_config.model_config is not None
-        and vllm_config.model_config.hf_text_config.model_type == "deepseek_v41"
+        and vllm_config.model_config.hf_text_config.model_type
+        in ("deepseek_v41", "deepseek_v41_text")
         and vllm_config.parallel_config.decode_context_parallel_size == 1
         and vllm_config.parallel_config.prefill_context_parallel_size == 1
-        and not dsa_indexer_uses_fp4(vllm_config)
         and has_deep_gemm()
+    ):
+        return False
+    use_fp4 = dsa_indexer_uses_fp4(vllm_config)
+    return (
+        vllm_config.model_config.hf_text_config.model_type == "deepseek_v41" or use_fp4
     )
 
 
