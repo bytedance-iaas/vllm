@@ -895,6 +895,33 @@ def test_admission_promotion_accepts_only_live_long_verified_prefixes(
     )
 
 
+@pytest.mark.parametrize("capable", [False, True])
+def test_admission_probe_slot_pressure_is_observed_only_at_stage_level(
+    monkeypatch, capable
+):
+    from queue import Queue
+    from unittest.mock import Mock
+
+    from vllm.v1.kv_offload.tiering import eic
+
+    monkeypatch.setattr(eic, "_PROMOTION_PROBE_CAPABLE", capable)
+    tier = EicTierManager.__new__(EicTierManager)
+    tier.admission_promotion_enabled = True
+    tier._early_promotions = Queue(maxsize=1)
+    tier.submit_prefix_advisory = Mock(return_value=False)
+    tier._record_promotion_probe = Mock()
+    context = ReqContext(req_id="admission-slot")
+    tier.submit_admission_promotion(context, [make_offload_key(bytes(32), 4)])
+    assert tier._early_promotions.empty()
+    assert tier.submit_prefix_advisory.call_count == 1
+    if capable:
+        tier._record_promotion_probe.assert_called_once_with(
+            context, "admission", "advisory_slot_busy", 1
+        )
+    else:
+        tier._record_promotion_probe.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("inflight", "last_ready", "expected"),
     [(False, True, True), (True, True, False), (False, False, False)],

@@ -58,11 +58,18 @@ from vllm.v1.kv_offload.tiering.host_budget import (
     RankByteBudget,
     RankByteLease,
 )
-from vllm.v1.observability.level import edge_counters, legacy_trace_enabled
+from vllm.v1.observability.level import (
+    ENGINE_LEVEL,
+    ObsLevel,
+    edge_counters,
+    legacy_trace_enabled,
+    runtime_allows,
+)
 from vllm.v1.observability.request_stages import RequestStage
 
 logger = init_logger(__name__)
 
+_PROMOTION_PROBE_CAPABLE = ENGINE_LEVEL == ObsLevel.L2_STAGE
 _CHECKSUM_BYTES = hashlib.sha256().digest_size
 _EMPTY_CHECKSUM = bytes(_CHECKSUM_BYTES)
 _COMMIT_BYTES = 2 * _CHECKSUM_BYTES
@@ -252,6 +259,10 @@ class _EicLookup(AsyncLookupManager):
                 pages, reusable, pages * tier._staging_stride
             )
             if not budget:
+                if _PROMOTION_PROBE_CAPABLE:
+                    tier._record_promotion_probe(
+                        req_context, "foreground", "read_budget", pages
+                    )
                 return [False] * len(keys)
             # The worker owns the probe budget. The resulting hits remain
             # usable when the scheduler observes them after a model step.
@@ -293,8 +304,31 @@ class _EicLookup(AsyncLookupManager):
                     probe is None or (len(ready) > 1 and ready[0] == probe.key)
                 ):
                     # A full queue leaves the probe result for foreground lookup.
-                    with suppress(Full):
+                    try:
                         tier._early_promotions.put_nowait((req_context, ready))
+                    except Full:
+                        if _PROMOTION_PROBE_CAPABLE:
+                            tier._record_promotion_probe(
+                                req_context, "foreground", "promotion_queue_full",
+                                pages, len(ready)
+                            )
+                    else:
+                        if _PROMOTION_PROBE_CAPABLE:
+                            tier._record_promotion_probe(
+                                req_context, "foreground", "queued", pages, len(ready)
+                            )
+                elif _PROMOTION_PROBE_CAPABLE:
+                    tier._record_promotion_probe(
+                        req_context, "foreground", "no_contiguous_prefix",
+                        pages, len(ready)
+                    )
+            elif _PROMOTION_PROBE_CAPABLE:
+                tier._record_promotion_probe(
+                    req_context,
+                    "foreground",
+                    "discovery" if discovery else "early_promotion_disabled_or_above_limit",
+                    pages,
+                )
             if tier._allow_dp_schedule_wait and tier._read_receipts:
                 logger.info(
                     "EIC lookup request=%s keys=%d hits=%d",
@@ -1951,6 +1985,35 @@ class EicTierManager(SecondaryTierManager):
             self._read_deadlines[req_id] = deadline
         return deadline
 
+    def _record_promotion_probe(
+        self,
+        context: ReqContext,
+        source: str,
+        outcome: str,
+        requested_pages: int,
+        prefix_pages: int = 0,
+        first_miss_confirmed: bool = False,
+    ) -> None:
+        if not runtime_allows(ObsLevel.L2_STAGE):
+            return
+        logger.info(
+            "EIC promotion probe %s",
+            json.dumps(
+                {
+                    "request_id": context.req_id,
+                    "source": source,
+                    "outcome": outcome,
+                    "prompt_tokens": context.prompt_tokens,
+                    "requested_pages": requested_pages,
+                    "prefix_pages": prefix_pages,
+                    "first_miss_confirmed": first_miss_confirmed,
+                    "read_min_prompt_tokens": self._read_min_prompt_tokens,
+                    "early_prompt_limit": self._early_prompt_limit,
+                    "monotonic_ns": time.monotonic_ns(),
+                }
+            ),
+        )
+
     def submit_admission_promotion(
         self, context: ReqContext, keys: list[OffloadKey]
     ) -> None:
@@ -1959,6 +2022,10 @@ class EicTierManager(SecondaryTierManager):
 
         def verify_prefix() -> None:
             if context.request_finished:
+                if _PROMOTION_PROBE_CAPABLE:
+                    self._record_promotion_probe(
+                        context, "admission", "finished_before_lookup", len(keys)
+                    )
                 return
             span = context.stage_span
             if span is not None:
@@ -1973,21 +2040,47 @@ class EicTierManager(SecondaryTierManager):
             # An advisory timeout or cold prefix must leave foreground lookup
             # untouched. The trial is scoped to mostly cached large prompts.
             if context.request_finished or 100 * prefix < 88 * len(keys):
+                if _PROMOTION_PROBE_CAPABLE:
+                    self._record_promotion_probe(
+                        context,
+                        "admission",
+                        "finished_after_lookup" if context.request_finished
+                        else "below_prefix_threshold",
+                        len(keys),
+                        prefix,
+                        prefix < len(keys)
+                        and self._page_key(get_offload_block_hash(keys[prefix])) in absent,
+                    )
                 return
             assert self._early_promotions is not None
-            with suppress(Full):
+            try:
                 self._early_promotions.put_nowait((context, keys[:prefix]))
-                if prefix < len(keys):
-                    frontier = keys[prefix]
-                    if self._page_key(get_offload_block_hash(frontier)) in absent:
-                        context.set_state(
-                            _EicAdmissionMiss(frontier, keys[0], keys[prefix - 1])
-                        )
-                logger.info_once(
-                    "EIC admission lookup verified a prefix before scheduling"
+            except Full:
+                if _PROMOTION_PROBE_CAPABLE:
+                    self._record_promotion_probe(
+                        context, "admission", "promotion_queue_full", len(keys), prefix
+                    )
+                return
+
+            confirmed_miss = False
+            if prefix < len(keys):
+                frontier = keys[prefix]
+                confirmed_miss = self._page_key(get_offload_block_hash(frontier)) in absent
+                if confirmed_miss:
+                    context.set_state(
+                        _EicAdmissionMiss(frontier, keys[0], keys[prefix - 1])
+                    )
+            logger.info_once("EIC admission lookup verified a prefix before scheduling")
+            if _PROMOTION_PROBE_CAPABLE:
+                self._record_promotion_probe(
+                    context, "admission", "queued", len(keys), prefix, confirmed_miss
                 )
 
-        self.submit_prefix_advisory(verify_prefix)
+        submitted = self.submit_prefix_advisory(verify_prefix)
+        if _PROMOTION_PROBE_CAPABLE and not submitted:
+            self._record_promotion_probe(
+                context, "admission", "advisory_slot_busy", len(keys)
+            )
 
     def accepts_admission_prompt(self, prompt_tokens: int) -> bool:
         pages = (prompt_tokens - 1) // 128
