@@ -42,6 +42,8 @@ def _schedule(
 # Keys are the logical weight shape (N, K) and the number of BMM groups.
 # The row count is local to one Decode rank, before WO-A flattens the groups.
 # These schedules use FP32 accumulation and keep the checkpoint's MXFP8 scales.
+_NARROW_N_T40 = _schedule((48, 64, 256), (48, 32, 128), 3)
+_NARROW_N_T32 = _schedule((32, 64, 256), (16, 32, 256), 3)
 
 
 DSV41_TK300_HUMMING_TUNING: dict[tuple[tuple[int, int], int | None], dict[int, str]] = {
@@ -50,4 +52,6 @@ DSV41_TK300_HUMMING_TUNING: dict[tuple[tuple[int, int], int | None], dict[int, s
         32: _schedule((32, 128, 128), (16, 32, 128), 3),
         40: _schedule((48, 128, 256), (48, 32, 256), 2, tma=True),
     },
+    # WO-B
+    ((5120, 8192), None): {32: _NARROW_N_T32, 40: _NARROW_N_T40},
 }
