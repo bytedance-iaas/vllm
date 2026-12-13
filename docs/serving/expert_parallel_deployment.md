@@ -364,6 +364,23 @@ local tokens. This option defaults to `0` and requires a Humming build
 supporting `use_grouped_interleaved_output`. Restart the workers when
 changing it so that CUDA graphs capture the new layout.
 
+#### DeepSeek-V4.1 adaptive verification on SM120
+
+`VLLM_ENABLE_DSV41_SM120_DP_VERIFY_TUNING=1` adjusts the number of draft
+tokens each Decode rank asks to verify before DP selects a common CUDA graph.
+It targets DeepSeek-V4.1 DSpark with five drafts, one bonus token, adaptive
+verification, TP1, PP1, DP32 with expert parallelism, no context parallelism
+and `VLLM_ADAPTIVE_VERIFICATION_POST_DP_REFILL=1`. Set it on all Decode
+workers before startup. The default is `0`.
+
+When every scheduled request has one non-draft token, the local vote
+is limited to 40 total tokens for up to 16 requests, 48 for 17–19 and
+64 for 20–22. Larger local batches keep their original vote. If a peer
+needs a larger graph, the existing post-DP refill can use the free slots.
+This changes verification lengths without changing sampling or sharing
+generated text. The benefit depends on graph costs and acceptance rates.
+Check throughput and latency at the expected concurrency before enabling it.
+
 #### DeepEP v2 PCIe Magic
 
 For a single-node, TP1 DP8/EP8 DeepSeek-V4.1 Decode group, build the

@@ -143,7 +143,24 @@ class AdmittedDraftCounts:
         return self._cpu.numpy()
 
 
+def _sm120_dp_budget(num_reqs: int, draft_budget: int) -> int:
+    """Limit a local graph vote without expanding the priced draft budget."""
+    # The busiest rank sets the graph size for every EP peer. Preserve room
+    # for longer prefixes as the number of live requests increases.
+    if num_reqs <= 16:
+        target = 40
+    elif num_reqs <= 19:
+        target = 48
+    elif num_reqs <= 22:
+        target = 64
+    else:
+        return draft_budget
+    return min(draft_budget, target - num_reqs)
+
+
 class AdaptiveVerificationManager:
+    tune_sm120_dp: bool = False
+
     def __init__(
         self,
         req_states: "RequestState",
@@ -367,6 +384,12 @@ class AdaptiveVerificationManager:
             for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
         }
         draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
+        if (
+            self.tune_sm120_dp
+            and num_non_draft_tokens_total + draft_budget > 40
+            and np.all(num_non_draft_tokens == 1)
+        ):
+            draft_budget = _sm120_dp_budget(num_reqs, draft_budget)
         self._batch_budget = (
             num_drafts_per_req,
             num_non_draft_tokens_per_req,
@@ -594,10 +617,29 @@ def maybe_create_adaptive_verification_manager(
             "speculative config, or use a backend that does."
         )
 
-    return AdaptiveVerificationManager(
+    manager = AdaptiveVerificationManager(
         req_states,
         query_start_loc,
         num_bonus_tokens,
         max_total_logits=max_total_logits,
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
     )
+    if envs.VLLM_ENABLE_DSV41_SM120_DP_VERIFY_TUNING:
+        from vllm.platforms import current_platform
+
+        pc = vllm_config.parallel_config
+        spec = vllm_config.speculative_config
+        manager.tune_sm120_dp = (
+            envs.VLLM_ADAPTIVE_VERIFICATION_POST_DP_REFILL
+            and spec is not None
+            and spec.use_dspark()
+            and spec.num_speculative_tokens == 5
+            and "DSparkV41DraftModel" in spec.draft_model_config.architectures
+            and pc.enable_expert_parallel
+            and pc.data_parallel_size == 32
+            and pc.tensor_parallel_size == pc.pipeline_parallel_size == 1
+            and pc.prefill_context_parallel_size == pc.decode_context_parallel_size == 1
+            and num_bonus_tokens == 1
+            and current_platform.is_device_capability(120)
+        )
+    return manager
