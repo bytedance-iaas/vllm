@@ -62,7 +62,7 @@ class TestAsyncLookupManager:
                 assert release.wait(timeout=5)
                 return super().batch_lookup(keys, req_context)
 
-        mgr = DelayedLookupManager(set(keys), context_independent=False)
+        mgr = DelayedLookupManager(set(keys), step_consistent=True)
         try:
             assert [mgr.lookup(key, ctx) for key in keys] == [None] * len(keys)
             mgr.flush()

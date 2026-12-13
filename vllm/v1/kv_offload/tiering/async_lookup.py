@@ -106,6 +106,7 @@ class AsyncLookupManager(ABC):
         max_outstanding_keys: int | None = None,
         context_independent: bool = False,
         max_prefetch_probes: int = 1,
+        step_consistent: bool = False,
     ) -> None:
         if max_outstanding_keys is not None and max_outstanding_keys <= 0:
             raise ValueError("max_outstanding_keys must be positive")
@@ -114,6 +115,7 @@ class AsyncLookupManager(ABC):
         self._accepted_keys = 0
         self._completed_keys = 0
         self._context_independent = context_independent
+        self._step_consistent = step_consistent
 
         # key → LookupState; scheduler-owned, no lock needed.
         self._lookup_state: dict[OffloadKey, LookupState] = {}
@@ -185,11 +187,11 @@ class AsyncLookupManager(ABC):
             self._need_to_drain = False
         req_id = req_context.req_id
         state = self._lookup_state.get(key)
-        # Only independent probes can publish results mid-scan. Splitting a
-        # request-scoped batch can leave just its last page eligible for
+        # For tiers with a per-job budget, draining mid-scan can split a
+        # request-scoped batch and leave just its last page eligible for
         # promotion, failing the read budget for an otherwise complete hit.
         if (
-            self._context_independent
+            not self._step_consistent
             and state is not None
             and state.phase is LookupPhase.IN_FLIGHT
             and not self._pending_results.empty()

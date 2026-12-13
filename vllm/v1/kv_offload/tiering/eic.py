@@ -198,6 +198,7 @@ class _EicLookup(AsyncLookupManager):
             tier_type=tier.tier_type,
             max_outstanding_keys=max_outstanding_keys,
             context_independent=not tier._read_recompute_tokens_per_second,
+            step_consistent=bool(tier._read_recompute_tokens_per_second),
             max_prefetch_probes=2 if tier.admission_promotion_enabled else 1,
         )
 
