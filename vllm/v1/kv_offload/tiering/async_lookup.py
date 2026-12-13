@@ -180,18 +180,14 @@ class AsyncLookupManager(ABC):
             None  — result not yet available; retry next step.
 
         """
+        # Drain only at the step boundary. Publishing a completed batch
+        # mid-scan can leave just its last page eligible for promotion,
+        # causing a full-prefix hit to fail the per-job read budget.
         if self._need_to_drain:
             self.drain_results()
             self._need_to_drain = False
         req_id = req_context.req_id
         state = self._lookup_state.get(key)
-        if (
-            state is not None
-            and state.phase is LookupPhase.IN_FLIGHT
-            and not self._pending_results.empty()
-        ):
-            self.drain_results()
-            state = self._lookup_state.get(key)
         if state is None:
             if (limit := self._max_outstanding_keys) is not None:
                 if self._accepted_keys - self._completed_keys >= limit:

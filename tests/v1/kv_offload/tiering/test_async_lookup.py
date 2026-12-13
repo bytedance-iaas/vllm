@@ -49,6 +49,37 @@ class InMemoryLookupManager(AsyncLookupManager):
 
 
 class TestAsyncLookupManager:
+    @pytest.mark.parametrize("cut", [1, 920])
+    def test_prefix_scan_does_not_publish_only_a_suffix(self, cut):
+        # Release the complete probe just before the last page or just
+        # after the first. A standalone page can fail read admission.
+        keys = [_key(i) for i in range(921)]
+        ctx = _ctx()
+        release = threading.Event()
+
+        class DelayedLookupManager(InMemoryLookupManager):
+            def batch_lookup(self, keys, req_context):
+                assert release.wait(timeout=5)
+                return super().batch_lookup(keys, req_context)
+
+        mgr = DelayedLookupManager(set(keys), context_independent=False)
+        try:
+            assert [mgr.lookup(key, ctx) for key in keys] == [None] * len(keys)
+            mgr.flush()
+            prefix = [mgr.lookup(key, ctx) for key in keys[:cut]]
+            release.set()
+            assert mgr._results_ready.wait(timeout=5)
+            suffix = [mgr.lookup(key, ctx) for key in keys[cut:]]
+            assert prefix == [None] * cut
+            assert suffix.count(True) == 0
+            assert all(hit is None for hit in suffix)
+            mgr.flush()
+            assert all(mgr.lookup(key, ctx) is True for key in keys)
+            assert mgr.batch_lookup_calls == 1
+        finally:
+            release.set()
+            mgr.shutdown()
+
     def test_foreground_precedes_bounded_prefetch_queue(self):
         events: list[str] = []
         started = threading.Event()
@@ -70,7 +101,9 @@ class TestAsyncLookupManager:
             assert manager.submit_prefetch(active_prefetch)
             assert started.wait(timeout=5)
             assert manager.submit_prefetch(lambda: events.append("queued prefetch"))
-            assert not manager.submit_prefetch(lambda: events.append("rejected prefetch"))
+            assert not manager.submit_prefetch(
+                lambda: events.append("rejected prefetch")
+            )
             assert manager.lookup(key, _ctx()) is None
             manager.flush()
         finally:
