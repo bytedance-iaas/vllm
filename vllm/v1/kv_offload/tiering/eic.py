@@ -1694,7 +1694,10 @@ class EicTierManager(SecondaryTierManager):
         pages: list[tuple[bytes, EicPageChunks]],
         deadline: float | None,
     ) -> Iterable[tuple[list[OffloadKey], int]]:
-        observed = job if self._read_receipts else None
+        observe = self._read_receipts or (
+            _PROMOTION_PROBE_CAPABLE and runtime_allows(ObsLevel.L2_STAGE)
+        )
+        observed = job if observe else None
         if self._read_batch_executor is not None:
             yield from self._load_page_window(lane, pages, deadline, observed)
             return
@@ -2440,7 +2443,10 @@ class EicTierManager(SecondaryTierManager):
         self._rejected.append((job, result))
         if not job.is_promotion and self._edge_stats is not None:
             self._edge_stats.increase_counter(_STORE_SKIPPED, labelvalues=(reason,))
-        if job.is_promotion and self._read_receipts:
+        if job.is_promotion and (
+            self._read_receipts
+            or (_PROMOTION_PROBE_CAPABLE and runtime_allows(ObsLevel.L2_STAGE))
+        ):
             logger.info(
                 "EIC read epoch=%s job=%d request=%s stage=rejected reason=%s",
                 self._engine_id,
@@ -2551,6 +2557,19 @@ class EicTierManager(SecondaryTierManager):
                 else:
                     releasable = threading.Event()
                     self._retired_reads[job_id] = future, releasable
+                if _PROMOTION_PROBE_CAPABLE and runtime_allows(ObsLevel.L2_STAGE):
+                    context = job.req_context
+                    logger.info(
+                        "EIC read retired request=%s transfer=%s job=%d "
+                        "reason=%s requested_keys=%d verified_keys=%d deferred=%s",
+                        context.req_id,
+                        (context.kv_transfer_params or {}).get("transfer_id"),
+                        job_id,
+                        "request_finished" if context.request_finished else "deadline",
+                        len(job.keys),
+                        len(prefix),
+                        releasable is not None,
+                    )
                 results.append(
                     (
                         job,
