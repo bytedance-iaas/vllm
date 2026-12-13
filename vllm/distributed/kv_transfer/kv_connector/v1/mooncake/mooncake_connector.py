@@ -29,8 +29,8 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
     TransferTopology,
     get_current_attn_backends,
-    get_current_attn_backends_and_specs,
     get_prefill_stop,
+    select_transfer_kernel_block_size,
     truncate_prompt_for_prefill,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -83,7 +83,6 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.request import RequestStatus
-from vllm.v1.worker.utils import select_common_block_size
 
 logger = init_logger(__name__)
 
@@ -1698,10 +1697,9 @@ class MooncakeConnectorWorker:
         # physical block sizes. Pick the common (smallest) block size so that
         # KV-cache registration and transfer work correctly for both models.
         backends = get_current_attn_backends(self.vllm_config)
-        backends, specs = get_current_attn_backends_and_specs(
-            self.vllm_config, self.kv_cache_config, backends
+        kernel_block_size = select_transfer_kernel_block_size(
+            self.vllm_config, self.kv_cache_config, self.block_size, backends
         )
-        kernel_block_size = select_common_block_size(self.block_size, backends, specs)
         if self.block_size != kernel_block_size:
             logger.info_once(
                 "User-specified logical block size (%s) does not match"

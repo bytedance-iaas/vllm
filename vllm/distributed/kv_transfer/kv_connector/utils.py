@@ -409,6 +409,54 @@ def get_current_attn_backends_and_specs(
     return [backend for backend, _ in pairs], [spec for _, spec in pairs]
 
 
+def select_transfer_kernel_block_size(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+    block_size: int,
+    fallback: list[type[AttentionBackend]],
+) -> int:
+    """Resolve transfer pages without splitting independent cache groups.
+
+    Mixed manager block sizes retain their native pages when every backend
+    supports its own spec. Uniform sizes keep the existing common split.
+
+    Args:
+        vllm_config: Configuration containing the registered attention layers.
+        kv_cache_config: Cache groups whose pages are transferred.
+        block_size: Connector's logical transfer block size.
+        fallback: Backends to use when no registered layers are available.
+
+    Returns:
+        Kernel transfer block size used for the connector's expansion ratio.
+
+    Raises:
+        ValueError: Mixed manager sizes also require kernel block splitting.
+
+    """
+    from vllm.v1.worker.utils import select_common_block_size
+
+    backends, specs = get_current_attn_backends_and_specs(
+        vllm_config, kv_cache_config, fallback
+    )
+    manager_sizes = {spec.block_size for spec in specs if spec is not None}
+    if len(manager_sizes) <= 1:
+        return select_common_block_size(block_size, backends, specs)
+
+    for backend, spec in zip(backends, specs, strict=True):
+        if spec is None:
+            continue
+        kernel_size = select_common_block_size(spec.block_size, [backend], [spec])
+        if kernel_size != spec.block_size:
+            raise ValueError(
+                "KV transfer with mixed manager block sizes requires native "
+                f"kernel pages, but {backend.get_name()} splits "
+                f"{spec.block_size}-token blocks into {kernel_size}-token pages."
+            )
+    # Each group's block IDs already address its own native cache pages.
+    # The connector's common token extent must not expand those IDs.
+    return block_size
+
+
 def get_current_attn_backend(
     vllm_config: VllmConfig, layer_names: list[str] | None = None
 ) -> type[AttentionBackend]:
