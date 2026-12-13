@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import time
 from collections import defaultdict
 from dataclasses import replace
 
@@ -35,7 +36,10 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
 )
 
+from vllm.v1.observability.level import ENGINE_LEVEL, ObsLevel, runtime_allows
+
 logger = init_logger(__name__)
+_LOAD_STAGE_CAPABLE = ENGINE_LEVEL == ObsLevel.L2_STAGE
 
 
 class OffloadingConnectorWorker:
@@ -266,6 +270,15 @@ class OffloadingConnectorWorker:
                     job_id, entry.src_spec, entry.dst_spec
                 )
             assert success
+            if _LOAD_STAGE_CAPABLE and runtime_allows(ObsLevel.L2_STAGE):
+                logger.info(
+                    "KV H2D enqueued request=%s job=%d rank=%d at_ns=%d sync=%s",
+                    entry.req_id,
+                    job_id,
+                    self.spec.config.parallel.rank,
+                    time.monotonic_ns(),
+                    entry.sync,
+                )
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
 
@@ -300,6 +313,20 @@ class OffloadingConnectorWorker:
             job_id = transfer_result.job_id
             assert transfer_result.success
             is_load = job_id in self._load_jobs
+            if (
+                _LOAD_STAGE_CAPABLE and is_load
+                and runtime_allows(ObsLevel.L2_STAGE)
+            ):
+                logger.info(
+                    "KV H2D observed complete job=%d rank=%d at_ns=%d sync=%s "
+                    "bytes=%s gpu_elapsed_s=%s",
+                    job_id,
+                    self.spec.config.parallel.rank,
+                    time.monotonic_ns(),
+                    self._load_jobs[job_id] is None,
+                    transfer_result.transfer_size,
+                    transfer_result.transfer_time,
+                )
             if transfer_result.transfer_size is not None:
                 if is_load:
                     stats = self._connector_worker_meta.transfer_stats.load
