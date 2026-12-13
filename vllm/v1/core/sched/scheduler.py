@@ -1886,6 +1886,23 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        if (
+            _LOAD_STAGE_CAPABLE
+            and runtime_allows(ObsLevel.L2_STAGE)
+            and (num_scheduled_tokens or self.running or self.kv_holding_waiting)
+        ):
+            ready_ns = time.monotonic_ns()
+            logger.info(
+                "KV scheduler boundary step=%d ready_ns=%d scheduled_tokens=%d "
+                "running=%d waiting=%d holding=%d live_pages=%s",
+                self.current_step,
+                ready_ns,
+                total_num_scheduled_tokens,
+                len(self.running),
+                len(self.waiting),
+                len(self.kv_holding_waiting),
+                self.kv_cache_manager.count_live_pages_by_group(),
+            )
         return scheduler_output
 
     def _build_kv_connector_meta(

@@ -947,6 +947,18 @@ class KVCacheManager:
             )
         return groups
 
+    def count_live_pages_by_group(self) -> tuple[int, ...]:
+        """Count distinct request-referenced pages at a scheduler boundary."""
+        return tuple(
+            len({
+                block.block_id
+                for blocks in manager.req_to_blocks.values()
+                for block in blocks
+                if not block.is_null
+            })
+            for manager in self.coordinator.single_type_managers
+        )
+
     def get_blocks(self, request_id: str) -> KVCacheBlocks:
         """Get the blocks of a request."""
         return self.create_kv_cache_blocks(self.coordinator.get_blocks(request_id))
