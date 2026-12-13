@@ -73,7 +73,12 @@ from vllm.v1.metrics.stats import (
     RequestSpecDecodeMetrics,
     SchedulerStats,
 )
-from vllm.v1.observability.level import legacy_trace_enabled
+from vllm.v1.observability.level import (
+    ENGINE_LEVEL,
+    ObsLevel,
+    legacy_trace_enabled,
+    runtime_allows,
+)
 from vllm.v1.observability.request_stages import RECORD_REQUEST_STAGES, RequestStage
 from vllm.v1.observability.transfer_ring import RequestStageRing
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
@@ -85,6 +90,7 @@ from vllm.v1.structured_output.utils import strip_speculative_padding
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+_LOAD_STAGE_CAPABLE = ENGINE_LEVEL == ObsLevel.L2_STAGE
 
 
 class Scheduler(SchedulerInterface):
@@ -1119,13 +1125,29 @@ class Scheduler(SchedulerInterface):
                 if load_only:
                     try_full_step_load = False
                     assert self.connector is not None
-                    if (
+                    blocked = (
                         request.status != RequestStatus.WAITING
                         or request.num_computed_tokens
                         or request.num_stale_output_tokens
                         or request.has_encoder_inputs
-                        or not self.connector.has_ready_serial_eic_load(request)
-                    ):
+                    )
+                    ready = not blocked and self.connector.has_ready_serial_eic_load(
+                        request
+                    )
+                    if _LOAD_STAGE_CAPABLE and runtime_allows(ObsLevel.L2_STAGE):
+                        outcome = "not_pristine" if blocked else (
+                            "host_ready" if ready else "host_not_ready"
+                        )
+                        logger.info(
+                            "KV full-step load request=%s step=%d at_ns=%d "
+                            "outcome=%s holders=%d waiting=%d token_budget=%d "
+                            "input_budget=%d draft_slots=%d gpu_free_blocks=%d",
+                            request_id, self.current_step, time.monotonic_ns(), outcome,
+                            len(self.kv_holding_waiting), len(self.waiting),
+                            token_budget, input_budget, draft_slots,
+                            self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                        )
+                    if not ready:
                         break
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
@@ -1291,6 +1313,13 @@ class Scheduler(SchedulerInterface):
                         load_kv_async = False
 
                     if load_only and not load_kv_async:
+                        if _LOAD_STAGE_CAPABLE and runtime_allows(ObsLevel.L2_STAGE):
+                            logger.info(
+                                "KV full-step load request=%s step=%d at_ns=%d "
+                                "outcome=no_async_match hit_tokens=%d",
+                                request_id, self.current_step, time.monotonic_ns(),
+                                num_external_computed_tokens,
+                            )
                         break
 
                     # Include encoder inputs needed to replay the prefix tail.
@@ -1507,6 +1536,19 @@ class Scheduler(SchedulerInterface):
                 )
 
                 if new_blocks is None:
+                    if (
+                        _LOAD_STAGE_CAPABLE and load_only
+                        and runtime_allows(ObsLevel.L2_STAGE)
+                    ):
+                        logger.info(
+                            "KV full-step load request=%s step=%d at_ns=%d "
+                            "outcome=allocation_failed hit_tokens=%d "
+                            "gpu_free_blocks=%d reserved_blocks=%d",
+                            request_id, self.current_step, time.monotonic_ns(),
+                            num_external_computed_tokens,
+                            self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                            reserved_blocks,
+                        )
                     # The request cannot be scheduled.
 
                     # NOTE: we need to untouch the request from the encode cache

@@ -62,8 +62,11 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.observability.level import (
+    ENGINE_LEVEL,
+    ObsLevel,
     detailed_transfers,
     edge_counters,
+    runtime_allows,
     runtime_details,
 )
 from vllm.v1.observability.request_stages import RequestStage
@@ -77,6 +80,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 _DETAILED_OFFLOAD_METRICS = detailed_transfers()
 _EDGE_COUNTERS = edge_counters()
+_LOAD_STAGE_CAPABLE = ENGINE_LEVEL == ObsLevel.L2_STAGE
 
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
@@ -1335,6 +1339,14 @@ class OffloadingConnectorScheduler:
         # Overestimates sliding-window and recurrent groups, which load less.
         num_bytes = num_hit_tokens * self.config.kv_bytes_per_token
         budget = self.config.sync_load_budget_bytes
+        if _LOAD_STAGE_CAPABLE and runtime_allows(ObsLevel.L2_STAGE):
+            logger.info(
+                "KV sync-load budget request=%s at_ns=%d hit_tokens=%d "
+                "charged_bytes_per_token=%d charged_bytes=%d remaining_bytes=%d",
+                req_id, time.monotonic_ns(), num_hit_tokens,
+                self.config.kv_bytes_per_token, num_bytes,
+                budget - self._current_batch_sync_load_bytes,
+            )
         if self._current_batch_sync_load_bytes + num_bytes > budget:
             return False
         self._current_batch_sync_load_bytes += num_bytes
@@ -1523,6 +1535,15 @@ class OffloadingConnectorScheduler:
             dst_spec=dst_spec,
             sync=sync_load,
         )
+        if _LOAD_STAGE_CAPABLE and runtime_allows(ObsLevel.L2_STAGE):
+            logger.info(
+                "KV scheduled load request=%s job=%d at_ns=%d sync=%s "
+                "charged_bytes_per_token=%d host_chunks=%d "
+                "gpu_blocks_by_group=%s block_start_by_group=%s",
+                request.request_id, load_job_id, time.monotonic_ns(), sync_load,
+                self.config.kv_bytes_per_token, len(keys_to_load),
+                group_sizes, block_indices,
+            )
         if (span := req_status.req_context.stage_span) is not None:
             span.mark_first(RequestStage.HOST_TO_DEVICE_SCHEDULED)
         # a load can only be issued when no other jobs are pending.
