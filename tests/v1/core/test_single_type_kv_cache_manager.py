@@ -454,6 +454,31 @@ def test_pd_terminal_receipt_survives_reopen_and_binds_local_request(tmp_path):
     assert not journal.has_success("t", "prefill-current", "request")
 
 
+def test_pd_terminal_grant_requires_every_registered_writer_after_reopen(tmp_path):
+    key = ("transfer", "prefill-current", "request")
+    journal = PDTerminalJournal(tmp_path, "decode-current")
+    journal.grant_writers(*key, "attempt-1", "pages-a", {"w0": "t0", "w1": "t1"})
+    journal.grant_writers(*key, "attempt-1", "pages-a", {"w0": "t0", "w1": "t1"})
+    with pytest.raises(ValueError, match="another write"):
+        journal.grant_writers(*key, "attempt-2", "pages-a", {"w0": "t2"})
+    with pytest.raises(ValueError, match="another write"):
+        journal.grant_writers(*key, "attempt-1", "pages-b", {"w0": "t0", "w1": "t1"})
+
+    assert not journal.record_writer_success("unregistered")
+    assert journal.record_writer_success("t0")
+    assert journal.record_writer_success("t0")
+    journal.record_success(*key)
+    reopened = PDTerminalJournal(tmp_path, "decode-current")
+    assert not reopened.has_success(*key)
+    assert not PDTerminalJournal(tmp_path, "decode-replacement").record_writer_success("t1")
+    assert reopened.record_writer_success("t1")
+    assert reopened.has_success(*key)
+    assert not reopened.has_success("transfer", "prefill-old", "request")
+    reopened.discard(*key)
+    assert not journal.record_writer_success("t1")
+    assert not journal.has_success(*key)
+
+
 def test_pd_page_holds_credit_a_physically_shared_prefix_after_adoption():
     init_none_hash(sha256)
     spec = FullAttentionSpec(

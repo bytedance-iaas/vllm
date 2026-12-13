@@ -6,7 +6,7 @@ import hashlib
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
@@ -32,6 +32,66 @@ class PDTerminalJournal:
                 ) WITHOUT ROWID
             """)
 
+            journal.executescript("""
+                CREATE TABLE IF NOT EXISTS writer_grant (
+                    transfer TEXT NOT NULL,
+                    producer TEXT NOT NULL,
+                    request TEXT NOT NULL,
+                    attempt TEXT NOT NULL,
+                    writer TEXT NOT NULL,
+                    token TEXT NOT NULL UNIQUE,
+                    region_digest TEXT NOT NULL,
+                    completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0, 1)),
+                    PRIMARY KEY (transfer, producer, request, writer)
+                ) WITHOUT ROWID;
+                """)
+
+    def grant_writers(
+        self,
+        transfer_id: str,
+        producer_epoch: str,
+        request_id: str,
+        attempt: str,
+        region_digest: str,
+        writer_tokens: Mapping[str, str],
+    ) -> None:
+        """Bind the complete writer set before exposing the destination."""
+        if not writer_tokens or not attempt or not region_digest:
+            raise ValueError("A terminal grant requires writers, attempt and destination")
+        if not all(writer and token for writer, token in writer_tokens.items()):
+            raise ValueError("A terminal grant requires nonempty writer identities")
+        key = (transfer_id, producer_epoch, request_id)
+        expected = set(writer_tokens.items())
+        with self._connect() as journal, journal:
+            journal.execute("BEGIN IMMEDIATE")
+            rows = journal.execute(
+                "SELECT writer, token, attempt, region_digest FROM writer_grant "
+                "WHERE transfer=? AND producer=? AND request=?",
+                key,
+            ).fetchall()
+            if rows:
+                if (
+                    {(writer, token) for writer, token, _, _ in rows} != expected
+                    or any(row[2:] != (attempt, region_digest) for row in rows)
+                ):
+                    raise ValueError("The terminal grant already binds another write")
+                return
+            journal.executemany(
+                "INSERT INTO writer_grant "
+                "(transfer, producer, request, attempt, writer, token, region_digest) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(*key, attempt, writer, token, region_digest)
+                 for writer, token in writer_tokens.items()],
+            )
+
+    def record_writer_success(self, token: str) -> bool:
+        """Consume a completion token provisioned to exactly one writer."""
+        with self._connect() as journal, journal:
+            cursor = journal.execute(
+                "UPDATE writer_grant SET completed=1 WHERE token=?", (token,)
+            )
+            return cursor.rowcount == 1
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         with closing(sqlite3.connect(self.path, timeout=0.25)) as journal:
@@ -55,6 +115,14 @@ class PDTerminalJournal:
     ) -> bool:
         try:
             with self._connect() as journal:
+                key = (transfer_id, producer_epoch, request_id)
+                granted, completed = journal.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(completed), 0) FROM writer_grant "
+                    "WHERE transfer=? AND producer=? AND request=?",
+                    key,
+                ).fetchone()
+                if granted:
+                    return completed == granted
                 receipt = journal.execute(
                     "SELECT 1 FROM terminal "
                     "WHERE transfer=? AND producer=? AND request=?",
@@ -70,6 +138,10 @@ class PDTerminalJournal:
     ) -> None:
         try:
             with self._connect() as journal, journal:
+                journal.execute(
+                    "DELETE FROM writer_grant WHERE transfer=? AND producer=? AND request=?",
+                    (transfer_id, producer_epoch, request_id),
+                )
                 journal.execute(
                     "DELETE FROM terminal "
                     "WHERE transfer=? AND producer=? AND request=?",
