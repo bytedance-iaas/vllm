@@ -54,4 +54,9 @@ DSV41_TK300_HUMMING_TUNING: dict[tuple[tuple[int, int], int | None], dict[int, s
     },
     # WO-B
     ((5120, 8192), None): {32: _NARROW_N_T32, 40: _NARROW_N_T40},
+    # QKV-A
+    ((1792, 5120), None): {
+        32: _schedule((32, 128, 128), (32, 32, 128), 2, stream_k=True, tma=True),
+        40: _schedule((16, 64, 256), (16, 32, 128), 4, evict_weights=False),
+    },
 }
