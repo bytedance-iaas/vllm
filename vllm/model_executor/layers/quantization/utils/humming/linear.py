@@ -175,6 +175,7 @@ def apply_humming_linear(
     layer_config: "LayerConfig",
     compute_config: str,
     locks: torch.Tensor,
+    tuning_config: str | None = None,
 ) -> torch.Tensor:
     from vllm.utils.humming import humming_forward
 
@@ -197,5 +198,6 @@ def apply_humming_linear(
         hadamard_block_size=layer.weight_schema.hadamard_block_size,
         locks=locks,
         compute_config=compute_config,
+        tuning_config=tuning_config,
     )
     return output.view(*x.shape[:-1], output.size(-1))

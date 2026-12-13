@@ -364,6 +364,16 @@ local tokens. This option defaults to `0` and requires a Humming build
 supporting `use_grouped_interleaved_output`. Restart the workers when
 changing it so that CUDA graphs capture the new layout.
 
+#### DeepSeek-V4.1 Humming MXFP8 projections on TK300
+
+Set `VLLM_ENABLE_DSV41_SM120_HUMMING_DENSE_TUNING=1` before starting the
+Decode workers. The flag defaults to `0`. It selects tuned Humming schedules
+for BF16 WQ-B on SM120 with 110 SMs and 32 or 40 local token rows.
+The tuning keeps the checkpoint's
+MXFP8 layout and FP32 accumulation. It was validated with Humming 0.1.19 on
+TK300. Restart all Decode workers after changing the flag to rebuild their
+CUDA graphs.
+
 #### DeepSeek-V4.1 adaptive verification on SM120
 
 `VLLM_ENABLE_DSV41_SM120_DP_VERIFY_TUNING=1` adjusts the number of draft

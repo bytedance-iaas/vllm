@@ -17,7 +17,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.platforms import current_platform
 from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
+from vllm.utils.platform_utils import num_compute_units
 
+from .dsv41_sm120_tuning import DSV41_TK300_HUMMING_TUNING
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 
 
@@ -43,6 +45,33 @@ class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
     def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
 
+    def _dsv41_tuning(self, device: torch.device) -> dict[int, str]:
+        if (
+            not envs.VLLM_ENABLE_DSV41_SM120_HUMMING_DENSE_TUNING
+            or envs.VLLM_BATCH_INVARIANT
+            or envs.VLLM_HUMMING_USE_F16_ACCUM
+            or self.config.params_dtype != torch.bfloat16
+            or not current_platform.is_device_capability(120)
+        ):
+            return {}
+        key = (tuple(self.config.weight_shape), self.config.bmm_batch_size)
+        schedules = DSV41_TK300_HUMMING_TUNING.get(key)
+        if schedules is not None and num_compute_units(device.index) == 110:
+            return schedules
+        return {}
+
+    def _tuning_for_rows(self, x: torch.Tensor) -> str | None:
+        if (
+            not self._dsv41_decode_tuning
+            or x.dtype != torch.bfloat16
+            or torch.compiler.is_compiling()
+        ):
+            return None
+        rows = x.shape[0]
+        if isinstance(rows, int):
+            return self._dsv41_decode_tuning.get(rows)
+        return None
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.weight_scale.data = layer.weight_scale.data.view(torch.float8_e8m0fnu)
         name_map = {"weight": "weight", "weight_scale": "weight_scale"}
@@ -62,6 +91,7 @@ class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
         )
         self.compute_config = get_humming_linear_compute_config()
         self.locks = create_humming_locks(layer.weight.device)
+        self._dsv41_decode_tuning = self._dsv41_tuning(layer.weight.device)
 
     def apply_weights(
         self,
@@ -76,6 +106,7 @@ class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
             layer_config=self.layer_config,
             compute_config=self.compute_config,
             locks=self.locks,
+            tuning_config=self._tuning_for_rows(x) if x.ndim == 2 else None,
         )
 
 
@@ -162,6 +193,7 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
             and self.config.params_dtype == torch.bfloat16
             and (groups, n, k) == (8, 1024, 4096)
         )
+        self._dsv41_decode_tuning = self._dsv41_tuning(weight.device)
         layer._humming_bmm_kernel = self
 
     def apply_weights(
@@ -202,6 +234,7 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
             locks=self.locks,
             expert_layout=expert_layout,
             compute_config=compute_config,
+            tuning_config=self._tuning_for_rows(x) if interleaved else None,
         )
         n = self.config.weight_shape[0] // groups
         if interleaved:
