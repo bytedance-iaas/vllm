@@ -1296,6 +1296,9 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         self.rocm_mxfp4 = current_platform.is_rocm() and dsa_indexer_uses_fp4(
             vllm_config
         )
+        self.sm120_mxfp4 = current_platform.is_device_capability_family(
+            120
+        ) and dsa_indexer_uses_fp4(vllm_config)
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -1306,6 +1309,19 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         self.kv_cache = kv_cache.squeeze(1)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        if self.sm120_mxfp4:
+            if self.cache_config.block_size != 128:
+                raise ValueError(
+                    "SM120 MXFP4 indexer requires resolved model block_size=128."
+                )
+            if (
+                self.compress_ratio == 1
+                and vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+            ):
+                raise ValueError(
+                    "SM120 MXFP4 compression-1 indexer requires the hybrid KV "
+                    "cache manager for its independent 64-token cache blocks."
+                )
         # head_dim already carries the fp8 scale padding
         # tokens_per_state=1 for V3.2, >1 for DeepseekV4; same cache layout.
         # nvfp4_ds_mla is packed too: its compressed record is NVFP4 but the
@@ -1315,16 +1331,21 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         uses_fp8_ds_mla_layout = cache_dtype in ("fp8_ds_mla", "nvfp4_ds_mla")
         kv_mxfp8 = _use_v41_mxfp8_kv_record(cache_dtype)
         page_alignment = 576 if uses_fp8_ds_mla_layout and not kv_mxfp8 else 512
+        # Real 64-token index blocks keep the ratio-1 page's values/scales
+        # together; the main attention still addresses its 128-token blocks.
+        block_size = (
+            64
+            if self.sm120_mxfp4 and self.compress_ratio == 1
+            else self.cache_config.block_size
+        )
         return MLAAttentionSpec(
-            block_size=self.cache_config.block_size,
+            block_size=block_size,
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
             tokens_per_state=self.compress_ratio,
-            # The indexer page shares a physical block with the main KV cache
-            # (the block stride is the sum of every page in the group), so it
-            # has to carry the same padding: the packed KV pages' alignment,
-            # else 512B for FlashInfer sparse (#44577).
+            # Indexer pages can share packed blocks with main KV pages, so
+            # keep the same page padding (512B otherwise, #44577).
             alignment=page_alignment,
             # DeepGEMM's paged sparse logits need a 256B-aligned block stride;
             # V4 records keep their TMA stride (V4.1's is on the SWA spec).
@@ -1586,6 +1607,14 @@ class DeepseekV4Indexer(nn.Module):
         attn_metadata = get_forward_context().attn_metadata
         if isinstance(attn_metadata, dict):
             indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
+            num_tokens = (
+                indexer_metadata.num_decode_tokens + indexer_metadata.num_prefill_tokens
+            )
+            if num_tokens == 0:
+                # Main attention can still map padding rows on an empty rank.
+                assert self.topk_indices_buffer is not None
+                self.topk_indices_buffer[: positions.shape[0]].fill_(-1)
+                return None, None, None
             if (
                 indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
                 and not torch.cuda.is_current_stream_capturing()
@@ -1595,10 +1624,6 @@ class DeepseekV4Indexer(nn.Module):
                 if self.owns_k:
                     self._produce_k(cache_latent, cache_positions, rotary_emb)
                 assert self.topk_indices_buffer is not None
-                num_tokens = (
-                    indexer_metadata.num_decode_tokens
-                    + indexer_metadata.num_prefill_tokens
-                )
                 if num_tokens > 0:
                     _fill_short_context_topk_indices[(num_tokens,)](
                         self.topk_indices_buffer,

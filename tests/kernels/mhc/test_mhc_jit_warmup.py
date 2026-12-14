@@ -262,6 +262,18 @@ def test_mhc_fused_declines_shapes_it_cannot_tile() -> None:
             MhcPostTileLangKernel.CompileKey(hidden_size=4096, hc_mult=4),
         ),
         (
+            MhcPostTileLangKernel(),
+            MhcPostTileLangKernel.CompileKey(
+                hidden_size=5120, hc_mult=4, tile_hidden=True
+            ),
+        ),
+        (
+            MhcFusedTileLangKernel(),
+            MhcFusedTileLangKernel.CompileKey(
+                hidden_size=5120, hc_mult=4, n_splits=4, tile_n=6, n_thr=128
+            ),
+        ),
+        (
             MhcFusedTileLangKernel(),
             MhcFusedTileLangKernel.CompileKey(
                 hidden_size=4096,
@@ -318,7 +330,7 @@ def test_tilelang_warmup_inputs_reproduce_compile_key(
     kernel: Any,
     compile_key: Any,
 ) -> None:
-    compiled: list[Any] = []
+    compiled: list[tuple[Any, tuple[Any, ...], dict[str, Any]]] = []
     single_kernel = isinstance(
         kernel,
         (MhcPostTileLangKernel, MhcFusedTileLangKernel, HcHeadFusedTileLangKernel),
@@ -333,9 +345,23 @@ def test_tilelang_warmup_inputs_reproduce_compile_key(
     monkeypatch.setattr(
         jit_warmup_tilelang_helper,
         "compile_tilelang",
-        lambda jit_impl, *args, **kwargs: compiled.append(jit_impl),
+        lambda jit_impl, *args, **kwargs: compiled.append((jit_impl, args, kwargs)),
     )
 
     kernel.compile(compile_key)
 
-    assert compiled == [expected_kernel]
+    assert [call[0] for call in compiled] == [expected_kernel]
+    if isinstance(kernel, MhcPostTileLangKernel):
+        _, args, kwargs = compiled[0]
+        assert kwargs.get("tile_hidden", False) == compile_key.tile_hidden
+        if compile_key.tile_hidden:
+            tuned = expected_kernel.func.signature.bind(*args, **kwargs)
+            default = expected_kernel.func.signature.bind(*args)
+            tuned.apply_defaults()
+            default.apply_defaults()
+            assert tuned.arguments["tile_hidden"] is True
+            assert default.arguments["tile_hidden"] is False
+    if isinstance(kernel, MhcFusedTileLangKernel):
+        _, args, kwargs = compiled[0]
+        assert args[5].shape[0] == compile_key.n_splits
+        assert kwargs == dict(tile_n=compile_key.tile_n, n_thr=compile_key.n_thr)

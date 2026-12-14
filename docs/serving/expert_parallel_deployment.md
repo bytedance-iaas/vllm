@@ -335,6 +335,65 @@ and SM120 NVFP4 tensor cores for compressed attention. This path requires
 Triton with SM120 NVFP4 `dot_scaled` support. Use the same KV cache and indexer
 cache formats on both engines for P/D KV transfer.
 
+To enable the tuned mixed-cache Sparse MLA kernel, set
+`VLLM_ENABLE_DSV41_SM120_SPARSE_MLA_TUNING=1` on all Decode workers before
+startup. The default is `0`. Restart the workers when changing the flag so
+that CUDA graphs capture the new launches.
+
+This optimization targets SM120, CUDA Toolkit 13.0 and the FlashInfer
+0.7.2.post1 Cake source layout. It uses FlashInfer's JIT cache and requires
+a writable cache and the CUDA compiler. The specialization decodes eight
+FP4 values per word, converts adjacent scale pairs together and shares
+scale loads within a warp. It preserves the inline cache format and the
+existing split and merge plan.
+
+The tuned path handles 64 BF16 query heads of dimension 512, 128 sliding
+window indices and 512 compressed indices. It covers 40 local tokens with
+one split and 32 local tokens with four splits. Prefill, other shapes and
+unrecognized Cake sources retain the existing implementation. Check the
+worker logs for `Loaded tuned SM120 V4.1 sparse MLA decode` on first use.
+The flag is independent of the mHC tuning flag.
+
+#### DeepSeek-V4.1 output projection
+
+Set `VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED=1` on all Decode workers
+before startup to write the SM120 Humming MXFP8 grouped projection
+directly in token-major order. This removes the layout copy into WO-B
+for BF16 outputs with 8 groups, K=4096, N=1024 per group and 32 or 40
+local tokens. This option defaults to `0` and requires a Humming build
+supporting `use_grouped_interleaved_output`. Restart the workers when
+changing it so that CUDA graphs capture the new layout.
+
+#### DeepSeek-V4.1 Humming MXFP8 projections on TK300
+
+Set `VLLM_ENABLE_DSV41_SM120_HUMMING_DENSE_TUNING=1` before starting the
+Decode workers. The flag defaults to `0`. It selects tuned Humming schedules
+for BF16 WQ-B, WO-B, QKV-A, Indexer WQ-B and grouped WO-A on SM120 with 110 SMs
+and 32 or 40 local token rows. The grouped WO-A schedule also requires
+`VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED=1`. The tuning keeps the checkpoint's
+MXFP8 layout and FP32 accumulation. It was validated with Humming 0.1.19 on
+TK300. Restart all Decode workers after changing the flag to rebuild their
+CUDA graphs.
+
+#### DeepSeek-V4.1 adaptive verification on SM120
+
+`VLLM_ENABLE_DSV41_SM120_DP_VERIFY_TUNING=1` adjusts the number of draft
+tokens each Decode rank asks to verify before DP selects a common CUDA graph.
+It targets DeepSeek-V4.1 DSpark with five drafts, one bonus token, adaptive
+verification, TP1, PP1, DP32 with expert parallelism, no context parallelism
+and `VLLM_ADAPTIVE_VERIFICATION_POST_DP_REFILL=1`. Set it on all Decode
+workers before startup. The default is `0`.
+
+When every scheduled request has one non-draft token, the local vote
+is limited to 40 total tokens for up to 16 requests, 48 for 17–19 and
+64 for 20–22. Larger local batches keep their original vote. If a peer
+needs a larger graph, the existing post-DP refill can use the free slots.
+This changes verification lengths without changing sampling or sharing
+generated text. The benefit depends on graph costs and acceptance rates.
+Check throughput and latency at the expected concurrency before enabling it.
+
+#### DeepEP v2 PCIe Magic
+
 For a single-node, TP1 DP8/EP8 DeepSeek-V4.1 Decode group, build the
 [DeepEP v2 PCIe Magic extension](../../tools/ep_kernels/deepep_sm120_pcie)
 against the serving image's CUDA, PyTorch and NCCL. Select
@@ -360,6 +419,13 @@ same complete bundle available at `TK300_HUMMING_MEGA_MOE_ASSETS` on every EP ra
 `TK300_HUMMING_MEGA_MOE_MAX_SOURCE_ROWS` bounds padded source rows per rank: the defaults
 and hard limits are 96 for DEP32 and 192 for DEP16. A batch whose padded
 graph exceeds the limit uses the ordinary path.
+
+Each DP rank also votes on terminal prompt tails before the model selects a
+Humming MegaMoE graph. A request can participate when its KV context is ready
+and its only remaining prompt work is one token. All ranks must agree and
+the batch must fit a captured Decode graph. The scheduler still records these
+requests as prefill for sampling and speculative verification. Use the same
+vLLM build on every Decode rank.
 
 This component requires SM120, Humming FP4/UE8M0 expert weights, top-k 6, BF16 input and
 output, hidden size 5120, intermediate size 2304, SiLU with clamp 10, TP1,
@@ -396,3 +462,33 @@ paths. During capture, all 40 W13/W2 nodes are checked, and only W13 receives
 the retained 60 MiB persisting-L2 weight window. Look for
 `humming-mega-moe target admitted` and `humming-mega-moe target replay` to confirm
 activation. Set `TK300_HUMMING_MEGA_MOE=0` and restart to disable it.
+
+#### DeepSeek-V4.1 SM120 mHC tuning
+
+Set `VLLM_ENABLE_DSV41_SM120_MHC_TUNING=1` before starting every worker to
+enable the measured shifted TileLang mHC schedules on SM120 with hidden size
+5120 and four residual streams. The default is `0`; restart workers to change
+the setting because CUDA graphs retain the selected launches.
+This native switch replaces the experimental mHC runtime-hook candidate;
+use one implementation per worker.
+
+```bash
+export VLLM_ENABLE_DSV41_SM120_MHC_TUNING=1
+```
+
+At 32 local tokens, the fused post/pre projection uses `(tile_n, splits,
+threads) = (6, 4, 128)`. At 40 local tokens, the post kernel partitions hidden
+coordinates into five 1024-element tiles with 128 threads, and the existing
+DeepGEMM projection uses 32 splits. Startup JIT warmup covers the registered
+TileLang post, fused projection and normalization variants; the DeepGEMM
+projection may still compile when it first receives 40 tokens.
+Other token counts, shapes, devices, overlap and fused all-reduce retain their
+existing schedules. The six outputs, FP32 post accumulation, BF16 store,
+delayed normalization and Sinkhorn computation keep their existing contracts.
+
+The retained runtime-hook candidate reduced full captured mHC sequence time
+by about 24% at 40 tokens and 5.3–5.6% at 32 tokens. Formal same-map C176
+acceptance measured conservative throughput gains of 1.912653% at 8K and
+1.976857% at 64K, with TPOT reductions of 1.831760% and 1.810592%.
+These end-to-end results are from the retained candidate; they are not a
+new end-to-end measurement of the native integration.

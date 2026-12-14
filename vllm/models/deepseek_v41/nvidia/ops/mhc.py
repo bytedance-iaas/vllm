@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
@@ -319,4 +320,5 @@ def mhc_shifted_post_pre(
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         capture_aux=capture_aux,
+        tune_sm120=(not reduce_results and envs.VLLM_ENABLE_DSV41_SM120_MHC_TUNING),
     )

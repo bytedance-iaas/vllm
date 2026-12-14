@@ -183,6 +183,38 @@ def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
     assert num_non_draft_tokens == {"low": 1, "high": 1}
 
 
+def test_dp_graph_vote_only_trims_drafts_and_allows_refill(dist_init):
+    """A larger graph chosen by a peer can still admit all five drafts."""
+    import torch
+
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
+    from vllm.v1.worker.gpu.states import RequestState
+
+    device = torch.device("cuda")
+    states = RequestState(32, 128, 192, 5, 1024, device)
+    offsets = torch.zeros(33, dtype=torch.int32, device=device)
+    manager = AdaptiveVerificationManager(states, offsets, 1, 192)
+    manager.set_cost_curves([(1, 1.0)], [(40, 1.0), (192, 1.0)])
+    for i in range(24):
+        states.add_request(str(i), 1, [1], 1, 64)
+        manager.add_request(states.req_id_to_index[str(i)])
+    scheduled = {str(i): 6 for i in range(10)}
+    drafts = {key: [2, 3, 4, 5, 6] for key in scheduled}
+    assert manager.get_num_tokens(scheduled, drafts) == 60
+    manager.tune_sm120_dp = True
+    local = manager.get_num_tokens(scheduled, drafts)
+    assert local == 40
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 64, 32, max_query_len=6)
+    sync = DPSyncState(torch.tensor([64, 64]), None, False, 11)
+    assert manager.maybe_refill_post_dp_budget(local, desc, sync) == 60
+    assert manager.get_num_tokens({**scheduled, "10": 16}, drafts) == 76
+    for size, expected in ((17, 48), (20, 64), (24, 144)):
+        counts = {str(i): 6 for i in range(size)}
+        proposals = {key: [2, 3, 4, 5, 6] for key in counts}
+        assert manager.get_num_tokens(counts, proposals) == expected
+
+
 @pytest.mark.parametrize(
     "mode,peer_prefill,peer_reqs,graph_rows,width,logit_cap,expected",
     [

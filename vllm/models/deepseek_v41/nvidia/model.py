@@ -30,6 +30,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_post_tilelang,
     mhc_pre_delayed_tilelang,
+    supports_dsv41_sm120_mhc_tuning,
 )
 from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
 from vllm.model_executor.layers.fused_moe import (
@@ -406,14 +407,39 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_post_alpha = 2.0
         if vllm_config.kernel_config.enable_jit_warmup and current_platform.is_cuda():
             from vllm.model_executor.kernels.mhc.tilelang_kernels import (
+                _MHC_FUSED_TILELANG_KERNEL,
+                _MHC_POST_TILELANG_KERNEL,
                 mhc_fused_post_pre_splits,
             )
             from vllm.model_executor.kernels.mhc.warmup import MHC_PRE_NORM_KERNEL
+            from vllm.utils.deep_gemm import is_deep_gemm_supported
 
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             if self.use_sequence_parallel:
                 tp_size = vllm_config.parallel_config.tensor_parallel_size
                 max_tokens = (max_tokens + tp_size - 1) // tp_size
+            tune_sm120 = (
+                envs.VLLM_ENABLE_DSV41_SM120_MHC_TUNING
+                and supports_dsv41_sm120_mhc_tuning(
+                    torch.device(vllm_config.device_config.device),
+                    self.hidden_size,
+                    self.hc_mult,
+                )
+            )
+            if tune_sm120:
+                _MHC_FUSED_TILELANG_KERNEL.register_warmup(
+                    vllm_config,
+                    hidden_size=self.hidden_size,
+                    hc_mult=self.hc_mult,
+                    tune_sm120=True,
+                    max_tokens=max_tokens,
+                )
+                if max_tokens >= 40:
+                    _MHC_POST_TILELANG_KERNEL.register_warmup(
+                        hidden_size=self.hidden_size,
+                        hc_mult=self.hc_mult,
+                        tile_hidden=True,
+                    )
             # The epilogue compiles per projection width and per pre-mix mode.
             # The first layer projects the broadcast embedding, so it reads one
             # hidden_size-wide row and selects stream zero; every later sublayer
@@ -426,12 +452,19 @@ class DeepseekV4DecoderLayer(nn.Module):
                 "use_pre_mix_in": False,
                 "extra_splits": (),
             }
-            hc_stream = {
+            hc_stream: dict[str, typing.Any] = {
                 "rms_numel": self.hc_mult * self.hidden_size,
                 "extra_splits": mhc_fused_post_pre_splits(
                     self.hidden_size, self.hc_mult
                 ),
             }
+            if tune_sm120 and max_tokens >= 32:
+                hc_stream["extra_splits"] = (*hc_stream["extra_splits"], 4)
+            if tune_sm120 and max_tokens >= 40 and is_deep_gemm_supported():
+                hc_stream["extra_splits"] = (
+                    *hc_stream["extra_splits"],
+                    32,
+                )
             variants = [
                 broadcast_embedding,
                 {**hc_stream, "use_pre_mix_in": False},

@@ -395,10 +395,15 @@ def mhc_fused_post_pre_delayed_ref(
 
 
 @pytest.mark.skipif(not HAS_TILELANG_MHC, reason="TileLang MHC support required")
-@pytest.mark.parametrize("num_tokens", [0, 1, 8, 128])
-@pytest.mark.parametrize("hidden_size", [4096, 7168])
+@pytest.mark.parametrize(
+    ("num_tokens", "hidden_size", "tune_sm120"),
+    [(tokens, hidden, False) for tokens in (0, 1, 8, 128) for hidden in (4096, 7168)]
+    + [(tokens, 5120, True) for tokens in (0, 32, 40, 41)],
+)
 @pytest.mark.parametrize("carried", [False, True])
-def test_deepseek_v41_mhc_fused_post_pre_delayed(num_tokens, hidden_size, carried):
+def test_deepseek_v41_mhc_fused_post_pre_delayed(
+    num_tokens, hidden_size, tune_sm120, carried
+):
     """Fold the post block into the delayed pre without changing its outputs."""
     set_random_seed(0)
     hc_mult = 4
@@ -419,7 +424,16 @@ def test_deepseek_v41_mhc_fused_post_pre_delayed(num_tokens, hidden_size, carrie
 
     residual_cur, post, comb, layer_input, next_pre, aux = (
         torch.ops.vllm.mhc_fused_post_pre_delayed_tilelang(
-            x, residual, post_layer_mix, comb_res_mix, *mix_args, pre_mix, weight, 1e-6
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            *mix_args,
+            pre_mix,
+            weight,
+            1e-6,
+            False,
+            tune_sm120,
         )
     )
     assert aux.shape == (0, hidden_size)
@@ -481,6 +495,7 @@ def test_deepseek_v41_mhc_fused_post_pre_delayed(num_tokens, hidden_size, carrie
         weight,
         1e-6,
         True,
+        tune_sm120,
     )
     torch.testing.assert_close(captured[5], residual_cur.mean(dim=1), atol=0, rtol=0)
     unchanged = (residual_cur, post, comb, layer_input, next_pre)
@@ -489,7 +504,16 @@ def test_deepseek_v41_mhc_fused_post_pre_delayed(num_tokens, hidden_size, carrie
 
     # The unnormalized epilogue has its own fused aux path.
     bare = torch.ops.vllm.mhc_fused_post_pre_delayed_tilelang(
-        x, residual, post_layer_mix, comb_res_mix, *mix_args, pre_mix, None, 1e-6, True
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        *mix_args,
+        pre_mix,
+        None,
+        1e-6,
+        True,
+        tune_sm120,
     )
     torch.testing.assert_close(bare[5], bare[0].mean(dim=1), atol=0, rtol=0)
 
@@ -497,7 +521,16 @@ def test_deepseek_v41_mhc_fused_post_pre_delayed(num_tokens, hidden_size, carrie
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = torch.ops.vllm.mhc_fused_post_pre_delayed_tilelang(
-            x, residual, post_layer_mix, comb_res_mix, *mix_args, pre_mix, weight, 1e-6
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            *mix_args,
+            pre_mix,
+            weight,
+            1e-6,
+            False,
+            tune_sm120,
         )
     graph.replay()
     eager = (residual_cur, post, comb, layer_input, next_pre, aux)

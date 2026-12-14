@@ -86,7 +86,7 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
-    # Separate communication protocol; short extends keep ordinary graphs.
+    # Separate communication protocol for decode and eligible prompt tails.
     humming_mega_moe_pure_decode: bool = False
 
 

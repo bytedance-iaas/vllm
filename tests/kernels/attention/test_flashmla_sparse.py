@@ -78,6 +78,24 @@ def test_deepseek_v4_c128a_adaptive_width_has_capture_stable_stride(
     assert torch.all(prefill_buffer[:, 128:] == -99)
 
 
+def test_dsv41_topk_masks_indices_outside_block_table_view():
+    from vllm.models.deepseek_v41.common.ops import compute_global_topk_indices_and_lens
+
+    device = torch.device("cuda")
+    blocks = torch.arange(18, dtype=torch.int32, device=device).view(3, 6)[1:2, 1:4]
+    local = torch.tensor([[0, 63, 95, 96, -1], [0, -1, -1, -1, -1]], device=device)
+    requests = torch.tensor([0, -1], dtype=torch.int32, device=device)
+    valid = torch.ones(2, dtype=torch.bool, device=device)
+    unmasked = torch.empty(2, dtype=torch.int32, device=device)
+
+    slots, lengths = compute_global_topk_indices_and_lens(
+        local.to(torch.int32), requests, blocks, 32, valid, unmasked_lens_out=unmasked
+    )
+
+    assert slots.tolist() == [[224, 287, 319, -1, -1], [-1, -1, -1, -1, -1]]
+    assert lengths.tolist() == unmasked.tolist() == [3, 0]
+
+
 def test_dsv41_sm120_decode_topk_refreshes_eager_and_graph():
     from dataclasses import replace
 

@@ -852,6 +852,8 @@ def compute_global_topk_indices_and_lens(
         token_to_req_indices,
         block_table,
         block_table.stride(0),
+        block_table.shape[0],
+        block_table.shape[1],
         block_size,
         is_valid_token,
         unmasked_lens_out,
@@ -860,7 +862,7 @@ def compute_global_topk_indices_and_lens(
     return global_topk_indices, topk_lens
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["block_table_rows", "block_table_cols"])
 def _compute_global_topk_indices_and_lens_kernel(
     global_topk_indices_ptr,
     global_topk_indices_stride: tl.constexpr,
@@ -871,6 +873,8 @@ def _compute_global_topk_indices_and_lens_kernel(
     token_to_req_indices_ptr,
     block_table_ptr,
     block_table_stride: tl.constexpr,
+    block_table_rows,
+    block_table_cols,
     block_size: tl.constexpr,
     is_valid_token_ptr,
     unmasked_lens_ptr,
@@ -879,6 +883,7 @@ def _compute_global_topk_indices_and_lens_kernel(
     token_idx = tl.program_id(0)
     is_valid_token = tl.load(is_valid_token_ptr + token_idx)
     req_idx = tl.load(token_to_req_indices_ptr + token_idx)
+    valid_req = (req_idx >= 0) & (req_idx < block_table_rows)
 
     count = tl.zeros((), dtype=tl.int32)
     for i in range(0, topk, TRITON_BLOCK_SIZE):
@@ -890,23 +895,24 @@ def _compute_global_topk_indices_and_lens_kernel(
             mask=mask,
             other=-1,
         )
-        is_valid = local_idx >= 0
-
         block_indices = local_idx // block_size
+        valid_lookup = mask & (local_idx >= 0) & (block_indices < block_table_cols)
+        valid_lookup = valid_lookup & valid_req
         block_numbers = tl.load(
-            block_table_ptr + req_idx * block_table_stride + block_indices,
-            mask=mask & is_valid,
+            block_table_ptr + req_idx.to(tl.int64) * block_table_stride + block_indices,
+            mask=valid_lookup,
+            other=0,
         )
         block_offsets = local_idx % block_size
 
         slot_ids = block_numbers * block_size + block_offsets
-        slot_ids = tl.where(is_valid, slot_ids, -1)
+        slot_ids = tl.where(valid_lookup, slot_ids, -1)
         tl.store(
             global_topk_indices_ptr + token_idx * global_topk_indices_stride + offset,
             slot_ids,
             mask=mask,
         )
-        count += tl.sum(is_valid.to(tl.int32), axis=0)
+        count += tl.sum(valid_lookup.to(tl.int32), axis=0)
 
     # Zero out length for padding tokens.
     tl.store(topk_lens_ptr + token_idx, tl.where(is_valid_token, count, 0))

@@ -351,6 +351,33 @@ def test_deepseek_v32_dispatches_selected_mha(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_candidate_repair_across_grid_strides():
+    """Repair a sparse last block beyond the first sweep, including a partial row."""
+    from vllm.model_executor.kernels.attention.dsa.flashinfer_candidate import (
+        select_candidate_topk,
+    )
+
+    rows, block, k = 8, 8, 8
+    start = 2**17 + block
+    lengths = torch.tensor([0, 3, *range(start + 1, start + 7)], device="cuda").int()
+    blocks = torch.tensor([0, start // block], device="cuda").int().repeat(rows, 1)
+    compact = torch.arange(-16, 0, dtype=torch.float32, device="cuda").repeat(rows, 1)
+    # An overestimated cutoff forces the selector to rebuild the logical row.
+    scores = torch.zeros(rows, k, device="cuda")
+    out = torch.empty(rows, k, dtype=torch.int32, device="cuda")
+    virtual = lengths.clamp(max=block) + (lengths - start).clamp(min=0)
+    width = start + block
+    flagged = select_candidate_topk(
+        compact, blocks, virtual, scores, lengths, out, block, width, width, "torch"
+    )
+    assert flagged.tolist() == [0, 0, *lengths[2:].tolist()]
+    assert out[0].tolist() == [-1] * k
+    assert out[1].tolist() == [0, 1, 2, -1, -1, -1, -1, -1]
+    for i, row in enumerate(out[2:].tolist(), start=1):
+        assert sorted(row) == [*range(i, k), *range(start, start + i)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_select_candidate_blocks_tolerates_empty_rows():
     """Full-cudagraph decode pads the batch with seq_len-0 rows. The newest
     block pin must not index -1 for them (device-side assert); they select

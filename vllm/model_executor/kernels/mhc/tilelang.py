@@ -6,6 +6,26 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
+def supports_dsv41_sm120_mhc_tuning(
+    device: torch.device, hidden_size: int, hc_mult: int
+) -> bool:
+    from vllm.platforms import current_platform
+
+    return (
+        device.type == "cuda"
+        and current_platform.is_cuda()
+        and (hidden_size, hc_mult) == (5120, 4)
+        and current_platform.is_device_capability(
+            120,
+            device_id=(
+                device.index
+                if device.index is not None
+                else torch.accelerator.current_device_index()
+            ),
+        )
+    )
+
+
 def _hc_prenorm_gemm_outputs(
     x: torch.Tensor,
     fn: torch.Tensor,
@@ -270,6 +290,7 @@ def mhc_fused_post_pre_delayed_tilelang(
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
     capture_aux: bool = False,
+    tune_sm120: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -300,6 +321,7 @@ def mhc_fused_post_pre_delayed_tilelang(
         capture_aux: Also return the mean over the post-mapped streams, which
             draft models consume as the target's hidden state. It is folded
             into the collapse, which already reads those streams.
+        tune_sm120: Allow the DSV4.1 HC4/H5120 T32/T40 schedules on SM120.
 
     Returns:
         The post-mapped residual streams, the post and residual coefficients,
@@ -370,7 +392,12 @@ def mhc_fused_post_pre_delayed_tilelang(
             aux,
         )
 
-    fused_config = mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
+    tune_sm120 = tune_sm120 and supports_dsv41_sm120_mhc_tuning(
+        residual.device, hidden_size, hc_mult
+    )
+    fused_config = mhc_fused_post_pre_split_config(
+        num_tokens, hidden_size, hc_mult, tune_sm120
+    )
     if fused_config is not None:
         mixes, sqrsum, residual_cur = _MHC_FUSED_TILELANG_KERNEL(
             comb_res_mix,
@@ -381,6 +408,7 @@ def mhc_fused_post_pre_delayed_tilelang(
             hc_mult,
             hidden_size,
             mix_size,
+            tune_sm120=tune_sm120,
         )
     else:
         residual_cur = torch.empty_like(residual)
@@ -392,6 +420,7 @@ def mhc_fused_post_pre_delayed_tilelang(
             residual_cur,
             hc_mult,
             hidden_size,
+            tile_hidden=tune_sm120 and num_tokens == 40,
         )
         # The delayed epilogue is compiled per bucketed split count, so the
         # projection has to use the same bucket rather than the raw estimate.
@@ -399,6 +428,8 @@ def mhc_fused_post_pre_delayed_tilelang(
         n_splits = (
             compute_mhc_pre_num_splits(input_size, num_tokens) if use_deep_gemm else 1
         )
+        if tune_sm120 and num_tokens == 40 and use_deep_gemm:
+            n_splits = 32
         mixes = torch.empty(
             n_splits, num_tokens, mix_size, dtype=torch.float32, device=residual.device
         )
@@ -501,6 +532,7 @@ def _mhc_fused_post_pre_delayed_tilelang_fake(
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
     capture_aux: bool = False,
+    tune_sm120: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
