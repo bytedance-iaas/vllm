@@ -50,8 +50,8 @@ DEP32_ASSET_FILES = (
 )
 HOST_LOCAL_EXPERTS = {16: 24, 32: 12}
 RETAINED_REVISION = "03ae54626fcba471557ab3c77f2101a6ce7174f76e142230975674d76e0ff744"
-SOURCE_REVISION = "db35c48a4058184bdaf4fd342a0eaa21b3767760847e1c6e610e2ac64b6ef13c"
-BF16_REVISION = "908cf2a681b9e4989d9d1395064ea0903eaf8d21fe3d662c517436e30a0d43f7"
+SOURCE_REVISION = "fa09e53ffa80a6778b0bc70f29714a4ffde10e4aad5dd15c50ab12827aabff0b"
+BF16_REVISION = "18a1091c743eb71122cc078eb7c31ffee6894fc154d2ed707a6a1883368f5ee2"
 
 
 def source_row_limit(world_size: int) -> int:
@@ -354,7 +354,7 @@ class HummingMegaMoEAssets:
         self.partial_grid_y = (
             {32: 5, 40: 2} if world_size == 32 and variant == "loop-v2" else {}
         )
-        self.w2_grid, self.w2_threads = (440, 128) if self.bf16 else (220, 256)
+        self.gemm_grid, self.gemm_threads = (440, 128) if self.bf16 else (220, 256)
         if world_size == 16:
             assert self.w13.resources["registers"] == 110
             assert self.w2.resources["registers"] == 103
@@ -363,13 +363,15 @@ class HummingMegaMoEAssets:
                 assert kernel.constant("NUM_EXPERTS") == self.local_experts
                 assert (kernel.constant("SHAPE_N"), kernel.constant("SHAPE_K")) == shape
                 assert kernel.constant("NUM_STAGES") == 2
-                threads = self.w2_threads if kernel is self.w2 else 256
-                assert kernel.constant("NUM_THREADS") == threads
+                assert kernel.constant("NUM_THREADS") == self.gemm_threads
                 assert kernel.resources["registers"] <= 128
-        assert self.w13.shared == 41984
-        assert self.w2.shared == (23552 if self.bf16 else 41984)
+        assert self.w13.shared == self.w2.shared == (23552 if self.bf16 else 41984)
         if self.bf16:
-            assert self.w2.constant("BLOCK_SHAPE_N") == 128
+            assert (
+                self.w13.constant("BLOCK_SHAPE_N")
+                == self.w2.constant("BLOCK_SHAPE_N")
+                == 128
+            )
             assert self.w2.constant("USE_STREAM_K") == 0
         self.w2_locks_per_tile = self.w2.constant("NUM_STREAM_K_LOCKS_PER_TILE")
         assert self.w2_locks_per_tile in (1, 2)
@@ -732,7 +734,8 @@ class HummingMegaMoEHelper:
                 U32(6),
                 ctypes.c_bool(False),
             ],
-            220,
+            s.assets.gemm_grid,
+            threads=s.assets.gemm_threads,
         )
         s.w2.launch(
             [
@@ -753,8 +756,8 @@ class HummingMegaMoEHelper:
                 U32(1),
                 ctypes.c_bool(False),
             ],
-            s.assets.w2_grid,
-            threads=s.assets.w2_threads,
+            s.assets.gemm_grid,
+            threads=s.assets.gemm_threads,
         )
         event = s.combine(b, output)
         # Match modular_finalize's shared-expert order and device-side join.
@@ -970,7 +973,8 @@ def configure_graph(graph, scope):
                     weight = ctypes.cast(argptrs[1], ctypes.POINTER(PTR))[0]
                     key = (function, weight)
                     assert key in expected
-                    assert params.gridDimX == 220 and params.blockDimX == 256
+                    assert params.gridDimX == assets.gemm_grid
+                    assert params.blockDimX == assets.gemm_threads
                     actual[key] += 1
                     if assets.bf16:
                         (readback,) = _ok(d.cuGraphKernelNodeGetAttribute(node, policy))
@@ -1002,8 +1006,8 @@ def configure_graph(graph, scope):
                     assert readback.accessPolicyWindow.num_bytes == 0
                     if function in w2_functions:
                         assert params.kernelParams and int(params.kernelParams)
-                        assert params.gridDimX == assets.w2_grid
-                        assert params.blockDimX == assets.w2_threads
+                        assert params.gridDimX == assets.gemm_grid
+                        assert params.blockDimX == assets.gemm_threads
                         actual_w2[function] += 1
 
     walk(d.CUgraph(graph.raw_cuda_graph()))

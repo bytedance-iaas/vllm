@@ -895,7 +895,7 @@ __global__ void magic_all_to_all_kernel(MagicAllToAllArgs<kNumRanks, OperationAr
 #endif
 }
 
-template <bool kIsQuantized>
+template <bool kIsQuantized, unsigned kMaxRows = 0>
 __global__ void magic_combine_reduce_kernel(unsigned world_size,
                                             unsigned row_bytes,
                                             unsigned hidden_size,
@@ -921,9 +921,12 @@ __global__ void magic_combine_reduce_kernel(unsigned world_size,
     const unsigned num_rows = token_row_counts[token_idx];
     const uint8_t* rows = staging + static_cast<size_t>(token_idx) * world_size * row_bytes;
     auto* dst = reinterpret_cast<uint4*>(out + static_cast<size_t>(token_idx) * hidden_size);
-    for (unsigned vector_idx = threadIdx.x; vector_idx < hidden_size / kElemsPerVec; vector_idx += blockDim.x) {
+    for (unsigned vector_idx = blockIdx.y * blockDim.x + threadIdx.x;
+         vector_idx < hidden_size / kElemsPerVec; vector_idx += blockDim.x * gridDim.y) {
         float acc[kElemsPerVec] = {};
-        for (unsigned row_idx = 0; row_idx < num_rows; ++row_idx) {
+        #pragma unroll
+        for (unsigned row_idx = 0; row_idx < (kMaxRows ? kMaxRows : num_rows); ++row_idx) {
+            if (kMaxRows && row_idx >= num_rows) continue;
             const uint8_t* src = rows + static_cast<size_t>(row_idx) * row_bytes;
             const uint4 value = reinterpret_cast<const uint4*>(src)[vector_idx];
             if constexpr (kIsQuantized) {

@@ -228,7 +228,8 @@ def main() -> None:
                         adapter.U32(6),
                         ctypes.c_bool(False),
                     ],
-                    220,
+                    getattr(assets, "gemm_grid", 220),
+                    threads=getattr(assets, "gemm_threads", 256),
                 )
                 session.w2.launch(
                     [
@@ -249,8 +250,8 @@ def main() -> None:
                         adapter.U32(1),
                         ctypes.c_bool(False),
                     ],
-                    getattr(assets, "w2_grid", 220),
-                    threads=getattr(assets, "w2_threads", 256),
+                    getattr(assets, "gemm_grid", 220),
+                    threads=getattr(assets, "gemm_threads", 256),
                 )
                 event = combine()
                 deep_ep.EventOverlap(event).current_stream_wait()

@@ -18,11 +18,11 @@ class FullKW13Scheduler : public Scheduler<Ctx> {
 public:
   CUDA_INLINE FullKW13Scheduler(Ctx &ctx) : Base(ctx) {
     static_assert(Ctx::kIsIndexedGemm && Ctx::kUseStreamK);
-    static_assert(!Ctx::kUseWarpSpec && Ctx::kNumThreads == 256);
+    static_assert(!Ctx::kUseWarpSpec && Ctx::kNumThreads == Ctx::BlockShape::N);
     static_assert(Ctx::kMultiCastSizeA == 1 && Ctx::kMultiCastSizeB == 1);
     static_assert(Ctx::kUmmaCtaGroupSize == 1);
     static_assert(Ctx::kRasterGroupM <= 1);
-    static_assert(Ctx::BlockShape::M == 16 && kNTiles == 18 && kKTiles == 40);
+    static_assert(Ctx::BlockShape::M == 16 && (kNTiles == 18 || kNTiles == 36) && kKTiles == 40);
     next_tile = blockIdx.x;
     tile_count = ctx.params.num_tokens_padded_ptr[0] / 16 * kNTiles;
 #ifdef HUMMING_BALANCED_TILES
