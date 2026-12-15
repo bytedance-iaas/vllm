@@ -47,11 +47,10 @@ LOCK_TILES = 242  # 220 launch CTAs plus Humming's 10% scratch margin.
 DEP32_ASSET_FILES = (
     "w13/fused.cubin",
     "w2/kernel.cubin",
-    "layout/r35_layout.cubin",
-    "partial/partial_int8_r35.cubin",
 )
 HOST_LOCAL_EXPERTS = {16: 24, 32: 12}
 SOURCE_REVISION = "03ae54626fcba471557ab3c77f2101a6ce7174f76e142230975674d76e0ff744"
+BF16_REVISION = "c8a707ac5fdc01c302ed24e2675c22ec7661332879b4b12a8ee444a2ff9cfbcc"
 
 
 def source_row_limit(world_size: int) -> int:
@@ -261,8 +260,36 @@ class HummingMegaMoEAssets:
         self.num_experts = world_size * self.local_experts
         build = json.loads((root / "service-build.json").read_text())
         rebuilt = "source_revision" in build
+        variant = build.get("partial_variant")
+        self.bf16 = variant == "bf16-vector"
+        if self.bf16 and not (
+            rebuilt
+            and world_size == 32
+            and self.local_experts == 13
+            and build.get("layout_variant") == "warp-v3"
+        ):
+            raise ValueError("BF16 combine requires a DEP32 13-slot warp-v3 build")
+        if self.bf16:
+            layout_file = "layout/dep32_layout.cubin"
+            partial_file = "partial/partial_bf16.cubin"
+            layout_symbol = b"dep32_layout"
+            partial_symbol = b"partial_bf16"
+        else:
+            layout_file = "layout/r35_layout.cubin"
+            partial_file = "partial/partial_int8_r35.cubin"
+            layout_symbol = b"r35_local_layout"
+            partial_symbol = b"partial_int8_r35"
+            if world_size == 32:
+                layout_symbol = (
+                    b"r35_dep32_layout_warp"
+                    if build.get("layout_variant") == "warp-v2"
+                    else b"r35_dep32_layout"
+                )
+                if variant == "loop-v2":
+                    partial_symbol = b"partial_int8_loop"
         if rebuilt:
-            if build["source_revision"] != SOURCE_REVISION:
+            revision = BF16_REVISION if self.bf16 else SOURCE_REVISION
+            if build["source_revision"] != revision:
                 raise ValueError(
                     "humming-mega-moe build differs from the retained source closure"
                 )
@@ -290,7 +317,10 @@ class HummingMegaMoEAssets:
                 assert build["num_physical_experts"] == 416
                 assert build["num_logical_experts"] == 384
                 assert build["num_redundant_experts"] == 32
-            pins = {name: build["sha256"][name] for name in DEP32_ASSET_FILES}
+            pins = {
+                name: build["sha256"][name]
+                for name in (*DEP32_ASSET_FILES, layout_file, partial_file)
+            }
             pins["native/deep_ep_magic_C.so"] = (
                 build["sha256"]["native/deep_ep_magic_C.so"]
                 if rebuilt
@@ -312,25 +342,13 @@ class HummingMegaMoEAssets:
         self.w13 = DriverKernel(root / "w13/fused.cubin")
         self.w2 = DriverKernel(root / "w2/kernel.cubin")
         self.layout = DriverKernel(
-            root / "layout/r35_layout.cubin",
-            b"r35_dep32_layout_warp"
-            if world_size == 32 and build.get("layout_variant") == "warp-v2"
-            else b"r35_dep32_layout"
-            if world_size == 32
-            else b"r35_local_layout",
+            root / layout_file,
+            layout_symbol,
             shared=layout_shared(world_size, world_size * max_rows, self.local_experts),
         )
-        self.partial = DriverKernel(
-            root / "partial/partial_int8_r35.cubin",
-            b"partial_int8_loop"
-            if world_size == 32 and build.get("partial_variant") == "loop-v2"
-            else b"partial_int8_r35",
-            shared=0,
-        )
+        self.partial = DriverKernel(root / partial_file, partial_symbol, shared=0)
         self.partial_grid_y = (
-            {32: 5, 40: 2}
-            if world_size == 32 and build.get("partial_variant") == "loop-v2"
-            else {}
+            {32: 5, 40: 2} if world_size == 32 and variant == "loop-v2" else {}
         )
         if world_size == 16:
             assert self.w13.resources["registers"] == 110
@@ -390,12 +408,13 @@ class HummingMegaMoESession:
         self.stock.humming_mega_moe_session = self
         logger.info(
             "humming-mega-moe native0 ready: rank=%d, world=%d, "
-            "source_capacity=%d, W13=%s, W2=%s",
+            "source_capacity=%d, W13=%s, W2=%s, combine=%s",
             self.rank,
             self.world_size,
             self.max_rows,
             self.w13.resources,
             self.w2.resources,
+            "BF16" if self.assets.bf16 else "INT8",
         )
 
     def reserve(self):
@@ -427,7 +446,9 @@ class HummingMegaMoESession:
             "act": empty((c * 6, 2304), torch.float8_e4m3fn),
             "act_scales": empty((c * 6, 18), torch.int32),
             "c2": empty((c * 6, 5120), torch.bfloat16),
-            "partial": empty((c, 5280), torch.uint8),
+            "partial": empty((c, 5120), torch.bfloat16)
+            if self.assets.bf16
+            else empty((c, 5280), torch.uint8),
         }
         self.expert_map = torch.full(
             (self.num_experts,), -1, dtype=torch.int32, device=device
@@ -454,6 +475,29 @@ class HummingMegaMoESession:
             else:
                 result[name] = value
         return result
+
+    def combine(self, b, output):
+        rows = output.size(0)
+        capacity = self.world_size * rows
+        ptr = lambda tensor: PTR(tensor.data_ptr())
+        args = [ptr(b["c2"]), ptr(b["weights"]), ptr(b["live"])]
+        dst = [ptr(b["psum"][-1:]), ptr(b["partial"])]
+        if self.assets.bf16:
+            # Bound idle CTAs at typical fan-out. Grid-stride rows cover any skew.
+            self.partial.launch(
+                [*args, U32(self.rank * self.local_experts), *dst, U32(capacity)],
+                rows * 6,
+                threads=128,
+                grid_y=5,
+            )
+            return self.runtime.combine(b["partial"], output, True, 0)
+        self.partial.launch(
+            [*args, ptr(self.expert_map), *dst, PTR(0), U32(capacity)],
+            capacity,
+            threads=128,
+            grid_y=self.assets.partial_grid_y.get(rows, 10),
+        )
+        return self.runtime.combine(b["partial"], output, True, 40)
 
     def destroy(self):
         if self.destroyed:
@@ -701,22 +745,7 @@ class HummingMegaMoEHelper:
             ],
             220,
         )
-        s.partial.launch(
-            [
-                ptr(b["c2"]),
-                ptr(b["weights"]),
-                ptr(b["live"]),
-                ptr(s.expert_map),
-                ptr(b["psum"][-1:]),
-                ptr(b["partial"]),
-                PTR(0),
-                U32(receive_rows),
-            ],
-            receive_rows,
-            threads=128,
-            grid_y=s.assets.partial_grid_y.get(scope.rows, 10),
-        )
-        event = s.runtime.combine(b["partial"], output, True, 40)
+        event = s.combine(b, output)
         # Match modular_finalize's shared-expert order and device-side join.
         shared_callback()
         import deep_ep
@@ -840,6 +869,7 @@ def initialize_target(manager, model):
                 session.reserve()
             report["assets"] = assets.pins
             report["abi"] = {
+                "bf16_combine": assets.bf16,
                 "torch": str(torch.__version__),
                 "cuda": torch.version.cuda,
                 "sm": torch.cuda.get_device_capability(),

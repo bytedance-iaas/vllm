@@ -23,10 +23,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--nvcc", default="/usr/local/cuda/bin/nvcc")
+    parser.add_argument("--combine-dtype", choices=("int8", "bf16"), default="int8")
     parser.add_argument("--verify-source-only", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
     record = json.loads((root / "provenance.json").read_text())
+    layout = "layout/r35_layout"
+    partial = "partial/partial_int8_r35"
+    if args.combine_dtype == "bf16":
+        del record["source_sha256"][f"sources/{layout}.cu"]
+        del record["source_sha256"][f"sources/{partial}.cu"]
+        record["source_sha256"].update(record["bf16_source_sha256"])
+        record["layout_variant"] = "warp-v3"
+        record["partial_variant"] = "bf16-vector"
+        layout = "layout/dep32_layout"
+        partial = "partial/partial_bf16"
     for name, digest in record["source_sha256"].items():
         if sha256(root / name) != digest:
             raise ValueError(f"humming-mega-moe source hash mismatch: {name}")
@@ -60,8 +71,8 @@ def main() -> None:
     templates = (
         "w13/fused",
         "w2/kernel",
-        "layout/r35_layout",
-        "partial/partial_int8_r35",
+        layout,
+        partial,
     )
     for template in templates:
         destination = output / (template + ".cubin")

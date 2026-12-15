@@ -445,6 +445,12 @@ export TK300_HUMMING_MEGA_MOE_MAX_SOURCE_ROWS=96
 # FULL_DECODE_ONLY, DEP32, and EPLB num_redundant_experts=32.
 ```
 
+For DEP32 with 13 physical slots per rank, build an optional BF16 transport
+bundle with `build.py --combine-dtype bf16 --output "$TK300_HUMMING_MEGA_MOE_ASSETS"`.
+Deploy the same complete bundle on all Decode ranks. The default bundle uses
+INT8 transport. BF16 sends the rounded local partial sums and skips the
+INT8 quantization stage.
+
 The historical `TK300_R35_MEGAMOE`, `TK300_R35_ASSETS` and
 `TK300_R35_MAX_SOURCE_ROWS` settings remain accepted as aliases. Each canonical
 setting takes precedence over its alias, including an explicit disable with `0`.

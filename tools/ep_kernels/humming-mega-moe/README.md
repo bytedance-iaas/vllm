@@ -103,3 +103,8 @@ device allocations. Run it before starting the real-weight serving test.
   --adapter vllm/model_executor/layers/fused_moe/humming_mega_moe.py \
   --output "$MEGA_MOE_RESULTS/admission"
 ```
+
+To build BF16 combine assets for DEP32 with 13 local slots, pass
+`--combine-dtype bf16` to `build.py`. For BF16 validation, pass
+`--bf16-reference` when generating the comparison outputs with the retained
+loop-v2 assets.
