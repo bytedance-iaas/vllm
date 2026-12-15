@@ -49,8 +49,9 @@ DEP32_ASSET_FILES = (
     "w2/kernel.cubin",
 )
 HOST_LOCAL_EXPERTS = {16: 24, 32: 12}
-SOURCE_REVISION = "03ae54626fcba471557ab3c77f2101a6ce7174f76e142230975674d76e0ff744"
-BF16_REVISION = "c8a707ac5fdc01c302ed24e2675c22ec7661332879b4b12a8ee444a2ff9cfbcc"
+RETAINED_REVISION = "03ae54626fcba471557ab3c77f2101a6ce7174f76e142230975674d76e0ff744"
+SOURCE_REVISION = "ed74a44646ddb5f476104a1a786dff70fffe654adbd26bb159cf79d5e0ebb30f"
+BF16_REVISION = "4379ce2526832e433829f2a94ccfc865f1c7f68523a7127e24db6a752d8eb436"
 
 
 def source_row_limit(world_size: int) -> int:
@@ -288,8 +289,10 @@ class HummingMegaMoEAssets:
                 if variant == "loop-v2":
                     partial_symbol = b"partial_int8_loop"
         if rebuilt:
-            revision = BF16_REVISION if self.bf16 else SOURCE_REVISION
-            if build["source_revision"] != revision:
+            revisions = (
+                (BF16_REVISION,) if self.bf16 else (RETAINED_REVISION, SOURCE_REVISION)
+            )
+            if build["source_revision"] not in revisions:
                 raise ValueError(
                     "humming-mega-moe build differs from the retained source closure"
                 )

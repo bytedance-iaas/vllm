@@ -409,6 +409,9 @@ struct MagicAllToAllState {
     unsigned send_completed_tasks[kMaxWorldSize];
     // High 32 bits count rows; low 32 bits count peers.
     unsigned long long recv_row_and_peer_counter;
+#if EP_MAGIC_SPLIT_RECEIVE
+    uint64_t recv_ready[kMaxWorldSize];
+#endif
 };
 
 } // namespace deep_ep::magic::kernels
@@ -768,9 +771,17 @@ __global__ void magic_all_to_all_kernel(MagicAllToAllArgs<kNumRanks, OperationAr
         }
     } else {
         __shared__ unsigned shared_num_recv_rows, shared_recv_row_start;
-        const unsigned peer = blockIdx.x - num_send_ctas;
+        const unsigned recv_idx = blockIdx.x - num_send_ctas;
+#if EP_MAGIC_SPLIT_RECEIVE
+        const unsigned peer = recv_idx % kNumRanks;
+        const unsigned part = recv_idx / kNumRanks;
+        const unsigned parts = (gridDim.x - num_send_ctas) / kNumRanks;
+#else
+        const unsigned peer = recv_idx;
+        constexpr unsigned part = 0, parts = 1;
+#endif
         const bool is_remote = peer != rank;
-        if (threadIdx.x == 0) {
+        if (threadIdx.x == 0 && (!kIsDispatch || part == 0)) {
 #if EP_MAGIC_COMBINE_DIAGNOSTIC
             if (trace) {
                 const auto now = combine_trace_now();
@@ -796,6 +807,11 @@ __global__ void magic_all_to_all_kernel(MagicAllToAllArgs<kNumRanks, OperationAr
                 args.operation_args.recv_peer_row_start[peer] = recv_row_start;
                 if (args.operation_args.psum_recv_per_rank != nullptr)
                     args.operation_args.psum_recv_per_rank[peer_order_idx] = static_cast<int32_t>(recv_row_start + num_recv_rows);
+#if EP_MAGIC_SPLIT_RECEIVE
+                // Only the first CTA reserves rows. Publish the allocation even for empty peers.
+                if (parts > 1)
+                    st_release_sys_global(seq_value, state.recv_ready + peer);
+#endif
 #if EP_MAGIC_NATIVE_SIDECAR
                 if (use_sidecar) sidecar_release(sc.prefix + peer, 0);
 #endif
@@ -811,11 +827,20 @@ __global__ void magic_all_to_all_kernel(MagicAllToAllArgs<kNumRanks, OperationAr
             }
 #endif
         }
+#if EP_MAGIC_SPLIT_RECEIVE
+        if constexpr (kIsDispatch) {
+            if (part != 0 && threadIdx.x == 0) {
+                while (ld_acquire_sys_global(state.recv_ready + peer) != seq_value) {}
+                shared_num_recv_rows = args.recv_counts[peer];
+                shared_recv_row_start = args.operation_args.recv_peer_row_start[peer];
+            }
+        }
+#endif
         __syncthreads();
         const unsigned num_recv_rows = shared_num_recv_rows;
         const unsigned recv_row_start = shared_recv_row_start;
         const auto* completion_slot = static_cast<const uint64_t*>(args.comm_state.completion.base) + stage_slot_offset + peer;
-        for (unsigned row_idx = 0; row_idx < num_recv_rows; ++row_idx) {
+        for (unsigned row_idx = part; row_idx < num_recv_rows; row_idx += parts) {
             auto* src = slot_row_ptr(args.lsa_peer_workspaces[rank], stage_slot_offset + peer, peer, row_idx);
             if constexpr (kIsDispatch)
                 dispatch_epilogue<kNumRanks>(

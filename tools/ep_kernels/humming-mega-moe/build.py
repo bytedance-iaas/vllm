@@ -97,6 +97,7 @@ def main() -> None:
         [
             sys.executable,
             str(root / "setup_native.py"),
+            *(["--split-receive"] if args.combine_dtype == "bf16" else []),
             "build_ext",
             "--build-temp",
             str(output / "build/native"),

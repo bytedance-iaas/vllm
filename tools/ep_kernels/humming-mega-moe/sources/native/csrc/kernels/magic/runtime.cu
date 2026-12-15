@@ -133,7 +133,26 @@ struct Runtime::Context {
                                                                      : magic_all_to_all_kernel<kNumRanks, true, OperationArgs>;
         const size_t smem_bytes = num_gin_send_ctas != 0 ? kAllToAllWarps * slot.gin_warp_smem_bytes() : 0;
         CUDA_RUNTIME_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-        const dim3 grid(num_lsa_send_ctas + num_gin_send_ctas + num_recv_ctas + helpers);
+        const unsigned send_ctas = num_lsa_send_ctas + num_gin_send_ctas;
+        unsigned parts = 1;
+#if EP_MAGIC_SPLIT_RECEIVE
+        if constexpr (kNumRanks == 32) {
+            unsigned tokens = dispatch_num_tokens;
+            if constexpr (std::is_same_v<OperationArgs, DispatchOperationArgs>)
+                tokens = operation_args.num_tokens;
+            // Bound the cooperative grid by residency and expected top-6 rows per peer.
+            const auto demand = std::min(4u, (tokens * 6 + kNumRanks - 1) / kNumRanks);
+            if (demand > 1) {
+                int blocks = 0, sms = 0;
+                CUDA_RUNTIME_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+                CUDA_RUNTIME_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, kAllToAllThreads, smem_bytes));
+                const unsigned limit = blocks * sms;
+                if (limit > send_ctas)
+                    parts = std::max(1u, std::min(demand, (limit - send_ctas) / num_recv_ctas));
+            }
+        }
+#endif
+        const dim3 grid(send_ctas + num_recv_ctas * parts + helpers);
         CUDA_RUNTIME_CHECK(cudaLaunchCooperativeKernel(kernel, grid, dim3(kAllToAllThreads), kernel_args, smem_bytes, stream));
     }
 

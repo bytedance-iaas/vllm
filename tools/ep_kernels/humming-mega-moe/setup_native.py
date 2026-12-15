@@ -3,6 +3,7 @@
 """Build humming-mega-moe's private native0 extension."""
 
 import os
+import sys
 from pathlib import Path
 
 import torch
@@ -10,6 +11,9 @@ from setuptools import setup
 from torch.utils.cpp_extension import CUDA_HOME, BuildExtension, CUDAExtension
 
 os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0"
+split_receive = "--split-receive" in sys.argv
+if split_receive:
+    sys.argv.remove("--split-receive")
 source = Path(__file__).resolve().parent / "sources/native"
 nccl = Path(
     os.environ.get(
@@ -42,7 +46,12 @@ setup(
             ],
             extra_compile_args={
                 "cxx": ["-std=c++20", "-O2", *component_headers],
-                "nvcc": ["-std=c++20", "-O3", "-DEP_MAGIC_NATIVE_SIDECAR=0"],
+                "nvcc": [
+                    "-std=c++20",
+                    "-O3",
+                    "-DEP_MAGIC_NATIVE_SIDECAR=0",
+                    f"-DEP_MAGIC_SPLIT_RECEIVE={int(split_receive)}",
+                ],
             },
         )
     ],
