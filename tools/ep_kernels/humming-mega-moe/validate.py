@@ -249,7 +249,8 @@ def main() -> None:
                         adapter.U32(1),
                         ctypes.c_bool(False),
                     ],
-                    220,
+                    getattr(assets, "w2_grid", 220),
+                    threads=getattr(assets, "w2_threads", 256),
                 )
                 event = combine()
                 deep_ep.EventOverlap(event).current_stream_wait()

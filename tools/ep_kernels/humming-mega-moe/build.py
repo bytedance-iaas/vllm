@@ -79,6 +79,8 @@ def main() -> None:
         destination.parent.mkdir(parents=True, exist_ok=True)
         flags = record["flags"].get(template, default_flags).copy()
         if template.startswith(("w13/", "w2/")):
+            if args.combine_dtype == "bf16":
+                flags.extend(["-DHUMMING_BALANCED_TILES", "-I" + str(root / "sources")])
             flags.append(
                 "-I" + str(root / "sources" / Path(template).parent / "include")
             )

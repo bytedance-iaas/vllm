@@ -47,7 +47,13 @@
 #define HUMMING_IS_GROUPED_CONTIGUOUS_GEMM 0
 #define HUMMING_IS_GROUPED_MASKED_GEMM 0
 
+#ifdef HUMMING_BALANCED_TILES
+#define HUMMING_USE_STREAM_K 0
+#define HUMMING_BLOCK_SHAPE_N 128
+#else
 #define HUMMING_USE_STREAM_K 1
+#define HUMMING_BLOCK_SHAPE_N 256
+#endif
 #define HUMMING_WGMMA_USE_LATE_AS 0
 #define HUMMING_WGMMA_SPLIT_ISSUE_WAIT 0
 #define HUMMING_NUM_STAGES 2
@@ -75,15 +81,14 @@
 #define HUMMING_EVICT_WEIGHTS_FIRST 1
 #define HUMMING_MMA_TYPE_ID 3
 #define HUMMING_USE_UMMA_SS 0
-#define HUMMING_NUM_THREADS 256
-#define HUMMING_NUM_MATH_THREADS 256
-#define HUMMING_NUM_LOAD_THREADS 256
+#define HUMMING_NUM_THREADS HUMMING_BLOCK_SHAPE_N
+#define HUMMING_NUM_MATH_THREADS HUMMING_NUM_THREADS
+#define HUMMING_NUM_LOAD_THREADS HUMMING_NUM_THREADS
 #define HUMMING_SMEM_REUSE_MODE_ID 2
 
 #define HUMMING_USE_UMMA_PIPELINE 0
 #define HUMMING_USE_NATIVE_LDMATRIX_DEQUANT 0
 #define HUMMING_BLOCK_SHAPE_M 16
-#define HUMMING_BLOCK_SHAPE_N 256
 #define HUMMING_BLOCK_SHAPE_K 128
 
 
@@ -193,7 +198,7 @@ public:
 class TuningConfig {
 public:
   static constexpr auto kMmaType = MmaType::MXMMA;
-  static constexpr auto kUseStreamK = true;
+  static constexpr bool kUseStreamK = HUMMING_USE_STREAM_K;
   static constexpr auto kWgmmaUseLateAS = false;
   static constexpr auto kWgmmaSplitIssueWait = false;
   static constexpr auto kNumStages = 2u;
@@ -222,15 +227,15 @@ public:
   static constexpr auto kEvictWeightsFirst = true;
   static constexpr auto kMmaTypeId = 3u;
   static constexpr auto kUseUmmaSs = false;
-  static constexpr auto kNumThreads = 256u;
-  static constexpr auto kNumMathThreads = 256u;
-  static constexpr auto kNumLoadThreads = 256u;
+  static constexpr unsigned kNumThreads = HUMMING_NUM_THREADS;
+  static constexpr unsigned kNumMathThreads = HUMMING_NUM_MATH_THREADS;
+  static constexpr unsigned kNumLoadThreads = HUMMING_NUM_LOAD_THREADS;
   static constexpr auto kSmemReuseModeId = 2u;
 };
 
 using SharedStorageType = SharedStorage<
     MmaOpClass,
-    Shape<16, 256, 128>,
+    Shape<16, HUMMING_BLOCK_SHAPE_N, 128>,
     Shape<16, 32, 128>,
     FloatingPointType<8, 4, 3>,
     FloatingPointType<4, 2, 1>,
@@ -255,7 +260,7 @@ extern "C" __constant__ uint32_t PROBLEM_SHAPE_N = 5120;
 extern "C" __constant__ uint32_t PROBLEM_SHAPE_K = 2304;
 
 extern "C" __constant__ uint32_t BLOCK_SHAPE_M = 16;
-extern "C" __constant__ uint32_t BLOCK_SHAPE_N = 256;
+extern "C" __constant__ uint32_t BLOCK_SHAPE_N = HUMMING_BLOCK_SHAPE_N;
 extern "C" __constant__ uint32_t BLOCK_SHAPE_K = 128;
 
 extern "C" __constant__ uint32_t WARP_SHAPE_M = 16;
@@ -314,7 +319,7 @@ extern "C" __constant__ uint32_t IS_GROUPED_GEMM = 0;
 extern "C" __constant__ uint32_t IS_GROUPED_CONTIGUOUS_GEMM = 0;
 extern "C" __constant__ uint32_t IS_GROUPED_MASKED_GEMM = 0;
 
-extern "C" __constant__ uint32_t USE_STREAM_K = 1;
+extern "C" __constant__ uint32_t USE_STREAM_K = HUMMING_USE_STREAM_K;
 extern "C" __constant__ uint32_t WGMMA_USE_LATE_AS = 0;
 extern "C" __constant__ uint32_t WGMMA_SPLIT_ISSUE_WAIT = 0;
 extern "C" __constant__ uint32_t NUM_STAGES = 2;
@@ -342,15 +347,15 @@ extern "C" __constant__ uint32_t RASTER_GROUP_M = 1;
 extern "C" __constant__ uint32_t EVICT_WEIGHTS_FIRST = 1;
 extern "C" __constant__ uint32_t MMA_TYPE_ID = 3;
 extern "C" __constant__ uint32_t USE_UMMA_SS = 0;
-extern "C" __constant__ uint32_t NUM_THREADS = 256;
-extern "C" __constant__ uint32_t NUM_MATH_THREADS = 256;
-extern "C" __constant__ uint32_t NUM_LOAD_THREADS = 256;
+extern "C" __constant__ uint32_t NUM_THREADS = HUMMING_NUM_THREADS;
+extern "C" __constant__ uint32_t NUM_MATH_THREADS = HUMMING_NUM_MATH_THREADS;
+extern "C" __constant__ uint32_t NUM_LOAD_THREADS = HUMMING_NUM_LOAD_THREADS;
 extern "C" __constant__ uint32_t SMEM_REUSE_MODE_ID = 2;
 
 auto ptr = reinterpret_cast<void*>(&humming<
     MmaOpClass,
     Shape<0, 5120, 2304>,
-    Shape<16, 256, 128>,
+    Shape<16, HUMMING_BLOCK_SHAPE_N, 128>,
     Shape<16, 32, 128>,
     Shape<0, 0, 0>,
     FloatingPointType<8, 4, 3>,

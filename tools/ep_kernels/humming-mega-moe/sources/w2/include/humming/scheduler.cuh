@@ -1,4 +1,7 @@
 #pragma once
+#ifdef HUMMING_BALANCED_TILES
+#include <balanced_tiles.cuh>
+#endif
 
 #include <humming/utils/all.cuh>
 
@@ -64,6 +67,7 @@ public:
   uint32_t n_block_id;
   uint32_t k_block_id;
   uint32_t old_m_block_id = 0;
+  uint32_t tile_stride = gridDim.x / kCtaGroupSize;
 
   // for stream-k
   uint32_t slice_iters;
@@ -141,6 +145,11 @@ public:
       };
     } else {
       dp_mn_next_index = blockIdx.x / kCtaGroupSize;
+#ifdef HUMMING_BALANCED_TILES
+      static_assert(kCtaGroupSize == 1);
+      tile_stride = balanced_tile_stride(mn_blocks);
+      if (dp_mn_next_index >= tile_stride) dp_mn_next_index = mn_blocks;
+#endif
       dp_mn_iters = dp_mn_next_index < mn_blocks;
     }
 
@@ -284,7 +293,7 @@ public:
         n_block_id = n_block_id * kNumCtasDimN + cluster_rank;
       }
       k_block_id = 0;
-      dp_mn_next_index += gridDim.x / kCtaGroupSize;
+      dp_mn_next_index += tile_stride;
       if constexpr (kUseStreamK) dp_mn_iters--;
       has_next_block = true;
     } else if constexpr (kUseStreamK) {

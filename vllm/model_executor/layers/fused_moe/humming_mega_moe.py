@@ -50,8 +50,8 @@ DEP32_ASSET_FILES = (
 )
 HOST_LOCAL_EXPERTS = {16: 24, 32: 12}
 RETAINED_REVISION = "03ae54626fcba471557ab3c77f2101a6ce7174f76e142230975674d76e0ff744"
-SOURCE_REVISION = "ed74a44646ddb5f476104a1a786dff70fffe654adbd26bb159cf79d5e0ebb30f"
-BF16_REVISION = "4379ce2526832e433829f2a94ccfc865f1c7f68523a7127e24db6a752d8eb436"
+SOURCE_REVISION = "db35c48a4058184bdaf4fd342a0eaa21b3767760847e1c6e610e2ac64b6ef13c"
+BF16_REVISION = "908cf2a681b9e4989d9d1395064ea0903eaf8d21fe3d662c517436e30a0d43f7"
 
 
 def source_row_limit(world_size: int) -> int:
@@ -333,8 +333,9 @@ class HummingMegaMoEAssets:
             if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
                 raise ValueError(f"humming-mega-moe asset hash mismatch: {name}")
         self.pins = pins
+        native_digest = pins["native/deep_ep_magic_C.so"]
         spec = importlib.util.spec_from_file_location(
-            "vllm_humming_mega_moe_native.deep_ep_magic_C",
+            f"vllm_humming_mega_moe_native_{native_digest}.deep_ep_magic_C",
             root / "native/deep_ep_magic_C.so",
         )
         assert spec is not None and spec.loader is not None
@@ -353,6 +354,7 @@ class HummingMegaMoEAssets:
         self.partial_grid_y = (
             {32: 5, 40: 2} if world_size == 32 and variant == "loop-v2" else {}
         )
+        self.w2_grid, self.w2_threads = (440, 128) if self.bf16 else (220, 256)
         if world_size == 16:
             assert self.w13.resources["registers"] == 110
             assert self.w2.resources["registers"] == 103
@@ -361,9 +363,14 @@ class HummingMegaMoEAssets:
                 assert kernel.constant("NUM_EXPERTS") == self.local_experts
                 assert (kernel.constant("SHAPE_N"), kernel.constant("SHAPE_K")) == shape
                 assert kernel.constant("NUM_STAGES") == 2
-                assert kernel.constant("NUM_THREADS") == 256
+                threads = self.w2_threads if kernel is self.w2 else 256
+                assert kernel.constant("NUM_THREADS") == threads
                 assert kernel.resources["registers"] <= 128
-        assert self.w13.shared == self.w2.shared == 41984
+        assert self.w13.shared == 41984
+        assert self.w2.shared == (23552 if self.bf16 else 41984)
+        if self.bf16:
+            assert self.w2.constant("BLOCK_SHAPE_N") == 128
+            assert self.w2.constant("USE_STREAM_K") == 0
         self.w2_locks_per_tile = self.w2.constant("NUM_STREAM_K_LOCKS_PER_TILE")
         assert self.w2_locks_per_tile in (1, 2)
 
@@ -746,7 +753,8 @@ class HummingMegaMoEHelper:
                 U32(1),
                 ctypes.c_bool(False),
             ],
-            220,
+            s.assets.w2_grid,
+            threads=s.assets.w2_threads,
         )
         event = s.combine(b, output)
         # Match modular_finalize's shared-expert order and device-side join.
@@ -927,7 +935,7 @@ def initialize_target(manager, model):
 
 
 def configure_graph(graph, scope):
-    """Set/read back each actual W13 node's weight window before instantiate."""
+    """Validate the GEMM nodes and configure the retained INT8 weight window."""
     import cuda.bindings.driver as d
 
     expected = Counter(
@@ -941,6 +949,7 @@ def configure_graph(graph, scope):
     policy = d.CUkernelNodeAttrID.CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW
     w13_functions = {function for function, _ in expected}
     w2_functions = set(scope.w2_calls)
+    assets = scope.session.assets
 
     def walk(raw):
         _, count = _ok(d.cuGraphGetNodes(raw))
@@ -961,6 +970,12 @@ def configure_graph(graph, scope):
                     weight = ctypes.cast(argptrs[1], ctypes.POINTER(PTR))[0]
                     key = (function, weight)
                     assert key in expected
+                    assert params.gridDimX == 220 and params.blockDimX == 256
+                    actual[key] += 1
+                    if assets.bf16:
+                        (readback,) = _ok(d.cuGraphKernelNodeGetAttribute(node, policy))
+                        assert readback.accessPolicyWindow.num_bytes == 0
+                        continue
                     value = d.CUkernelNodeAttrValue()
                     value.accessPolicyWindow.base_ptr = weight
                     value.accessPolicyWindow.num_bytes = 60 << 20
@@ -982,14 +997,13 @@ def configure_graph(graph, scope):
                         and window.hitProp == value.accessPolicyWindow.hitProp
                     )
                     assert window.missProp == value.accessPolicyWindow.missProp
-                    assert params.gridDimX == 220 and params.blockDimX == 256
-                    actual[key] += 1
                 else:
                     (readback,) = _ok(d.cuGraphKernelNodeGetAttribute(node, policy))
                     assert readback.accessPolicyWindow.num_bytes == 0
                     if function in w2_functions:
                         assert params.kernelParams and int(params.kernelParams)
-                        assert params.gridDimX == 220 and params.blockDimX == 256
+                        assert params.gridDimX == assets.w2_grid
+                        assert params.blockDimX == assets.w2_threads
                         actual_w2[function] += 1
 
     walk(d.CUgraph(graph.raw_cuda_graph()))
@@ -997,9 +1011,10 @@ def configure_graph(graph, scope):
     assert actual_w2 == expected_w2
     graph.instantiate()
     logger.info(
-        "humming-mega-moe graph ready: rows=%d W13=%d W2=%d weights=%d prefix=60MiB",
+        "humming-mega-moe graph ready: rows=%d W13=%d W2=%d weights=%d prefix=%dMiB",
         scope.rows,
         sum(actual.values()),
         sum(actual_w2.values()),
         len(actual),
+        0 if assets.bf16 else 60,
     )

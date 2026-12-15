@@ -50,7 +50,7 @@
     "sources/w13/include/humming/epilogue/pipeline.cuh": "5ff024773f3d8428cd5824723b7b55f65d82c177eb7921c86f58462346f911a6",
     "sources/w13/include/humming/epilogue/smem_reducer.cuh": "221d30e929c2fc14a31fb4839b3ea219f6a818c9f4322109f7e5eb37bdbb52c6",
     "sources/w13/include/humming/epilogue/smem_writer.cuh": "2ea7af1603a00650ca758a24223b9bfdfd5deea9b5610d15c2a84ff86bc01c51",
-    "sources/w13/include/humming/full_k_w13_scheduler.cuh": "c3bd5d6c6a3bf3efa90ef4a6943302cf4277b47e453b30ffda38b7256dbd3496",
+    "sources/w13/include/humming/full_k_w13_scheduler.cuh": "81d354015fb5eaa7bb2c89cba2f19d3db2e7eb29cb61cc0fd0e79fc99eb89441",
     "sources/w13/include/humming/fused_w13_act.cuh": "45371ed1ae732bc6b1295187eeda4b0faa48167092b4a56510c972d096363543",
     "sources/w13/include/humming/fused_w13_act_full_k.cuh": "ed0688d19a525cb54cfba431b314f4ffe30b48c98a7d031f82dc7f900d679e80",
     "sources/w13/include/humming/fused_w13_act_single_slice.cuh": "425b500ec51e5b82e9d8b096c356c531ee61ac72fdaca8665bc9e9e3d185a7bd",
@@ -174,7 +174,7 @@
     "sources/w2/include/humming/native_partial.cuh": "b63ecfd39a7cb01c1fd56a6cfd3916af5c7f894a73a2a612dac2349b362f2670",
     "sources/w2/include/humming/native_pipeline.cuh": "87d428d97bb4698fd1bc19ed6fbff82e647819fbdd6bcd9b4469cb676b575c97",
     "sources/w2/include/humming/native_ready.cuh": "960cc73b5e0366c9cff2956b7284016d2d1c5ab19e3a7a064913477023a3d064",
-    "sources/w2/include/humming/scheduler.cuh": "ec9a57ec2e56e2876a09813a6fc9057eeeb4d23b8ea3c738b94af1545cf4cd24",
+    "sources/w2/include/humming/scheduler.cuh": "6bcb2084dd1ae81f2299da164ed7da7bde826c6750e868dca8a77840059109e7",
     "sources/w2/include/humming/utils/all.cuh": "7cfd604795f05da3598333a6d8e4638a3523134036966c12d07b85b190f79ccb",
     "sources/w2/include/humming/utils/base.cuh": "f33fb01cdb2d2384728ba7f959af8b8011c995008652774f1821a7d2c6a96606",
     "sources/w2/include/humming/utils/context.cuh": "8377c2fe8bff6dfb53bb28f5557ebfab508ea64334159005a629918bd296f6ee",
@@ -188,7 +188,7 @@
     "sources/w2/include/humming/utils/ptx/warp.cuh": "b0fde9b624450ae0a5a928dab091d0e9d0dad005efee695277692e1840ef89a4",
     "sources/w2/include/humming/utils/ptx/wgmma.cuh": "61780c7b2551c8ece346b516cd773ec5aed1eb9bf9376322f245bd4e869c4619",
     "sources/w2/include/humming/utils/storage.cuh": "eaf9f0a6dc1004ba09cc54cea9a7572f2471c6b2a572bb72988edf0f91f80de9",
-    "sources/w2/kernel.cu": "938e4d630123f96cc1b021b6fbd94c2c0f4575d86bd25a93c77227ebdbcbe51f",
+    "sources/w2/kernel.cu": "2b0f7805e97bf724c083cafe5ad52f9de8778dea4dc23a8f0c62ac24b43276ca",
     "sources/layout/r35_layout.cu": "0a1eb3a0231a0875fcb6d6062b6d15f5760854c5fb57f32f14439c14566014cb",
     "sources/partial/partial_int8_r35.cu": "2236c6648c39c3a835c08fce0346ce5017aa76512e7323cb0281eec3ca2f8f37",
     "sources/native/csrc/kernels/magic/runtime.cu": "538a2eb03cf0f38c171ce19f2ccfbdf833edd0c22d242c7e987284599d0356f0",
@@ -219,6 +219,7 @@
   "native_upstream": "DeepEP PR821 cd63ec7f79b27192675700b5ede4c30b8c41f783",
   "bf16_source_sha256": {
     "sources/layout/dep32_layout.cu": "c9a2a16821fba8ccf695b34a069c382babcb74e2ba92629f293a79be198bb5e0",
-    "sources/partial/partial_bf16.cu": "61c870e075187e797aff73f0286106c6e63b77bea0c444eb813fe7661f2dad14"
+    "sources/partial/partial_bf16.cu": "61c870e075187e797aff73f0286106c6e63b77bea0c444eb813fe7661f2dad14",
+    "sources/balanced_tiles.cuh": "bd103d76f9f2806503a4dc24c76d4233ff72a190db1df6bb14a54a085601b5d7"
   }
 }
