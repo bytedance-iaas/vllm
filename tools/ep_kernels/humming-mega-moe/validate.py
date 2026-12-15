@@ -183,19 +183,22 @@ def main() -> None:
                 weights.copy_(
                     ((tokens + positions + rank + phase + call) % 9 - 4).float() / 32
                 )
-                session.runtime.dispatch(
-                    data,
-                    scales,
-                    ids,
-                    weights,
-                    b["recv"],
-                    b["scales"],
-                    b["ids"],
-                    b["weights"],
-                    13,
-                    False,
-                    b["psum"],
-                )
+                if hasattr(session, "dispatch"):
+                    session.dispatch(b, data, scales, ids, weights, w13)
+                else:
+                    session.runtime.dispatch(
+                        data,
+                        scales,
+                        ids,
+                        weights,
+                        b["recv"],
+                        b["scales"],
+                        b["ids"],
+                        b["weights"],
+                        13,
+                        False,
+                        b["psum"],
+                    )
                 session.layout.launch(
                     [
                         ptr(b["ids"]),

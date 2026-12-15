@@ -218,7 +218,7 @@
   "native_sidecar": 0,
   "native_upstream": "DeepEP PR821 cd63ec7f79b27192675700b5ede4c30b8c41f783",
   "bf16_source_sha256": {
-    "sources/layout/dep32_layout.cu": "c9a2a16821fba8ccf695b34a069c382babcb74e2ba92629f293a79be198bb5e0",
+    "sources/layout/dep32_layout.cu": "dc2d6cfda9a773583753c3d54f55972c24f7b9e3cd74fd83612cf407ee07a143",
     "sources/partial/partial_bf16.cu": "61c870e075187e797aff73f0286106c6e63b77bea0c444eb813fe7661f2dad14",
     "sources/balanced_tiles.cuh": "bd103d76f9f2806503a4dc24c76d4233ff72a190db1df6bb14a54a085601b5d7"
   }

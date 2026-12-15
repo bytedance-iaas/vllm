@@ -51,7 +51,10 @@ DEP32_ASSET_FILES = (
 HOST_LOCAL_EXPERTS = {16: 24, 32: 12}
 RETAINED_REVISION = "03ae54626fcba471557ab3c77f2101a6ce7174f76e142230975674d76e0ff744"
 SOURCE_REVISION = "fa09e53ffa80a6778b0bc70f29714a4ffde10e4aad5dd15c50ab12827aabff0b"
-BF16_REVISION = "18a1091c743eb71122cc078eb7c31ffee6894fc154d2ed707a6a1883368f5ee2"
+BF16_ORIGINAL_REVISION = (
+    "18a1091c743eb71122cc078eb7c31ffee6894fc154d2ed707a6a1883368f5ee2"
+)
+BF16_REVISION = "f4c8b1588d307f8390ae6e9702c96c420bab54250726a9ac2b6e7a9b9ac23138"
 
 
 def source_row_limit(world_size: int) -> int:
@@ -290,7 +293,9 @@ class HummingMegaMoEAssets:
                     partial_symbol = b"partial_int8_loop"
         if rebuilt:
             revisions = (
-                (BF16_REVISION,) if self.bf16 else (RETAINED_REVISION, SOURCE_REVISION)
+                (BF16_ORIGINAL_REVISION, BF16_REVISION)
+                if self.bf16
+                else (RETAINED_REVISION, SOURCE_REVISION)
             )
             if build["source_revision"] not in revisions:
                 raise ValueError(
@@ -350,6 +355,11 @@ class HummingMegaMoEAssets:
             layout_symbol,
             shared=layout_shared(world_size, world_size * max_rows, self.local_experts),
         )
+        self.prefetch = None
+        if self.bf16 and build["source_revision"] == BF16_REVISION:
+            self.prefetch = DriverKernel(root / layout_file, b"prefetch_w13", shared=0)
+            props = torch.cuda.get_device_properties(torch.cuda.current_device())
+            self.prefetch_grid = 3 * props.multi_processor_count
         self.partial = DriverKernel(root / partial_file, partial_symbol, shared=0)
         self.partial_grid_y = (
             {32: 5, 40: 2} if world_size == 32 and variant == "loop-v2" else {}
@@ -487,6 +497,46 @@ class HummingMegaMoESession:
             else:
                 result[name] = value
         return result
+
+    def dispatch(self, b, data, scales, ids, weights, w13):
+        rows = data.size(0)
+        prefetch = self.assets.prefetch
+        overlap = prefetch is not None and rows >= 8
+        event = self.runtime.dispatch(
+            data,
+            scales,
+            ids,
+            weights,
+            b["recv"],
+            b["scales"],
+            b["ids"],
+            b["weights"],
+            self.local_experts,
+            overlap,
+            b["psum"],
+        )
+        if overlap:
+            import deep_ep
+
+            # Budget for the fixed and per-row parts of dispatch on SM120.
+            # Only read weights here. Layout still waits for the complete payload.
+            mib = min(60, 16 + rows * 3 // 4)
+            packs = min(w13.nbytes, mib << 20) // 16
+            stride = w13.stride(0) * w13.element_size() // 16
+            span = 0
+            # With roughly one M16 tile per expert, the first wave reaches
+            # more experts. Spread the same read budget across their K panels.
+            if rows * 6 <= self.local_experts * 16:
+                experts = min(self.local_experts, (60 << 20) // (stride * 16))
+                if experts > 1:
+                    span = min(stride, packs // experts) // 128 * 128
+                    packs = experts * span
+            prefetch.launch(
+                [PTR(w13.data_ptr()), U32(packs), U32(stride), U32(span)],
+                self.assets.prefetch_grid,
+                threads=128,
+            )
+            deep_ep.EventOverlap(event).current_stream_wait()
 
     def combine(self, b, output):
         rows = output.size(0)
@@ -687,19 +737,7 @@ class HummingMegaMoEHelper:
             scales.is_contiguous()
             and data.device == scales.device == hidden_states.device
         )
-        s.runtime.dispatch(
-            data,
-            scales,
-            ids.to(torch.int32).contiguous(),
-            weights,
-            b["recv"],
-            b["scales"],
-            b["ids"],
-            b["weights"],
-            s.local_experts,
-            False,
-            b["psum"],
-        )
+        s.dispatch(b, data, scales, ids.to(torch.int32).contiguous(), weights, w1)
         ptr = lambda tensor: PTR(tensor.data_ptr())
         layout = (b["sorted"], b["experts"], b["padded"])
         s.layout.launch(

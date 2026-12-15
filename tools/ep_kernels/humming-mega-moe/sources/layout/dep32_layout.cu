@@ -3,6 +3,19 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
+// The first W13 tiles read the start of the packed expert weights. Issue real
+// loads so the compiler retains these reads even though only L2 reuses them.
+extern "C" __global__ void prefetch_w13(const uint4* weights, unsigned packs,
+                                       unsigned expert_stride, unsigned span) {
+  const unsigned stride = gridDim.x * blockDim.x;
+#pragma unroll 4
+  for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < packs; i += stride) {
+    const unsigned offset = span ? i / span * expert_stride + i % span : i;
+    asm volatile("{ .reg .b32 v<4>; ld.volatile.global.v4.u32 {v0,v1,v2,v3}, [%0]; }"
+                 :: "l"(weights + offset) : "memory");
+  }
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void dep32_layout(const int32_t* raw_ids, const int32_t* psum,
                  int32_t* live, int32_t* sorted_ids,
