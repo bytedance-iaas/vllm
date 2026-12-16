@@ -32,3 +32,11 @@ threshold. Set it to `0` to offload every eligible first update, or a negative
 value to disable offload. Bounded ByteLevel prefixes normally use the inline
 path. Native tokenizers, pooling outputs and request-rejection errors use their
 existing paths.
+
+## Draft model capture metadata
+
+Fully causal DFlash and DSpark draft graphs prepare attention through the
+model's `ModelState` hook, matching model-specific metadata preparation during
+execution. Drafters with noncausal attention retain the per-group capture
+builder. Existing graph-context preparation and metadata-update capture remain
+in effect. This change requires no additional setting.
