@@ -1743,7 +1743,12 @@ def get_global_kv_cache_groups(
     for layer_name, layer_spec in merged_kv_cache_specs.items():
         if isinstance(layer_spec, SlidingWindowSpec):
             merged_kv_cache_specs[layer_name] = replace(
-                layer_spec, extra_retained_tokens=extra_retained_tokens
+                layer_spec,
+                # Retain the block holding replay's first token even when a
+                # partial cache hit ends at that block's final slot.
+                extra_retained_tokens=max(
+                    extra_retained_tokens, int(layer_spec.prefix_replay_tokens > 0)
+                ),
             )
 
     # Get global KV cache groups. This also handles spec unification for

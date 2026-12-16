@@ -67,3 +67,11 @@ layers reuse an index source's Decode remap for the same KV source and
 compression ratio. The source refreshes its entries on each forward, including
 graph warmups that reuse metadata. The setting defaults to `0`; other values
 are rejected. Prefill and the upstream PCP metadata paths remain unchanged.
+
+## SWA replay boundary retention
+
+Generated bounded-replay cache specs retain one extra token so a partial
+cache hit cannot retire the block holding the first replay token. The scheduler
+preserves non-block-aligned external hits when all active replay layers retain
+that boundary. Legacy cache configs still round unsafe hits to whole blocks;
+loads restoring the complete window keep the upstream no-replay behavior.
