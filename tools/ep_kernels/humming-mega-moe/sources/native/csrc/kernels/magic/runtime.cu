@@ -41,6 +41,7 @@ struct Runtime::Context {
     unsigned* staging_row_indices = nullptr;
     unsigned* token_row_counts = nullptr;
     unsigned dispatch_num_tokens = 0, dispatch_recv_capacity = 0;
+    unsigned dispatch_topk = 0;
     bool dispatch_pending = false;
 #if EP_MAGIC_COMBINE_PREFIX
     CombinePrefixArgs combine_prefix{};
@@ -133,7 +134,26 @@ struct Runtime::Context {
                                                                      : magic_all_to_all_kernel<kNumRanks, true, OperationArgs>;
         const size_t smem_bytes = num_gin_send_ctas != 0 ? kAllToAllWarps * slot.gin_warp_smem_bytes() : 0;
         CUDA_RUNTIME_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-        const dim3 grid(num_lsa_send_ctas + num_gin_send_ctas + num_recv_ctas + helpers);
+        const unsigned send_ctas = num_lsa_send_ctas + num_gin_send_ctas;
+        unsigned parts = 1;
+#if EP_MAGIC_SPLIT_RECEIVE
+        if constexpr (kNumRanks == 32) {
+            unsigned tokens = dispatch_num_tokens;
+            if constexpr (std::is_same_v<OperationArgs, DispatchOperationArgs>)
+                tokens = operation_args.num_tokens;
+            // Bound the cooperative grid by residency and expected top-6 rows per peer.
+            const auto demand = std::min(4u, (tokens * 6 + kNumRanks - 1) / kNumRanks);
+            if (demand > 1) {
+                int blocks = 0, sms = 0;
+                CUDA_RUNTIME_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+                CUDA_RUNTIME_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, kAllToAllThreads, smem_bytes));
+                const unsigned limit = blocks * sms;
+                if (limit > send_ctas)
+                    parts = std::max(1u, std::min(demand, (limit - send_ctas) / num_recv_ctas));
+            }
+        }
+#endif
+        const dim3 grid(send_ctas + num_recv_ctas * parts + helpers);
         CUDA_RUNTIME_CHECK(cudaLaunchCooperativeKernel(kernel, grid, dim3(kAllToAllThreads), kernel_args, smem_bytes, stream));
     }
 
@@ -404,6 +424,7 @@ void Runtime::dispatch(const DispatchArgs& args, cudaStream_t stream) {
     ctx.all_to_all(slot, ctx.send_counts, ctx.recv_counts, operation_args, stream);
 
     ctx.dispatch_num_tokens = args.num_tokens;
+    ctx.dispatch_topk = args.topk;
     ctx.dispatch_recv_capacity = args.recv_capacity;
     ctx.dispatch_pending = true;
 }
@@ -521,8 +542,18 @@ void Runtime::combine(const CombineArgs& args, cudaStream_t stream) {
     ctx.all_to_all(slot, ctx.recv_counts, nullptr, operation_args, stream);
 
     if (args.num_tokens) {
-        const auto reduce_kernel = args.combine_num_sf_packs != 0 ? magic_combine_reduce_kernel<true> : magic_combine_reduce_kernel<false>;
-        reduce_kernel<<<args.num_tokens, kReduceThreads, 0, stream>>>(ctx.world_size,
+        auto reduce_kernel = args.combine_num_sf_packs != 0 ? magic_combine_reduce_kernel<true> : magic_combine_reduce_kernel<false>;
+        dim3 grid(args.num_tokens);
+        unsigned threads = kReduceThreads;
+#if EP_MAGIC_SPLIT_RECEIVE && !EP_MAGIC_COMBINE_DIAGNOSTIC
+        if (args.combine_num_sf_packs == 0 && ctx.dispatch_topk == 6 && args.hidden_size == 5120) {
+            // Cover one BF16 row in independent 16-byte vectors across five CTAs.
+            threads = 128;
+            grid.y = args.hidden_size * sizeof(__nv_bfloat16) / (threads * sizeof(uint4));
+            reduce_kernel = magic_combine_reduce_kernel<false, 6>;
+        }
+#endif
+        reduce_kernel<<<grid, threads, 0, stream>>>(ctx.world_size,
                                                                       args.row_bytes,
                                                                       args.hidden_size,
                                                                       quant_block_size,

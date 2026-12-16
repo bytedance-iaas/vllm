@@ -75,15 +75,19 @@
 #define HUMMING_EVICT_WEIGHTS_FIRST 1
 #define HUMMING_MMA_TYPE_ID 3
 #define HUMMING_USE_UMMA_SS 0
-#define HUMMING_NUM_THREADS 256
-#define HUMMING_NUM_MATH_THREADS 256
-#define HUMMING_NUM_LOAD_THREADS 256
+#ifdef HUMMING_BALANCED_TILES
+#define HUMMING_BLOCK_SHAPE_N 128
+#else
+#define HUMMING_BLOCK_SHAPE_N 256
+#endif
+#define HUMMING_NUM_THREADS HUMMING_BLOCK_SHAPE_N
+#define HUMMING_NUM_MATH_THREADS HUMMING_NUM_THREADS
+#define HUMMING_NUM_LOAD_THREADS HUMMING_NUM_THREADS
 #define HUMMING_SMEM_REUSE_MODE_ID 2
 
 #define HUMMING_USE_UMMA_PIPELINE 0
 #define HUMMING_USE_NATIVE_LDMATRIX_DEQUANT 0
 #define HUMMING_BLOCK_SHAPE_M 16
-#define HUMMING_BLOCK_SHAPE_N 256
 #define HUMMING_BLOCK_SHAPE_K 128
 
 
@@ -336,7 +340,7 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
     epilogue.call(mma.final_regs_c_as_ptr());
     if (BZP && threadIdx.x == 0) {
       auto *diagnostic = reinterpret_cast<unsigned *>(const_cast<void *>(ctx.params.bzp));
-      const unsigned tile = scheduler.m_block_id * 18 + scheduler.n_block_id;
+      const unsigned tile = scheduler.m_block_id * (ProblemShape::N / BlockShape::N) + scheduler.n_block_id;
       diagnostic[tile * 6 + 3] = scheduler.k_block_id;
       diagnostic[tile * 6 + 4] = scheduler.slice_iters;
       diagnostic[tile * 6 + 5] = blockIdx.x + 1;
@@ -509,15 +513,15 @@ public:
   static constexpr auto kEvictWeightsFirst = true;
   static constexpr auto kMmaTypeId = 3u;
   static constexpr auto kUseUmmaSs = false;
-  static constexpr auto kNumThreads = 256u;
-  static constexpr auto kNumMathThreads = 256u;
-  static constexpr auto kNumLoadThreads = 256u;
+  static constexpr unsigned kNumThreads = HUMMING_NUM_THREADS;
+  static constexpr unsigned kNumMathThreads = HUMMING_NUM_MATH_THREADS;
+  static constexpr unsigned kNumLoadThreads = HUMMING_NUM_LOAD_THREADS;
   static constexpr auto kSmemReuseModeId = 2u;
 };
 
 using SharedStorageType = SharedStorage<
     MmaOpClass,
-    Shape<16, 256, 128>,
+    Shape<16, HUMMING_BLOCK_SHAPE_N, 128>,
     Shape<16, 32, 128>,
     FloatingPointType<8, 4, 3>,
     FloatingPointType<4, 2, 1>,
@@ -542,7 +546,7 @@ extern "C" __constant__ uint32_t PROBLEM_SHAPE_N = 4608;
 extern "C" __constant__ uint32_t PROBLEM_SHAPE_K = 5120;
 
 extern "C" __constant__ uint32_t BLOCK_SHAPE_M = 16;
-extern "C" __constant__ uint32_t BLOCK_SHAPE_N = 256;
+extern "C" __constant__ uint32_t BLOCK_SHAPE_N = HUMMING_BLOCK_SHAPE_N;
 extern "C" __constant__ uint32_t BLOCK_SHAPE_K = 128;
 
 extern "C" __constant__ uint32_t WARP_SHAPE_M = 16;
@@ -629,15 +633,15 @@ extern "C" __constant__ uint32_t RASTER_GROUP_M = 1;
 extern "C" __constant__ uint32_t EVICT_WEIGHTS_FIRST = 1;
 extern "C" __constant__ uint32_t MMA_TYPE_ID = 3;
 extern "C" __constant__ uint32_t USE_UMMA_SS = 0;
-extern "C" __constant__ uint32_t NUM_THREADS = 256;
-extern "C" __constant__ uint32_t NUM_MATH_THREADS = 256;
-extern "C" __constant__ uint32_t NUM_LOAD_THREADS = 256;
+extern "C" __constant__ uint32_t NUM_THREADS = HUMMING_NUM_THREADS;
+extern "C" __constant__ uint32_t NUM_MATH_THREADS = HUMMING_NUM_MATH_THREADS;
+extern "C" __constant__ uint32_t NUM_LOAD_THREADS = HUMMING_NUM_LOAD_THREADS;
 extern "C" __constant__ uint32_t SMEM_REUSE_MODE_ID = 2;
 
 auto ptr = reinterpret_cast<void*>(&humming<
     MmaOpClass,
     Shape<0, 4608, 5120>,
-    Shape<16, 256, 128>,
+    Shape<16, HUMMING_BLOCK_SHAPE_N, 128>,
     Shape<16, 32, 128>,
     Shape<0, 0, 0>,
     FloatingPointType<8, 4, 3>,

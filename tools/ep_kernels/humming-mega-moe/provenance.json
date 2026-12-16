@@ -35,7 +35,7 @@
     ]
   },
   "source_sha256": {
-    "sources/w13/fused.cu": "0948d37b9c282ceb780e9a1572b92d8ed9f43bb29b1086ec94814e1d20332052",
+    "sources/w13/fused.cu": "6eb25c84ceb25765305f4622e2652ae2732f3a14ed3acc8ab1b195fe1e18efc7",
     "sources/w13/include/humming/arith/epilogue_arith.cuh": "0a0a1c8c48f43d3533144b7a8cdf9ed40aa13fd6c36f3a85eeaadf3d79129c98",
     "sources/w13/include/humming/arith/exp_offset.cuh": "1e49492b96e5ffc7e61033dfee570cf271fb395519a101cdce5db299877d6941",
     "sources/w13/include/humming/arith/mainloop_arith.cuh": "0359b08464e835d4bf20dca2ecd8da1870a6648640f0a29dab78da008108b1c2",
@@ -50,9 +50,9 @@
     "sources/w13/include/humming/epilogue/pipeline.cuh": "5ff024773f3d8428cd5824723b7b55f65d82c177eb7921c86f58462346f911a6",
     "sources/w13/include/humming/epilogue/smem_reducer.cuh": "221d30e929c2fc14a31fb4839b3ea219f6a818c9f4322109f7e5eb37bdbb52c6",
     "sources/w13/include/humming/epilogue/smem_writer.cuh": "2ea7af1603a00650ca758a24223b9bfdfd5deea9b5610d15c2a84ff86bc01c51",
-    "sources/w13/include/humming/full_k_w13_scheduler.cuh": "c3bd5d6c6a3bf3efa90ef4a6943302cf4277b47e453b30ffda38b7256dbd3496",
+    "sources/w13/include/humming/full_k_w13_scheduler.cuh": "e686de1b4fc78e5124e1f10e703fa5532d7e3d49929c10fc4ef990b05d347cfe",
     "sources/w13/include/humming/fused_w13_act.cuh": "45371ed1ae732bc6b1295187eeda4b0faa48167092b4a56510c972d096363543",
-    "sources/w13/include/humming/fused_w13_act_full_k.cuh": "ed0688d19a525cb54cfba431b314f4ffe30b48c98a7d031f82dc7f900d679e80",
+    "sources/w13/include/humming/fused_w13_act_full_k.cuh": "b20158010b7fa2e66eccb64a78e305c757b573a3fc3bdc3be5a0b9da9436d890",
     "sources/w13/include/humming/fused_w13_act_single_slice.cuh": "425b500ec51e5b82e9d8b096c356c531ee61ac72fdaca8665bc9e9e3d185a7bd",
     "sources/w13/include/humming/kernel/dequant_weight.cuh": "29203ea109247d66250f14ced9cb8402e5c9addcec39c0d739fd4fbbd07c4a89",
     "sources/w13/include/humming/kernel/humming.cuh": "d4854a9c4fbb3f008978ddd5d7cd87fb18d52144c21b35f6bda8af5435c7b1a4",
@@ -78,9 +78,9 @@
     "sources/w13/include/humming/kernel/tops_bench.cuh": "d58f6d84fae5228110c1d29240342da7b6827b8942527dd54c093f491ecd783f",
     "sources/w13/include/humming/memory/g2s_loader/loader_a.cuh": "42a9cca3fb59c05e29d32eb7c8bbe5f7da7c42378355454424808be0c80cbd6d",
     "sources/w13/include/humming/memory/g2s_loader/loader_as.cuh": "ed0329a0b3c21398fcfac7e7e32115427eba1b78718b25ac20bcca43006b0534",
-    "sources/w13/include/humming/memory/g2s_loader/loader_b.cuh": "dfe1fc389e2616d5c4bbec66ed8476260bfb7499a595d14624f0830a31da7827",
+    "sources/w13/include/humming/memory/g2s_loader/loader_b.cuh": "db38044d040ffe563d78ca84365e8158cad795889e1c8a4ebbf00affa4d8d5fc",
     "sources/w13/include/humming/memory/g2s_loader/loader_bias.cuh": "245ab688ef7bf9bc3cb194e9aa06ba231818b4780fd62d7a62abae6f4ec12948",
-    "sources/w13/include/humming/memory/g2s_loader/loader_bs.cuh": "a021d1776a72db6e840635b7fb9c449e5c50cb6aab2ad0cebbc2487e7d4d29c1",
+    "sources/w13/include/humming/memory/g2s_loader/loader_bs.cuh": "3c4c28beda94e1276c379d3d9c261a00a3dbec12b5f5c9be8f51a51fd93245b8",
     "sources/w13/include/humming/memory/g2s_loader/loader_bs2.cuh": "80e5fb118093ffa702720b3695df89d97c20b995780fa117bfb72f957b9c9b4d",
     "sources/w13/include/humming/memory/g2s_loader/loader_bzp.cuh": "29139171224b0f2f4578e57f94dda13649a9637c82d92ceea53861ae57e732cc",
     "sources/w13/include/humming/memory/g2s_pipeline.cuh": "be2e6bfd5b5dd187d4ada9c7931a491e5e1c85abe3662d49a8931aa400fc85b8",
@@ -174,7 +174,7 @@
     "sources/w2/include/humming/native_partial.cuh": "b63ecfd39a7cb01c1fd56a6cfd3916af5c7f894a73a2a612dac2349b362f2670",
     "sources/w2/include/humming/native_pipeline.cuh": "87d428d97bb4698fd1bc19ed6fbff82e647819fbdd6bcd9b4469cb676b575c97",
     "sources/w2/include/humming/native_ready.cuh": "960cc73b5e0366c9cff2956b7284016d2d1c5ab19e3a7a064913477023a3d064",
-    "sources/w2/include/humming/scheduler.cuh": "ec9a57ec2e56e2876a09813a6fc9057eeeb4d23b8ea3c738b94af1545cf4cd24",
+    "sources/w2/include/humming/scheduler.cuh": "6bcb2084dd1ae81f2299da164ed7da7bde826c6750e868dca8a77840059109e7",
     "sources/w2/include/humming/utils/all.cuh": "7cfd604795f05da3598333a6d8e4638a3523134036966c12d07b85b190f79ccb",
     "sources/w2/include/humming/utils/base.cuh": "f33fb01cdb2d2384728ba7f959af8b8011c995008652774f1821a7d2c6a96606",
     "sources/w2/include/humming/utils/context.cuh": "8377c2fe8bff6dfb53bb28f5557ebfab508ea64334159005a629918bd296f6ee",
@@ -188,12 +188,12 @@
     "sources/w2/include/humming/utils/ptx/warp.cuh": "b0fde9b624450ae0a5a928dab091d0e9d0dad005efee695277692e1840ef89a4",
     "sources/w2/include/humming/utils/ptx/wgmma.cuh": "61780c7b2551c8ece346b516cd773ec5aed1eb9bf9376322f245bd4e869c4619",
     "sources/w2/include/humming/utils/storage.cuh": "eaf9f0a6dc1004ba09cc54cea9a7572f2471c6b2a572bb72988edf0f91f80de9",
-    "sources/w2/kernel.cu": "938e4d630123f96cc1b021b6fbd94c2c0f4575d86bd25a93c77227ebdbcbe51f",
+    "sources/w2/kernel.cu": "2b0f7805e97bf724c083cafe5ad52f9de8778dea4dc23a8f0c62ac24b43276ca",
     "sources/layout/r35_layout.cu": "0a1eb3a0231a0875fcb6d6062b6d15f5760854c5fb57f32f14439c14566014cb",
     "sources/partial/partial_int8_r35.cu": "2236c6648c39c3a835c08fce0346ce5017aa76512e7323cb0281eec3ca2f8f37",
-    "sources/native/csrc/kernels/magic/runtime.cu": "a1b93d50d2f3830ea8fd690aa892c5c3a5b4709771aaba1a7d84c0a0c3858782",
+    "sources/native/csrc/kernels/magic/runtime.cu": "f3ae82834f1e93bdf46c1ad353ea9d20571f7de737e56d3d765ae8ff081209cb",
     "sources/native/csrc/kernels/magic/runtime.hpp": "0d5a82e0f7a585c61ea36126489b7a1167dce6ce61f601756cd6591d26f21f62",
-    "sources/native/csrc/kernels/magic/kernels.cuh": "2336445014040a7f31d56c70ea72fe7599ab88d5b52c08344705f180c2d1f25d",
+    "sources/native/csrc/kernels/magic/kernels.cuh": "01d700572fdfd96cf95405e869ef386ccda2f656d8ac660a491b3c7c06030f04",
     "sources/native/csrc/kernels/magic/combine_prefix.cuh": "6602eff8145bb3626f14faa8d686d8cbc64b924401ef82cc7ab3bb5abae4e01e",
     "sources/native/csrc/kernels/magic/native_sidecar.cuh": "2986287c17b83f0ec184ccfde352ff3e7eb06f622554eb714559ca1ff559f0ee",
     "sources/native/csrc/kernels/magic/combine_trace.cuh": "72e25076cab34989952bc77b276345a6806caa0e3c116d4296ec11f9f9f42558",
@@ -216,5 +216,10 @@
     "layout/r35_layout.cubin": "73a0b22b0e3254fd5498e76ea1d0d87bfd6fcbf2e45e80342bbfef06c9550f74"
   },
   "native_sidecar": 0,
-  "native_upstream": "DeepEP PR821 cd63ec7f79b27192675700b5ede4c30b8c41f783"
+  "native_upstream": "DeepEP PR821 cd63ec7f79b27192675700b5ede4c30b8c41f783",
+  "bf16_source_sha256": {
+    "sources/layout/dep32_layout.cu": "dc2d6cfda9a773583753c3d54f55972c24f7b9e3cd74fd83612cf407ee07a143",
+    "sources/partial/partial_bf16.cu": "61c870e075187e797aff73f0286106c6e63b77bea0c444eb813fe7661f2dad14",
+    "sources/balanced_tiles.cuh": "bd103d76f9f2806503a4dc24c76d4233ff72a190db1df6bb14a54a085601b5d7"
+  }
 }

@@ -20,6 +20,11 @@ def main() -> None:
     parser.add_argument("--adapter", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--expected", type=Path)
+    parser.add_argument(
+        "--bf16-reference",
+        action="store_true",
+        help="Return the retained loop-v2 kernel's pre-INT8 diagnostic over BF16.",
+    )
     args = parser.parse_args()
 
     import deep_ep
@@ -95,6 +100,10 @@ def main() -> None:
             assets_type = adapter.R35Assets
             session_type = adapter.R35Session
         assets = assets_type(args.assets, 96, 32, 13)
+        if args.bf16_reference:
+            build = json.loads((args.assets / "service-build.json").read_text())
+            if build["partial_variant"] != "loop-v2" or args.expected is not None:
+                raise ValueError("--bf16-reference needs loop-v2 and no --expected")
         session = session_type(Stock(rank, dist.group.WORLD, Handle()), 96, assets)
         session.reserve()
         session.start()
@@ -119,8 +128,36 @@ def main() -> None:
             phase_input = torch.zeros((1,), dtype=torch.int32, device="cuda")
             b = session.views(rows)
             capacity = 32 * rows
+            diagnostic = (
+                torch.empty((capacity, 5120), dtype=torch.bfloat16, device="cuda")
+                if args.bf16_reference
+                else None
+            )
             ptr = lambda tensor: adapter.PTR(tensor.data_ptr())
             layout = (b["sorted"], b["experts"], b["padded"])
+
+            def combine():
+                if diagnostic is None and hasattr(session, "combine"):
+                    return session.combine(b, output)
+                # Frozen adapters only expose the low-level INT8 launch.
+                session.partial.launch(
+                    [
+                        ptr(b["c2"]),
+                        ptr(b["weights"]),
+                        ptr(b["live"]),
+                        ptr(session.expert_map),
+                        ptr(b["psum"][-1:]),
+                        ptr(b["partial"]),
+                        ptr(diagnostic) if diagnostic is not None else adapter.PTR(0),
+                        adapter.U32(capacity),
+                    ],
+                    capacity,
+                    threads=128,
+                    grid_y=assets.partial_grid_y.get(rows, 10),
+                )
+                if diagnostic is not None:
+                    return session.runtime.combine(diagnostic, output, True, 0)
+                return session.runtime.combine(b["partial"], output, True, 40)
 
             def invoke(call):
                 phase = phase_input[0]
@@ -146,19 +183,22 @@ def main() -> None:
                 weights.copy_(
                     ((tokens + positions + rank + phase + call) % 9 - 4).float() / 32
                 )
-                session.runtime.dispatch(
-                    data,
-                    scales,
-                    ids,
-                    weights,
-                    b["recv"],
-                    b["scales"],
-                    b["ids"],
-                    b["weights"],
-                    13,
-                    False,
-                    b["psum"],
-                )
+                if hasattr(session, "dispatch"):
+                    session.dispatch(b, data, scales, ids, weights, w13)
+                else:
+                    session.runtime.dispatch(
+                        data,
+                        scales,
+                        ids,
+                        weights,
+                        b["recv"],
+                        b["scales"],
+                        b["ids"],
+                        b["weights"],
+                        13,
+                        False,
+                        b["psum"],
+                    )
                 session.layout.launch(
                     [
                         ptr(b["ids"]),
@@ -191,7 +231,8 @@ def main() -> None:
                         adapter.U32(6),
                         ctypes.c_bool(False),
                     ],
-                    220,
+                    getattr(assets, "gemm_grid", 220),
+                    threads=getattr(assets, "gemm_threads", 256),
                 )
                 session.w2.launch(
                     [
@@ -212,24 +253,10 @@ def main() -> None:
                         adapter.U32(1),
                         ctypes.c_bool(False),
                     ],
-                    220,
+                    getattr(assets, "gemm_grid", 220),
+                    threads=getattr(assets, "gemm_threads", 256),
                 )
-                session.partial.launch(
-                    [
-                        ptr(b["c2"]),
-                        ptr(b["weights"]),
-                        ptr(b["live"]),
-                        ptr(session.expert_map),
-                        ptr(b["psum"][-1:]),
-                        ptr(b["partial"]),
-                        adapter.PTR(0),
-                        adapter.U32(capacity),
-                    ],
-                    capacity,
-                    threads=128,
-                    grid_y=assets.partial_grid_y.get(rows, 10),
-                )
-                event = session.runtime.combine(b["partial"], output, True, 40)
+                event = combine()
                 deep_ep.EventOverlap(event).current_stream_wait()
                 saved[call].copy_(output + call / 128)
 
@@ -273,7 +300,10 @@ def main() -> None:
                     check(f"{rows}-graph-{phase}", value)
                 del graph
 
-        for rows in (1, 32, 64, 96):
+        row_counts = [1, 32, 64, 96]
+        if args.bf16_reference or getattr(assets, "bf16", False):
+            row_counts = [1, 8, 32, 40, 48, 64, 96]
+        for rows in row_counts:
             verify_rows(rows)
         torch.accelerator.synchronize()
         session.destroy()
@@ -287,7 +317,8 @@ def main() -> None:
             "passed": True,
             "kind": "synthetic_complete_operator",
             "receipts": receipts,
-            "rows": [1, 32, 64, 96],
+            "rows": row_counts,
+            "bf16_reference": args.bf16_reference,
             "w13_nodes": 40,
             "w2_nodes": 40,
             "assets": assets.pins,

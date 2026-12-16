@@ -47,11 +47,14 @@ LOCK_TILES = 242  # 220 launch CTAs plus Humming's 10% scratch margin.
 DEP32_ASSET_FILES = (
     "w13/fused.cubin",
     "w2/kernel.cubin",
-    "layout/r35_layout.cubin",
-    "partial/partial_int8_r35.cubin",
 )
 HOST_LOCAL_EXPERTS = {16: 24, 32: 12}
-SOURCE_REVISION = "03ae54626fcba471557ab3c77f2101a6ce7174f76e142230975674d76e0ff744"
+RETAINED_REVISION = "03ae54626fcba471557ab3c77f2101a6ce7174f76e142230975674d76e0ff744"
+SOURCE_REVISION = "fa09e53ffa80a6778b0bc70f29714a4ffde10e4aad5dd15c50ab12827aabff0b"
+BF16_ORIGINAL_REVISION = (
+    "18a1091c743eb71122cc078eb7c31ffee6894fc154d2ed707a6a1883368f5ee2"
+)
+BF16_REVISION = "f4c8b1588d307f8390ae6e9702c96c420bab54250726a9ac2b6e7a9b9ac23138"
 
 
 def source_row_limit(world_size: int) -> int:
@@ -261,8 +264,40 @@ class HummingMegaMoEAssets:
         self.num_experts = world_size * self.local_experts
         build = json.loads((root / "service-build.json").read_text())
         rebuilt = "source_revision" in build
+        variant = build.get("partial_variant")
+        self.bf16 = variant == "bf16-vector"
+        if self.bf16 and not (
+            rebuilt
+            and world_size == 32
+            and self.local_experts == 13
+            and build.get("layout_variant") == "warp-v3"
+        ):
+            raise ValueError("BF16 combine requires a DEP32 13-slot warp-v3 build")
+        if self.bf16:
+            layout_file = "layout/dep32_layout.cubin"
+            partial_file = "partial/partial_bf16.cubin"
+            layout_symbol = b"dep32_layout"
+            partial_symbol = b"partial_bf16"
+        else:
+            layout_file = "layout/r35_layout.cubin"
+            partial_file = "partial/partial_int8_r35.cubin"
+            layout_symbol = b"r35_local_layout"
+            partial_symbol = b"partial_int8_r35"
+            if world_size == 32:
+                layout_symbol = (
+                    b"r35_dep32_layout_warp"
+                    if build.get("layout_variant") == "warp-v2"
+                    else b"r35_dep32_layout"
+                )
+                if variant == "loop-v2":
+                    partial_symbol = b"partial_int8_loop"
         if rebuilt:
-            if build["source_revision"] != SOURCE_REVISION:
+            revisions = (
+                (BF16_ORIGINAL_REVISION, BF16_REVISION)
+                if self.bf16
+                else (RETAINED_REVISION, SOURCE_REVISION)
+            )
+            if build["source_revision"] not in revisions:
                 raise ValueError(
                     "humming-mega-moe build differs from the retained source closure"
                 )
@@ -290,7 +325,10 @@ class HummingMegaMoEAssets:
                 assert build["num_physical_experts"] == 416
                 assert build["num_logical_experts"] == 384
                 assert build["num_redundant_experts"] == 32
-            pins = {name: build["sha256"][name] for name in DEP32_ASSET_FILES}
+            pins = {
+                name: build["sha256"][name]
+                for name in (*DEP32_ASSET_FILES, layout_file, partial_file)
+            }
             pins["native/deep_ep_magic_C.so"] = (
                 build["sha256"]["native/deep_ep_magic_C.so"]
                 if rebuilt
@@ -300,8 +338,9 @@ class HummingMegaMoEAssets:
             if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
                 raise ValueError(f"humming-mega-moe asset hash mismatch: {name}")
         self.pins = pins
+        native_digest = pins["native/deep_ep_magic_C.so"]
         spec = importlib.util.spec_from_file_location(
-            "vllm_humming_mega_moe_native.deep_ep_magic_C",
+            f"vllm_humming_mega_moe_native_{native_digest}.deep_ep_magic_C",
             root / "native/deep_ep_magic_C.so",
         )
         assert spec is not None and spec.loader is not None
@@ -312,26 +351,20 @@ class HummingMegaMoEAssets:
         self.w13 = DriverKernel(root / "w13/fused.cubin")
         self.w2 = DriverKernel(root / "w2/kernel.cubin")
         self.layout = DriverKernel(
-            root / "layout/r35_layout.cubin",
-            b"r35_dep32_layout_warp"
-            if world_size == 32 and build.get("layout_variant") == "warp-v2"
-            else b"r35_dep32_layout"
-            if world_size == 32
-            else b"r35_local_layout",
+            root / layout_file,
+            layout_symbol,
             shared=layout_shared(world_size, world_size * max_rows, self.local_experts),
         )
-        self.partial = DriverKernel(
-            root / "partial/partial_int8_r35.cubin",
-            b"partial_int8_loop"
-            if world_size == 32 and build.get("partial_variant") == "loop-v2"
-            else b"partial_int8_r35",
-            shared=0,
-        )
+        self.prefetch = None
+        if self.bf16 and build["source_revision"] == BF16_REVISION:
+            self.prefetch = DriverKernel(root / layout_file, b"prefetch_w13", shared=0)
+            props = torch.cuda.get_device_properties(torch.cuda.current_device())
+            self.prefetch_grid = 3 * props.multi_processor_count
+        self.partial = DriverKernel(root / partial_file, partial_symbol, shared=0)
         self.partial_grid_y = (
-            {32: 5, 40: 2}
-            if world_size == 32 and build.get("partial_variant") == "loop-v2"
-            else {}
+            {32: 5, 40: 2} if world_size == 32 and variant == "loop-v2" else {}
         )
+        self.gemm_grid, self.gemm_threads = (440, 128) if self.bf16 else (220, 256)
         if world_size == 16:
             assert self.w13.resources["registers"] == 110
             assert self.w2.resources["registers"] == 103
@@ -340,9 +373,16 @@ class HummingMegaMoEAssets:
                 assert kernel.constant("NUM_EXPERTS") == self.local_experts
                 assert (kernel.constant("SHAPE_N"), kernel.constant("SHAPE_K")) == shape
                 assert kernel.constant("NUM_STAGES") == 2
-                assert kernel.constant("NUM_THREADS") == 256
+                assert kernel.constant("NUM_THREADS") == self.gemm_threads
                 assert kernel.resources["registers"] <= 128
-        assert self.w13.shared == self.w2.shared == 41984
+        assert self.w13.shared == self.w2.shared == (23552 if self.bf16 else 41984)
+        if self.bf16:
+            assert (
+                self.w13.constant("BLOCK_SHAPE_N")
+                == self.w2.constant("BLOCK_SHAPE_N")
+                == 128
+            )
+            assert self.w2.constant("USE_STREAM_K") == 0
         self.w2_locks_per_tile = self.w2.constant("NUM_STREAM_K_LOCKS_PER_TILE")
         assert self.w2_locks_per_tile in (1, 2)
 
@@ -390,12 +430,13 @@ class HummingMegaMoESession:
         self.stock.humming_mega_moe_session = self
         logger.info(
             "humming-mega-moe native0 ready: rank=%d, world=%d, "
-            "source_capacity=%d, W13=%s, W2=%s",
+            "source_capacity=%d, W13=%s, W2=%s, combine=%s",
             self.rank,
             self.world_size,
             self.max_rows,
             self.w13.resources,
             self.w2.resources,
+            "BF16" if self.assets.bf16 else "INT8",
         )
 
     def reserve(self):
@@ -427,7 +468,9 @@ class HummingMegaMoESession:
             "act": empty((c * 6, 2304), torch.float8_e4m3fn),
             "act_scales": empty((c * 6, 18), torch.int32),
             "c2": empty((c * 6, 5120), torch.bfloat16),
-            "partial": empty((c, 5280), torch.uint8),
+            "partial": empty((c, 5120), torch.bfloat16)
+            if self.assets.bf16
+            else empty((c, 5280), torch.uint8),
         }
         self.expert_map = torch.full(
             (self.num_experts,), -1, dtype=torch.int32, device=device
@@ -454,6 +497,69 @@ class HummingMegaMoESession:
             else:
                 result[name] = value
         return result
+
+    def dispatch(self, b, data, scales, ids, weights, w13):
+        rows = data.size(0)
+        prefetch = self.assets.prefetch
+        overlap = prefetch is not None and rows >= 8
+        event = self.runtime.dispatch(
+            data,
+            scales,
+            ids,
+            weights,
+            b["recv"],
+            b["scales"],
+            b["ids"],
+            b["weights"],
+            self.local_experts,
+            overlap,
+            b["psum"],
+        )
+        if overlap:
+            import deep_ep
+
+            # Budget for the fixed and per-row parts of dispatch on SM120.
+            # Only read weights here. Layout still waits for the complete payload.
+            mib = min(60, 16 + rows * 3 // 4)
+            packs = min(w13.nbytes, mib << 20) // 16
+            stride = w13.stride(0) * w13.element_size() // 16
+            span = 0
+            # With roughly one M16 tile per expert, the first wave reaches
+            # more experts. Spread the same read budget across their K panels.
+            if rows * 6 <= self.local_experts * 16:
+                experts = min(self.local_experts, (60 << 20) // (stride * 16))
+                if experts > 1:
+                    span = min(stride, packs // experts) // 128 * 128
+                    packs = experts * span
+            prefetch.launch(
+                [PTR(w13.data_ptr()), U32(packs), U32(stride), U32(span)],
+                self.assets.prefetch_grid,
+                threads=128,
+            )
+            deep_ep.EventOverlap(event).current_stream_wait()
+
+    def combine(self, b, output):
+        rows = output.size(0)
+        capacity = self.world_size * rows
+        ptr = lambda tensor: PTR(tensor.data_ptr())
+        args = [ptr(b["c2"]), ptr(b["weights"]), ptr(b["live"])]
+        dst = [ptr(b["psum"][-1:]), ptr(b["partial"])]
+        if self.assets.bf16:
+            # Bound idle CTAs at typical fan-out. Grid-stride rows cover any skew.
+            self.partial.launch(
+                [*args, U32(self.rank * self.local_experts), *dst, U32(capacity)],
+                rows * 6,
+                threads=128,
+                grid_y=5,
+            )
+            return self.runtime.combine(b["partial"], output, True, 0)
+        self.partial.launch(
+            [*args, ptr(self.expert_map), *dst, PTR(0), U32(capacity)],
+            capacity,
+            threads=128,
+            grid_y=self.assets.partial_grid_y.get(rows, 10),
+        )
+        return self.runtime.combine(b["partial"], output, True, 40)
 
     def destroy(self):
         if self.destroyed:
@@ -631,19 +737,7 @@ class HummingMegaMoEHelper:
             scales.is_contiguous()
             and data.device == scales.device == hidden_states.device
         )
-        s.runtime.dispatch(
-            data,
-            scales,
-            ids.to(torch.int32).contiguous(),
-            weights,
-            b["recv"],
-            b["scales"],
-            b["ids"],
-            b["weights"],
-            s.local_experts,
-            False,
-            b["psum"],
-        )
+        s.dispatch(b, data, scales, ids.to(torch.int32).contiguous(), weights, w1)
         ptr = lambda tensor: PTR(tensor.data_ptr())
         layout = (b["sorted"], b["experts"], b["padded"])
         s.layout.launch(
@@ -678,7 +772,8 @@ class HummingMegaMoEHelper:
                 U32(6),
                 ctypes.c_bool(False),
             ],
-            220,
+            s.assets.gemm_grid,
+            threads=s.assets.gemm_threads,
         )
         s.w2.launch(
             [
@@ -699,24 +794,10 @@ class HummingMegaMoEHelper:
                 U32(1),
                 ctypes.c_bool(False),
             ],
-            220,
+            s.assets.gemm_grid,
+            threads=s.assets.gemm_threads,
         )
-        s.partial.launch(
-            [
-                ptr(b["c2"]),
-                ptr(b["weights"]),
-                ptr(b["live"]),
-                ptr(s.expert_map),
-                ptr(b["psum"][-1:]),
-                ptr(b["partial"]),
-                PTR(0),
-                U32(receive_rows),
-            ],
-            receive_rows,
-            threads=128,
-            grid_y=s.assets.partial_grid_y.get(scope.rows, 10),
-        )
-        event = s.runtime.combine(b["partial"], output, True, 40)
+        event = s.combine(b, output)
         # Match modular_finalize's shared-expert order and device-side join.
         shared_callback()
         import deep_ep
@@ -840,6 +921,7 @@ def initialize_target(manager, model):
                 session.reserve()
             report["assets"] = assets.pins
             report["abi"] = {
+                "bf16_combine": assets.bf16,
                 "torch": str(torch.__version__),
                 "cuda": torch.version.cuda,
                 "sm": torch.cuda.get_device_capability(),
@@ -894,7 +976,7 @@ def initialize_target(manager, model):
 
 
 def configure_graph(graph, scope):
-    """Set/read back each actual W13 node's weight window before instantiate."""
+    """Validate the GEMM nodes and configure the retained INT8 weight window."""
     import cuda.bindings.driver as d
 
     expected = Counter(
@@ -908,6 +990,7 @@ def configure_graph(graph, scope):
     policy = d.CUkernelNodeAttrID.CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW
     w13_functions = {function for function, _ in expected}
     w2_functions = set(scope.w2_calls)
+    assets = scope.session.assets
 
     def walk(raw):
         _, count = _ok(d.cuGraphGetNodes(raw))
@@ -928,6 +1011,13 @@ def configure_graph(graph, scope):
                     weight = ctypes.cast(argptrs[1], ctypes.POINTER(PTR))[0]
                     key = (function, weight)
                     assert key in expected
+                    assert params.gridDimX == assets.gemm_grid
+                    assert params.blockDimX == assets.gemm_threads
+                    actual[key] += 1
+                    if assets.bf16:
+                        (readback,) = _ok(d.cuGraphKernelNodeGetAttribute(node, policy))
+                        assert readback.accessPolicyWindow.num_bytes == 0
+                        continue
                     value = d.CUkernelNodeAttrValue()
                     value.accessPolicyWindow.base_ptr = weight
                     value.accessPolicyWindow.num_bytes = 60 << 20
@@ -949,14 +1039,13 @@ def configure_graph(graph, scope):
                         and window.hitProp == value.accessPolicyWindow.hitProp
                     )
                     assert window.missProp == value.accessPolicyWindow.missProp
-                    assert params.gridDimX == 220 and params.blockDimX == 256
-                    actual[key] += 1
                 else:
                     (readback,) = _ok(d.cuGraphKernelNodeGetAttribute(node, policy))
                     assert readback.accessPolicyWindow.num_bytes == 0
                     if function in w2_functions:
                         assert params.kernelParams and int(params.kernelParams)
-                        assert params.gridDimX == 220 and params.blockDimX == 256
+                        assert params.gridDimX == assets.gemm_grid
+                        assert params.blockDimX == assets.gemm_threads
                         actual_w2[function] += 1
 
     walk(d.CUgraph(graph.raw_cuda_graph()))
@@ -964,9 +1053,10 @@ def configure_graph(graph, scope):
     assert actual_w2 == expected_w2
     graph.instantiate()
     logger.info(
-        "humming-mega-moe graph ready: rows=%d W13=%d W2=%d weights=%d prefix=60MiB",
+        "humming-mega-moe graph ready: rows=%d W13=%d W2=%d weights=%d prefix=%dMiB",
         scope.rows,
         sum(actual.values()),
         sum(actual_w2.values()),
         len(actual),
+        0 if assets.bf16 else 60,
     )

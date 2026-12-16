@@ -445,6 +445,23 @@ export TK300_HUMMING_MEGA_MOE_MAX_SOURCE_ROWS=96
 # FULL_DECODE_ONLY, DEP32, and EPLB num_redundant_experts=32.
 ```
 
+For the DEP32 13-slot configuration, choose the combine precision when
+building the assets. The default bundle retains INT8 transport. To return
+BF16 partial sums, build a separate bundle with
+`build.py --combine-dtype bf16 --output "$TK300_HUMMING_MEGA_MOE_ASSETS"`.
+Use an empty output directory and deploy the same bundle on all ranks before
+restarting Decode. Check for `combine=BF16` in each native0 startup log.
+To switch back, select the original INT8 bundle and restart.
+
+Both modes accumulate the local experts' weighted outputs in FP32 and round
+to BF16. The BF16 bundle skips the subsequent INT8 quantization and sends
+10,240 bytes per token and destination owner, compared with 5,280 bytes
+including scales for INT8. This can increase communication time. The shared
+expert still runs concurrently with the asynchronous combine.
+The BF16 build also uses narrower full-K W13 and W2 tiles, parallel receive
+blocks and a parallel reduction over the output columns.
+Changing the reduction order can cause small numerical differences.
+
 The historical `TK300_R35_MEGAMOE`, `TK300_R35_ASSETS` and
 `TK300_R35_MAX_SOURCE_ROWS` settings remain accepted as aliases. Each canonical
 setting takes precedence over its alias, including an explicit disable with `0`.
@@ -458,8 +475,11 @@ native extension does not replace stock DeepEP.
 Pure decode receives a separate graph descriptor. DP synchronization checks
 that no participating rank has prefill before selecting it. Prefill, mixed
 batches, draft execution and unsupported graph sizes retain their original
-paths. During capture, all 40 W13/W2 nodes are checked, and only W13 receives
-the retained 60 MiB persisting-L2 weight window. Look for
+paths. During capture, the runner checks the W13 and W2 nodes in all 40 layers.
+The INT8 bundle sets a 60 MiB persisting-L2 weight window for W13.
+The BF16 bundle uses the default cache policy for both kernels. New BF16
+builds prefetch part of W13 during dispatch for graphs with at least eight
+rows. Prefetching does not change the weights or the routed inputs. Look for
 `humming-mega-moe target admitted` and `humming-mega-moe target replay` to confirm
 activation. Set `TK300_HUMMING_MEGA_MOE=0` and restart to disable it.
 

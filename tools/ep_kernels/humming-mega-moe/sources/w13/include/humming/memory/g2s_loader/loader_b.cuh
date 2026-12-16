@@ -175,7 +175,7 @@ public:
       for (unsigned i = 0; i < CEIL_DIV(kNumInt4s, kNumLoadThreads); ++i) {
         const unsigned idx = i * kNumLoadThreads + ctx.load_thread_id();
         const unsigned row = idx / kSmemStride, col = idx % kSmemStride;
-        const unsigned mapped = col < kSmemStride / 2 ? col : col + kSmemStride * 17 / 2;
+        const unsigned mapped = col < kSmemStride / 2 ? col : col + (kGmemStride - kSmemStride) / 2;
         if (idx < kNumInt4s)
           legacy_load<kUseCpAsync, int4, 0, kEvictWeightsFirst>(
               gmem_ptr + row * kGmemStride + mapped, smem_ptr + idx);
