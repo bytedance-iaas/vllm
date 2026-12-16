@@ -1134,6 +1134,8 @@ class MooncakeConnectorScheduler:
 
     def on_new_request(self, request: "Request") -> None:
         params = request.kv_transfer_params
+        if params and params.get("do_remote_decode") and params.get("transfer_id"):
+            self._reqs_need_send[request.request_id] = (request, [])
         if (
             params is not None
             and params.get("do_remote_decode")
@@ -1736,7 +1738,7 @@ class MooncakeConnectorWorker:
             # Skip transfers not prefilled yet or already freed; a renewal
             # must not recreate them.
             send_meta = self.reqs_need_send.get(transfer_id)
-            if send_meta is not None:
+            if send_meta is not None and send_meta.p_req_id:
                 send_meta.expire_time = max(send_meta.expire_time, new_expire_time)
         return MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)
 
@@ -1856,6 +1858,9 @@ class MooncakeConnectorWorker:
                     transfer_id=transfer_id,
                     local_block_ids=[],
                     ready=asyncio.Event(),
+                    expire_time=(
+                        time.perf_counter() + envs.VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT
+                    ),
                 )
             send_meta = self.reqs_need_send[transfer_id]
             pending_reqs[d_req_id] = send_meta
@@ -1881,46 +1886,64 @@ class MooncakeConnectorWorker:
             await send_meta.ready.wait()
             return d_req_id, send_meta
 
-        wait_tasks = [
-            asyncio.create_task(wait_and_ret(d_req_id, send_meta))
+        wait_tasks = {
+            d_req_id: asyncio.create_task(wait_and_ret(d_req_id, send_meta))
             for d_req_id, send_meta in pending_reqs.items()
-        ]
+        }
+        wait_deadline = time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
 
         while wait_tasks:
-            done, pending = await asyncio.wait(
-                wait_tasks,
-                timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+            min_expiry = min(
+                send_meta.expire_time for send_meta in pending_reqs.values()
+            )
+            wait_timeout = max(0, min(wait_deadline, min_expiry) - time.perf_counter())
+            done, _ = await asyncio.wait(
+                wait_tasks.values(),
+                timeout=wait_timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
 
             if not done:
-                # Timeout, abort all pending requests.
-                for task in wait_tasks:
-                    task.cancel()
-                logger.warning(
-                    "Timeout waiting for P side ready: %s", list(pending_reqs)
-                )
+                now = time.perf_counter()
+                expired = [
+                    req_id
+                    for req_id, send_meta in pending_reqs.items()
+                    if min(wait_deadline, send_meta.expire_time) <= now
+                ]
+                if not expired:
+                    continue
+                for req_id in expired:
+                    wait_tasks.pop(req_id).cancel()
+                    send_meta = pending_reqs.pop(req_id)
+                    if (
+                        not send_meta.p_req_id
+                        and self.reqs_need_send.get(send_meta.transfer_id) is send_meta
+                    ):
+                        self.reqs_need_send.pop(send_meta.transfer_id)
+                logger.warning("Timeout waiting for P side ready: %s", expired)
                 response = MooncakeXferResponse(
-                    status=MooncakeXferResponseStatus.FINISH,
-                    err_reqs=list(pending_reqs),
+                    status=MooncakeXferResponseStatus.CONTINUE
+                    if wait_tasks
+                    else MooncakeXferResponseStatus.FINISH,
+                    err_reqs=expired,
                     err_msg="Timeout waiting for P side ready.",
                     layout_id=meta.layout_id,
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
-                break
+                continue
 
-            wait_tasks = list(pending)
             response_status = (
                 MooncakeXferResponseStatus.CONTINUE
-                if wait_tasks
+                if len(done) < len(wait_tasks)
                 else MooncakeXferResponseStatus.FINISH
             )
             ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
             for task in done:
                 d_req_id, send_meta = task.result()
+                wait_tasks.pop(d_req_id)
                 del pending_reqs[d_req_id]
                 # Do we still in reqs_need_send (not expired)?
-                if send_meta.transfer_id in self.reqs_need_send:
+                if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
                     # Mark it sending to avoid expiration.
                     send_meta.sending += 1
                     if not send_meta.need_send:
@@ -1998,6 +2021,9 @@ class MooncakeConnectorWorker:
                 layout_id=meta.layout_id,
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
+            wait_deadline = (
+                time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+            )
 
     def resolve_need_send(
         self,
@@ -2565,11 +2591,9 @@ class MooncakeConnectorWorker:
         # Scan every entry: renewals move deadlines, so the map is not in
         # expiry order.
         for transfer_id, send_meta in self.reqs_need_send.items():
-            if (
-                send_meta.p_req_id
-                and send_meta.expire_time < now
-                and send_meta.sending == 0
-            ):
+            if send_meta.sending != 0:
+                continue
+            if send_meta.p_req_id and send_meta.expire_time < now:
                 if self._kv_lease_duration is None:
                     logger.warning(
                         "Request %s timed out after %d seconds without "
@@ -2585,6 +2609,9 @@ class MooncakeConnectorWorker:
                     )
                 self.xfer_stats.record_kv_expired_req()
                 finished_sending_reqs.add(send_meta.p_req_id)
+                expired_transfer_id.append(transfer_id)
+            elif not send_meta.p_req_id and send_meta.expire_time < now:
+                logger.warning("Ownerless transfer %s expired.", transfer_id)
                 expired_transfer_id.append(transfer_id)
 
         for transfer_id in expired_transfer_id:
@@ -3031,9 +3058,13 @@ class MooncakeConnectorWorker:
                         local_block_ids=[],
                         ready=asyncio.Event(),
                     )
+                elif not self.reqs_need_send[transfer_id].p_req_id:
+                    send_meta = self.reqs_need_send[transfer_id]
+                    send_meta.p_req_id = p_req_id
+                    send_meta.expire_time = float("inf")
         for transfer_id in metadata.reqs_not_processed:
-            send_meta = self.reqs_need_send.pop(transfer_id)
-            if send_meta:
+            send_meta = self.reqs_need_send.pop(transfer_id, None)
+            if send_meta is not None:
                 assert not send_meta.ready.is_set()
 
     async def _send_lease_heartbeats(

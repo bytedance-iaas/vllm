@@ -64,6 +64,7 @@ cache), see [ECMooncakeConnector Usage Guide](mooncake_ec_connector_usage.md).
     - Symptom when left unset on such a host: `Failed to register memory <addr>: Bad address [14]` from `rdma_context.cpp`, and KV transfers fail
 
 - `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`: Timeout (in seconds) for automatically releasing the prefiller’s KV cache for a particular request. (Optional)
+- `VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT`: Lifetime in seconds of a decoder-first transfer placeholder not yet claimed by a producer request. Defaults to 60. Producer admission claims the placeholder; claimed-transfer expiry keeps the existing `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (default 480) or configured KV lease. Heartbeats do not renew ownerless placeholders.
     - Default: 480
     - If a request is aborted and the decoder has not yet notified the prefiller, the prefill instance will release its KV-cache blocks after this timeout to avoid holding them indefinitely.
     - When `kv_lease_duration` is set, the lease decides when those blocks are released instead. This timeout still bounds how long a pull waits for a prefill that has not finished.
