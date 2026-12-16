@@ -65,6 +65,14 @@ cache), see [ECMooncakeConnector Usage Guide](mooncake_ec_connector_usage.md).
 
 - `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`: Timeout (in seconds) for automatically releasing the prefiller’s KV cache for a particular request. (Optional)
 - `VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT`: Lifetime in seconds of a decoder-first transfer placeholder not yet claimed by a producer request. Defaults to 60. Producer admission claims the placeholder; claimed-transfer expiry keeps the existing `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (default 480) or configured KV lease. Heartbeats do not renew ownerless placeholders.
+
+Direct Mooncake readiness waiters run independently of the bounded native
+transfer slots. `kv_connector_extra_config.max_pending_transfers` caps pending
+metadata batches (default 1024; must be positive). Cancelled or replaced
+placeholders wake their waiters with terminal errors. Empty completed sends do
+not notify an already freed scheduler request. Submitted native RDMA retains
+its KV lifetime and transfer slot until terminal, including repeated task
+cancellation. Existing KV layout caching, lease renewal and TP/PP checks apply.
     - Default: 480
     - If a request is aborted and the decoder has not yet notified the prefiller, the prefill instance will release its KV-cache blocks after this timeout to avoid holding them indefinitely.
     - When `kv_lease_duration` is set, the lease decides when those blocks are released instead. This timeout still bounds how long a pull waits for a prefill that has not finished.
