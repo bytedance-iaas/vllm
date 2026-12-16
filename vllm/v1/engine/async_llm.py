@@ -902,6 +902,12 @@ class AsyncLLM(EngineClient):
                     # VLLM_V1_OUTPUT_PROC_CHUNK_SIZE, so that we don't block the
                     # event loop for too long.
                     engine_core_outputs = outputs.outputs
+                    # Freeze identities for the entire buffered batch before
+                    # detokenization can yield to abort/replacement/EOF tasks.
+                    request_states_snapshot = [
+                        output_processor.request_states.get(output.request_id)
+                        for output in engine_core_outputs
+                    ]
                     for start in range(0, num_outputs, chunk_size):
                         end = start + chunk_size
                         outputs_slice = engine_core_outputs[start:end]
@@ -916,11 +922,17 @@ class AsyncLLM(EngineClient):
                             renderer.queue_mm_cache_invalidations(missing_hashes)
 
                         # 2) Process EngineCoreOutputs.
-                        processed_outputs = output_processor.process_outputs(
-                            outputs_slice,
-                            outputs.timestamp,
-                            iteration_stats,
-                            weight_version=outputs.weight_version,
+                        processed_outputs = (
+                            await output_processor.process_outputs_async(
+                                outputs_slice,
+                                outputs.timestamp,
+                                iteration_stats,
+                                weight_version=outputs.weight_version,
+                                executor=renderer._executor,
+                                request_states_snapshot=request_states_snapshot[
+                                    start:end
+                                ],
+                            )
                         )
                         # NOTE: RequestOutputs are pushed to their queues.
                         assert not processed_outputs.request_outputs

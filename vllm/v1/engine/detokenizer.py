@@ -8,6 +8,7 @@ import tokenizers.decoders
 from tokenizers import Tokenizer
 from transformers import TokenizersBackend
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.detokenizer_utils import (
@@ -78,6 +79,16 @@ class IncrementalDetokenizer:
     def update(self, new_token_ids: list[int], stop_terminated: bool) -> str | None:
         self.token_ids.extend(new_token_ids)
         return None
+
+    def needs_async_update(
+        self, new_token_ids: list[int], stop_terminated: bool
+    ) -> bool:
+        return False
+
+    def update_async(
+        self, new_token_ids: list[int], stop_terminated: bool
+    ) -> str | None:
+        return self.update(new_token_ids, stop_terminated)
 
     def get_next_output_text(self, finished: bool, delta: bool) -> str:
         return ""
@@ -233,6 +244,17 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
             request.prompt_token_ids,
             self.skip_special_tokens,
         )
+        async_min_prompt_tokens = envs.VLLM_V1_DETOKENIZER_ASYNC_MIN_PROMPT_TOKENS
+        self._async_prefill_eligible = (
+            envs.VLLM_USE_FASTOKENS
+            and async_min_prompt_tokens >= 0
+            and len(prompt_suffix or ()) >= async_min_prompt_tokens
+        )
+        # Native streams do not expose a portable pending-prefix flag.
+        self._stream_prompt_ids = (
+            tuple(prompt_suffix or ()) if self._async_prefill_eligible else ()
+        )
+        self._prefill_pending = True
         self.stream = tokenizers.decoders.DecodeStream(
             ids=prompt_suffix,
             skip_special_tokens=self.skip_special_tokens,
@@ -271,7 +293,33 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
                 token = special_token
             self.last_special = is_special
 
+        if token:
+            self._prefill_pending = False
         return token or ""
+
+    def needs_async_update(
+        self, new_token_ids: list[int], stop_terminated: bool
+    ) -> bool:
+        num_tokens = len(new_token_ids)
+        if stop_terminated and not self.include_stop_str_in_output:
+            num_tokens -= 1
+        return self._async_prefill_eligible and num_tokens > 0 and self._prefill_pending
+
+    def update_async(
+        self, new_token_ids: list[int], stop_terminated: bool
+    ) -> str | None:
+        # Fastokens releases the GIL but does not expose a stream copy hook.
+        # Before any text is emitted, re-prime an independent worker stream
+        # and replay non-emitting tokens in order. Appending skipped specials
+        # to the prompt would change the backend's prefix bookkeeping.
+        assert self._prefill_pending and not self.output_text
+        self.stream = tokenizers.decoders.DecodeStream(
+            ids=list(self._stream_prompt_ids),
+            skip_special_tokens=self.skip_special_tokens,
+        )
+        for token_id in self.token_ids:
+            assert not self._protected_step(token_id)
+        return self.update(new_token_ids, stop_terminated)
 
     def _protected_step(self, next_token_id: int) -> str | None:
         try:

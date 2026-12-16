@@ -14,3 +14,21 @@ Short prompts retain their complete context. Other decoder types, unsafe or
 empty decoded suffixes, and decoder errors also retain the complete prompt.
 Special-token handling and the generated text follow the existing DecodeStream
 behavior. This optimization requires no additional setting.
+
+## Asynchronous long-prefix detokenization
+
+With `VLLM_USE_FASTOKENS=1`, AsyncLLM runs the first text-emitting update on the
+renderer executor when the detokenizer retains at least 4096 prompt tokens.
+The GIL-releasing fastokens backend lets the event loop continue
+handling cancellation and new requests while that update runs. Outputs retain
+their order, weight-version offsets, stop checks and token/logprob trimming.
+An aborted or replaced request cannot publish the worker's result. The entire
+buffered batch retains its original request identities, and EOF cannot erase
+the cleanup required for a terminated streaming session. Worker streams are
+independent; skipped special tokens keep the long-prefix path eligible.
+
+`VLLM_V1_DETOKENIZER_ASYNC_MIN_PROMPT_TOKENS` controls the retained-prefix
+threshold. Set it to `0` to offload every eligible first update, or a negative
+value to disable offload. Bounded ByteLevel prefixes normally use the inline
+path. Native tokenizers, pooling outputs and request-rejection errors use their
+existing paths.
