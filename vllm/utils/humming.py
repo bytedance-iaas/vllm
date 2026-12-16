@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from humming.forward import humming_forward as humming_forward
     from humming.forward import may_process_input as may_process_input
     from humming.forward import may_quant_input as may_quant_input
+    from humming.kernel.humming import HummingKernel as HummingKernel
+    from humming.layer import HummingLayer as HummingLayer
     from humming.ops import process_input as process_input
     from humming.schema import AWQWeightSchema as AWQWeightSchema
     from humming.schema import BaseInputSchema as BaseInputSchema
@@ -65,6 +67,8 @@ _EXPORTS: dict[str, str] = {
     "DataType": "humming.dtypes:DataType",
     "GemmType": "humming.config:GemmType",
     "LayerConfig": "humming.config:LayerConfig",
+    "HummingKernel": "humming.kernel.humming:HummingKernel",
+    "HummingLayer": "humming.layer:HummingLayer",
     "WeightScaleType": "humming.config:WeightScaleType",
     "WeightScale2Type": "humming.config:WeightScale2Type",
     "InputQuantizationMode": "humming.config:InputQuantizationMode",

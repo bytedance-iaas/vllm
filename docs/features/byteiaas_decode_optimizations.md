@@ -106,6 +106,25 @@ prepared buffer covering the DP-wide padded count in local sequence-parallel
 rows; eager batches use CPU DP metadata and FULL graphs use their uniform
 padded shape. No capacity allocation occurs in a captured forward.
 
+## Selected H20 Humming dense projections
+
+Set `VLLM_DSV41_DECODE_HUMMING_DENSE=1` to enable ordered Humming dense
+execution for selected DSv4.1 projections. The path requires H20 (excluding
+H200), TP1, no bias, BF16 activations, contiguous MXFP8 weights and finite
+group32 scales shared across each group of 32 output channels.
+
+Target rows are 96/104/108/112; draft rows are 80/88/90/96. Selected target
+attention and shared-expert projections also accept 64/256/384 replay rows.
+Eligibility uses the exact model prefix and input shape; it does not inspect
+Prefill metadata. All other inputs retain the selected upstream linear kernel.
+Humming runs inside the normal linear/format dispatch, preserving adapters.
+
+Weights are transformed and every selected native variant is prepared before
+graph capture. Reload copies into the existing helper buffers. Humming 0.1.19
+retains native ordered Stream-K and projection-specific tuning but exposes no
+legacy three-slice cap; the migrated path does not claim identical slice counts
+or revalidated historical performance. The setting defaults to disabled.
+
 ## DSA candidate masking by live context
 
 Candidate flags clear only each row's live block range and its packed-column
