@@ -144,7 +144,8 @@ if(DEEPGEMM_ARCHS)
     COMPONENT _deep_gemm_C
     FILES_MATCHING
       PATTERN "_C.py"
-      PATTERN "_C_extension*.so")
+      PATTERN "_C_extension*.so"
+      PATTERN "native-manifest.json")
 
   #
   # Vendor DeepGEMM Python package files

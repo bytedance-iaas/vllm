@@ -389,6 +389,16 @@ COPY csrc csrc/
 COPY vllm/envs.py vllm/envs.py
 COPY vllm/__init__.py vllm/__init__.py
 
+# Reconstruct the same immutable native source for both csrc build branches.
+ARG BYTEIAAS_DECODE_NATIVE=0
+COPY docker/byteiaas/native/deepgemm docker/byteiaas/native/deepgemm/
+COPY tools/byteiaas/prepare_native_source.py tools/byteiaas/prepare_native_source.py
+RUN if [ "${BYTEIAAS_DECODE_NATIVE}" = "1" ]; then \
+        python3 tools/byteiaas/prepare_native_source.py \
+            --config docker/byteiaas/native/deepgemm/source-lock.json \
+            --source /opt/byteiaas-deepgemm; \
+    fi
+
 # max jobs used by Ninja to build extensions
 ARG max_jobs=2
 ENV MAX_JOBS=${max_jobs}
@@ -435,6 +445,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         && export VLLM_MAIN_CUDA_VERSION="${VLLM_MAIN_CUDA_VERSION}" \
         && export VLLM_DOCKER_BUILD_CONTEXT=1 \
         && export DEEPGEMM_PYTHON_INTERPRETERS=$(cat /tmp/dg_pythons.txt) \
+        && if [ "${BYTEIAAS_DECODE_NATIVE}" = "1" ]; then export DEEPGEMM_SRC_DIR=/opt/byteiaas-deepgemm; fi \
         && sccache --show-stats \
         && python3 setup.py bdist_wheel --dist-dir=dist --py-limited-api=cp38 \
         && sccache --show-stats; \
@@ -453,6 +464,7 @@ RUN --mount=type=cache,target=/root/.cache/ccache \
         export VLLM_PRECOMPILED_WHEEL_COMMIT="${VLLM_MERGE_BASE_COMMIT}" && \
         export VLLM_DOCKER_BUILD_CONTEXT=1 && \
         export DEEPGEMM_PYTHON_INTERPRETERS=$(cat /tmp/dg_pythons.txt) && \
+        if [ "${BYTEIAAS_DECODE_NATIVE}" = "1" ]; then export DEEPGEMM_SRC_DIR=/opt/byteiaas-deepgemm; fi && \
         python3 setup.py bdist_wheel --dist-dir=dist --py-limited-api=cp38; \
     fi
 

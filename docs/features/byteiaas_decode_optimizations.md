@@ -68,6 +68,21 @@ compression ratio. The source refreshes its entries on each forward, including
 graph warmups that reuse metadata. The setting defaults to `0`; other values
 are rejected. Prefill and the upstream PCP metadata paths remain unchanged.
 
+## Native Decode dependencies
+
+Build the Docker image with `--build-arg BYTEIAAS_DECODE_NATIVE=1` to enable
+the release-pinned SM90 DeepGEMM source. Both csrc build branches use the same
+reconstructed commit through `DEEPGEMM_SRC_DIR`. The source lock checks the
+patch digest, final commit/tree and CUTLASS/DeepJIT gitlinks. The vendored
+`native-manifest.json` records the build's Torch/CUDA/C++ ABI and binary hashes;
+the package version remains independent of Git identity. Release builds keep
+Torch 2.14 and Humming 0.1.19. The default build keeps the upstream native pin.
+
+For a local native build, run `tools/byteiaas/prepare_native_source.py` with
+the checked-in source lock and a new source directory, then export that
+directory as `DEEPGEMM_SRC_DIR`. External-first DeepGEMM import remains in
+effect; the SM90 runtime checks the capabilities of the selected module.
+
 ## DSA candidate masking by live context
 
 Candidate flags clear only each row's live block range and its packed-column
