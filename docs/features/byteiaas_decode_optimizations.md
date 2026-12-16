@@ -49,3 +49,13 @@ trailing scheduled context rows. This avoids computing KV for rows the draft
 cannot read. Mixed or non-windowed draft attention retains all context rows.
 Trimmed batches store context eagerly and suppress duplicate graph KV writes;
 ordinary Decode keeps the existing FULL graph path.
+
+## Adaptive verification after DP synchronization
+
+Set `VLLM_ADAPTIVE_VERIFICATION_POST_DP_REFILL=1` to refill omitted, already
+scheduled draft tokens inside the FULL graph selected after DP synchronization.
+The path checks the graph's request, query and token capacities and the
+sampler's logits capacity. It skips batches with any prefill rank, eager or
+non-FULL execution, PCP, multiple microbatches or changed local token counts.
+The setting defaults to disabled and does not introduce a batch-specific
+target-row calibration.
