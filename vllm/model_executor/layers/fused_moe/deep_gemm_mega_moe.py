@@ -29,6 +29,7 @@ from vllm.model_executor.layers.fused_moe.prepare_megamoe import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    kFp8Dynamic128Sym,
     kMxfp8Dynamic,
     kNvfp4DynamicToken,
 )
@@ -157,6 +158,15 @@ MEGA_MOE_MXFP8 = MegaMoEWeightFormat(
     hidden_quant=kMxfp8Dynamic,
     activations=frozenset({"swiglu", "situ"}),
 )
+MEGA_MOE_SM90_MXFP4 = MegaMoEWeightFormat(
+    name="sm90_mxfp4",
+    mma_type="fp8xfp4",
+    kernel="fp8_fp4_mega_moe",
+    routed=_MXFP4_WEIGHT,
+    shared=(),
+    hidden_quant=kFp8Dynamic128Sym,
+    activations=frozenset({"swiglu", "situ"}),
+)
 MEGA_MOE_NVFP4 = MegaMoEWeightFormat(
     name="nvfp4",
     mma_type="nvfp4",
@@ -177,12 +187,21 @@ MEGA_MOE_BF16 = MegaMoEWeightFormat(
 )
 MEGA_MOE_WEIGHT_FORMATS = {
     fmt.name: fmt
-    for fmt in (MEGA_MOE_MXFP4, MEGA_MOE_MXFP8, MEGA_MOE_NVFP4, MEGA_MOE_BF16)
+    for fmt in (
+        MEGA_MOE_MXFP4,
+        MEGA_MOE_MXFP8,
+        MEGA_MOE_NVFP4,
+        MEGA_MOE_BF16,
+        MEGA_MOE_SM90_MXFP4,
+    )
 }
 
 
 def check_deep_gemm_mega_moe_supported(
-    device: torch.device, hidden_size: int, intermediate_size: int
+    device: torch.device,
+    hidden_size: int,
+    intermediate_size: int,
+    weight_format: MegaMoEWeightFormat = MEGA_MOE_MXFP4,
 ) -> None:
     """Raise unless DeepGEMM MegaMoE can run on ``device`` with these shapes.
 
@@ -191,15 +210,44 @@ def check_deep_gemm_mega_moe_supported(
         ValueError: If the shapes are unsupported.
 
     """
+    sm90 = weight_format == MEGA_MOE_SM90_MXFP4
+    capability = 90 if sm90 else 100
     if not current_platform.is_device_capability_family(
-        100, device_id=device.index or 0
+        capability, device_id=device.index or 0
     ):
-        raise NotImplementedError("DeepGEMM MegaMoE requires SM100 GPUs.")
-    if hidden_size % 128 != 0 or intermediate_size % 128 != 0:
+        raise NotImplementedError(
+            f"DeepGEMM {weight_format.name} requires SM{capability}."
+        )
+    if (
+        hidden_size <= 0
+        or intermediate_size <= 0
+        or hidden_size % 128 != 0
+        or intermediate_size % 128 != 0
+    ):
         raise ValueError(
             "DeepGEMM MegaMoE requires hidden and intermediate sizes "
-            "to be multiples of 128."
+            "to be positive multiples of 128."
         )
+    if sm90:
+        from vllm.utils.deep_gemm import _import_deep_gemm
+
+        if intermediate_size > 4096:
+            raise ValueError("SM90 MegaMoE requires intermediate_size <= 4096.")
+        deep_gemm = _import_deep_gemm()
+        required = (
+            "get_symm_buffer_for_mega_moe",
+            "transform_weights_for_mega_moe_sm90_fp4",
+            "pack_weights_for_mega_moe_sm90_fp4_shard",
+            "fp8_fp4_mega_moe",
+        )
+        missing = [
+            name for name in required if not callable(getattr(deep_gemm, name, None))
+        ]
+        if missing:
+            raise NotImplementedError(
+                f"Selected DeepGEMM is missing SM90 MegaMoE APIs: {missing}. "
+                "Build the release-compatible ByteIAAS native source."
+            )
 
 
 def _linear_weight_scale(linear: nn.Module) -> torch.Tensor | None:
@@ -288,7 +336,9 @@ class DeepGemmMegaMoEExperts(nn.Module):
             device = torch.device(
                 current_platform.device_type, torch.accelerator.current_device_index()
             )
-        check_deep_gemm_mega_moe_supported(device, hidden_size, intermediate_size)
+        check_deep_gemm_mega_moe_supported(
+            device, hidden_size, intermediate_size, weight_format
+        )
 
         self.prefix = prefix
         self.capture_fn: Callable[[torch.Tensor], None] | None = None
@@ -340,11 +390,15 @@ class DeepGemmMegaMoEExperts(nn.Module):
     def has_fused_shared_experts(self) -> bool:
         return self.num_shared_experts > 0
 
+    @property
+    def is_sm90(self) -> bool:
+        return self.weight_format == MEGA_MOE_SM90_MXFP4
+
     def _fusable_shared_experts(
         self, shared_experts: nn.Module | None
     ) -> tuple[int, MegaMoEWeightSpec | None]:
         """How many shared experts the launch fuses, and in which precision."""
-        if shared_experts is None:
+        if shared_experts is None or self.is_sm90:
             return 0, None
         gate_up, down = shared_experts.gate_up_proj, shared_experts.down_proj
         hidden, inter = self.hidden_size, self.intermediate_size
@@ -449,8 +503,12 @@ class DeepGemmMegaMoEExperts(nn.Module):
         if spec.scale_group_k is not None:
             # Block scales, MN-major, four per int32 along K.
             scale_k = k // (4 * spec.scale_group_k)
-            scale = torch.zeros(*outer, scale_k, n, dtype=torch.int32)
-            register(f"{name}_weight_scale", scale.transpose(-1, -2))
+            if self.is_sm90:
+                scale = torch.zeros(*outer, n, scale_k, dtype=torch.int32)
+            else:
+                scale = torch.zeros(*outer, scale_k, n, dtype=torch.int32)
+                scale = scale.transpose(-1, -2)
+            register(f"{name}_weight_scale", scale)
 
     def _kernel_weights(
         self, name: str
@@ -571,7 +629,14 @@ class DeepGemmMegaMoEExperts(nn.Module):
                     f"MegaMoE {shard_id} weight shape {tuple(src.shape)} does not "
                     f"match the kernel shard ({rows}, {dst.shape[1]})"
                 )
-        dst, src = self._kernel_layout_shard(dst, src, shard_id, is_scale)
+        if self.is_sm90:
+            if not is_scale:
+                from vllm.utils.deep_gemm import _import_deep_gemm
+
+                src = _import_deep_gemm().pack_weights_for_mega_moe_sm90_fp4_shard(src)
+            dst, src = self._sm90_kernel_layout_shard(dst, src, shard_id)
+        else:
+            dst, src = self._kernel_layout_shard(dst, src, shard_id, is_scale)
         dst.copy_(src)
 
     @staticmethod
@@ -607,6 +672,16 @@ class DeepGemmMegaMoEExperts(nn.Module):
         # Interleave + UTCCP: 64b + 16j + 8q + m -> 128b + 64q + 32half + 4m + j.
         dst = dst.view(-1, 2, 2, 8, 4, k)[:, :, half].permute(0, 3, 1, 2, 4)
         return dst, src.reshape(-1, 4, 2, 8, k)
+
+    @staticmethod
+    def _sm90_kernel_layout_shard(
+        dst: torch.Tensor, src: torch.Tensor, shard_id: str
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if shard_id == "w2":
+            return dst, src
+        half = 0 if shard_id == "w1" else 1
+        k = src.shape[-1]
+        return dst.view(-1, 2, 8, k)[:, half], src.reshape(-1, 8, k)
 
     def get_symm_buffer(self):
         from vllm.utils.deep_gemm import _import_deep_gemm
@@ -778,6 +853,11 @@ class DeepGemmMegaMoEExperts(nn.Module):
         deep_gemm = _import_deep_gemm()
         fmt = self.weight_format
         symm_buffer = self.get_symm_buffer()
+        if self.is_sm90 and (
+            symm_buffer.x_sf.dtype != torch.float32
+            or symm_buffer.x_sf.shape[1] != self.hidden_size // 128
+        ):
+            raise ValueError("SM90 MegaMoE requires FP32 group128 activation scales.")
         shared_x_sf = None
         shared_block_m = None
         if self.shared_spec is not None and self.shared_spec.scale_group_k:

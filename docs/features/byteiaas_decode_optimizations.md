@@ -83,6 +83,21 @@ the checked-in source lock and a new source directory, then export that
 directory as `DEEPGEMM_SRC_DIR`. External-first DeepGEMM import remains in
 effect; the SM90 runtime checks the capabilities of the selected module.
 
+## SM90 MegaMoE experts
+
+On Hopper, `--moe-backend deep_gemm_mega_moe` runs DSv4.1-Flash routed FP4
+experts with FP8 group128 activations and FP32 scales. It requires expert
+parallelism, positive hidden and intermediate dimensions divisible by 128,
+intermediate size at most 4096, and the ByteIAAS native APIs on the selected
+DeepGEMM module. Other MegaMoE weight formats retain their SM100 checks.
+
+Checkpoint shards load directly into contiguous GS32 packed scales and
+eight-row gate/up interleaving. `DG_SM90_FP4_USE_RS=0` (default) chooses SS;
+`1` chooses RS. Set it before importing DeepGEMM: the shard packer and kernel
+share that immutable choice. Reload and EPLB keep the registered parameter
+storage. Hopper uses GateLinear routing at every batch size and computes the
+shared MLP separately once.
+
 ## DSA candidate masking by live context
 
 Candidate flags clear only each row's live block range and its packed-column
