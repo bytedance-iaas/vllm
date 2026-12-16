@@ -1,0 +1,462 @@
+base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
+
+--- a/csrc/buffers/magic.hpp
++++ b/csrc/buffers/magic.hpp
+@@ -108,9 +108,9 @@
+                                        bool async_with_compute_stream,
+                                        unsigned combine_num_sf_packs) {
+         TORCH_CHECK(x.dim() == 2 && out.dim() == 2, "x and out must be 2D tensors");
+-        const bool is_quantized_combine = combine_num_sf_packs != 0;
+-        TORCH_CHECK(x.scalar_type() == (is_quantized_combine ? torch::kUInt8 : torch::kBFloat16),
+-                    "x must have dtype uint8 for quantized combine or bfloat16 otherwise");
++        TORCH_CHECK((combine_num_sf_packs == 0 || combine_num_sf_packs == 5) && x.scalar_type()==torch::kBFloat16
++                    && x.size(1)==5120 && x.is_contiguous() && out.is_contiguous()
++                    && out.size(1)==5120 && x.device()==out.device(), "Invalid DP8 combine geometry/codec");
+         TORCH_CHECK(out.scalar_type() == torch::kBFloat16, "out must have dtype bfloat16");
+         const auto recv_capacity = x.size(0);
+         const auto num_tokens = out.size(0);
+--- a/csrc/kernels/magic/kernels.cuh
++++ b/csrc/kernels/magic/kernels.cuh
+@@ -212,11 +212,84 @@
+     unsigned row_bytes;
+     unsigned max_tokens_per_rank;
+
++    unsigned codec=0;
+     __device__ __forceinline__ unsigned tma_row_bytes() const { return row_bytes; }
+     __device__ __forceinline__ const uint4* x_row(unsigned peer, unsigned row_idx) const {
+         return reinterpret_cast<const uint4*>(x + static_cast<size_t>(recv_peer_row_start[peer] + row_idx) * row_bytes);
+     }
+ };
++
++static constexpr unsigned kWireBytes = 10368;
++__device__ __forceinline__ unsigned exchange(unsigned x,int from) {
++    return __shfl_sync(0xffffffffu,x,from);
++}
++// Optional, lossy remote-only E2M1 transport. Per 32 values use a BF16 scale.
++// 20 groups of 256 values per row: 160 data and 20 scale vectors.
++__device__ __forceinline__ unsigned pack_e2m1(float lo,float hi) {
++    unsigned x;
++    asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t,%1,%2; cvt.u32.u8 %0,t; }"
++        :"=r"(x):"f"(hi),"f"(lo));
++    return x;
++}
++__device__ __forceinline__ void fp4_send(const CombineOperationArgs& a,unsigned peer,
++                                         unsigned first,unsigned count,uint4* dst) {
++    const unsigned lane=threadIdx.x&31,warp=threadIdx.x/32;
++    for(unsigned r=0;r<count;r++){
++        auto* base=dst+r*(kWireBytes / 16);
++        auto* in=a.x_row(peer,first+r);
++        #pragma unroll 1
++        for(unsigned b=warp;b<20;b+=2){
++            uint4 v=in[b*32+lane];
++            const unsigned w[4]={v.x,v.y,v.z,v.w};
++            float x[8],m=0.f;
++            #pragma unroll
++            for(unsigned l=0;l<8;l++){
++                x[l]=__uint_as_float((w[l/2]>>(16*(l%2)))<<16);
++                m=fmaxf(m,fabsf(x[l]));
++            }
++            m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,1,4));
++            m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,2,4));
++            float s=__bfloat162float(__float2bfloat16_rn(fmaxf(m*(1.f/6.f),1.e-20f)));
++            unsigned data=0,sw[4];
++            #pragma unroll
++            for(unsigned l=0;l<4;l++){
++                data|=pack_e2m1(x[l*2]/s,x[l*2+1]/s)<<(8*l);
++                sw[l]=(exchange(__float_as_uint(s),8*l)>>16)|exchange(__float_as_uint(s),8*l+4);
++            }
++            unsigned i=lane&7;
++            uint4 out=make_uint4(exchange(data,i),exchange(data,i+8),exchange(data,i+16),exchange(data,i+24));
++            if(lane<8)st_volatile_global(out,base+b*8+lane);
++            const uint4 sf=make_uint4(sw[0],sw[1],sw[2],sw[3]);
++            if (!lane) st_volatile_global(sf, base + 160 + b);
++        }
++    }
++}
++__device__ __forceinline__ void fp4_recv(uint4* src,uint4* dst,const uint64_t* done,uint64_t seq){
++    const unsigned lane=threadIdx.x&31,warp=threadIdx.x/32;
++    bool seen=false;
++    #pragma unroll 1
++    for(unsigned b=warp;b<20;b+=2){
++        uint4 v{},sv{};
++        if(lane<8)v=recv_vector(src+b*8+lane,done,seq,seen);
++        if(!lane)sv=recv_vector(src+160+b,done,seq,seen);
++        unsigned i=lane&7;
++        unsigned a=exchange(v.x,i),c=exchange(v.y,i),d=exchange(v.z,i),e=exchange(v.w,i);
++        unsigned data=lane<16?(lane<8?a:c):(lane<24?d:e);
++        a=exchange(sv.x,0);c=exchange(sv.y,0);d=exchange(sv.z,0);e=exchange(sv.w,0);
++        unsigned sc=lane<16?(lane<8?a:c):(lane<24?d:e);
++        float scale=__uint_as_float((sc>>((lane&4)*4))<<16);
++        unsigned w[4]={};
++        #pragma unroll
++        for(unsigned j=0;j<4;j++){
++            unsigned pair=(data>>(j*8))&255,fp;
++            asm("{ .reg .b8 t; cvt.u8.u32 t,%1; cvt.rn.f16x2.e2m1x2 %0,t; }":"=r"(fp):"r"(pair));
++            float2 f=make_float2(__half2float(__ushort_as_half(fp)),__half2float(__ushort_as_half(fp>>16)));
++            w[j]=__float_as_uint(__bfloat162float(__float2bfloat16_rn(f.x*scale)))>>16;
++            w[j]|=__float_as_uint(__bfloat162float(__float2bfloat16_rn(f.y*scale)));
++        }
++        dst[b*32+lane]=make_uint4(w[0],w[1],w[2],w[3]);
++    }
++}
+
+ template <int kNumRanks>
+ __device__ __forceinline__ void dispatch_prologue(const DispatchOperationArgs& args, unsigned* send_counts) {
+@@ -306,7 +379,8 @@
+ template <int kNumRanks>
+ __device__ __forceinline__ void lsa_send_bulk(
+     const CombineOperationArgs& args, unsigned peer, unsigned first_row, unsigned num_rows, uint4* dst) {
+-    st_volatile_vectors(args.x_row(peer, first_row), dst, num_rows * (args.row_bytes / sizeof(uint4)));
++    if (args.codec == 5) fp4_send(args,peer,first_row,num_rows,dst);
++    else st_volatile_vectors(args.x_row(peer, first_row), dst, num_rows * (args.row_bytes / sizeof(uint4)));
+ }
+
+ template <int kNumRanks>
+@@ -335,7 +409,8 @@
+         return;
+     }
+     bool completion_seen = false;
+-    recv_vectors(src, dst, num_vectors, completion_slot, seq_value, completion_seen);
++    if (args.codec == 5) fp4_recv(src,dst,completion_slot,seq_value);
++    else recv_vectors(src, dst, num_vectors, completion_slot, seq_value, completion_seen);
+ }
+
+ struct GinSendBuffer {
+@@ -400,6 +475,8 @@
+     unsigned send_completed_tasks[kMaxWorldSize];
+     // High 32 bits count rows; low 32 bits count peers.
+     unsigned long long recv_row_and_peer_counter;
++    // A dispatch leader publishes exactly one allocation for each peer.
++    unsigned long long ready[kMaxWorldSize];
+ };
+
+ template <int kNumRanks, typename OperationArgs>
+@@ -416,7 +493,7 @@
+     unsigned num_gin_send_ctas;
+ };
+
+-template <int kNumRanks, bool kUseGin, typename OperationArgs>
++template <int kNumRanks, bool kUseGin, typename OperationArgs, unsigned kRx = 1>
+ __global__ void magic_all_to_all_kernel(MagicAllToAllArgs<kNumRanks, OperationArgs> args) {
+     constexpr bool kIsDispatch = std::is_same_v<OperationArgs, DispatchOperationArgs>;
+     extern __shared__ __align__(kHeaderBytes) uint8_t smem[];
+@@ -534,31 +611,50 @@
+         }
+     } else {
+         __shared__ unsigned shared_num_recv_rows, shared_recv_row_start;
+-        const unsigned peer = blockIdx.x - num_send_ctas;
++        // Interleave independent rows within each peer. Never split a vector or reduction.
++        const unsigned receiver_idx = blockIdx.x - num_send_ctas;
++        constexpr unsigned width = kRx;
++        const unsigned peer = receiver_idx % kNumRanks;
++        const unsigned stripe = receiver_idx / kNumRanks;
++        if (stripe >= width) return;
+         const bool is_remote = peer != rank;
+         if (threadIdx.x == 0) {
+-            const auto* header_ptr =
+-                reinterpret_cast<const uint2*>(slot_ptr(args.lsa_peer_workspaces[rank], stage_slot_offset + peer));
+-            const unsigned num_recv_rows = is_remote ? poll_recv_header(header_ptr, header_seq).x : args.send_counts[rank];
+-            unsigned recv_row_start = 0;
+-            if constexpr (kIsDispatch) {
+-                const unsigned long long recv_allocation =
+-                    atomicAdd(&state.recv_row_and_peer_counter, (static_cast<unsigned long long>(num_recv_rows) << 32) | 1ull);
+-                const unsigned peer_order_idx = static_cast<unsigned>(recv_allocation);
+-                recv_row_start = static_cast<unsigned>(recv_allocation >> 32);
+-                args.recv_counts[peer] = num_recv_rows;
+-                args.operation_args.recv_peer_row_start[peer] = recv_row_start;
+-                if (args.operation_args.psum_recv_per_rank != nullptr)
+-                    args.operation_args.psum_recv_per_rank[peer_order_idx] = static_cast<int32_t>(recv_row_start + num_recv_rows);
++            if (kIsDispatch && stripe != 0) {
++                cuda::atomic_ref<unsigned long long, cuda::thread_scope_device> ready(state.ready[peer]);
++                while (ready.load(cuda::memory_order_acquire) != seq_value) { __nanosleep(32); }
++                shared_num_recv_rows = args.recv_counts[peer];
++                if constexpr (kIsDispatch)
++                    shared_recv_row_start = args.operation_args.recv_peer_row_start[peer];
++            } else {
++                const auto* header_ptr =
++                    reinterpret_cast<const uint2*>(slot_ptr(args.lsa_peer_workspaces[rank], stage_slot_offset + peer));
++                const unsigned num_recv_rows = is_remote ? poll_recv_header(header_ptr, header_seq).x : args.send_counts[rank];
++                unsigned recv_row_start = 0;
++                if constexpr (kIsDispatch) {
++                    const unsigned long long recv_allocation =
++                        atomicAdd(&state.recv_row_and_peer_counter, (static_cast<unsigned long long>(num_recv_rows) << 32) | 1ull);
++                    const unsigned peer_order_idx = static_cast<unsigned>(recv_allocation);
++                    recv_row_start = static_cast<unsigned>(recv_allocation >> 32);
++                    args.recv_counts[peer] = num_recv_rows;
++                    args.operation_args.recv_peer_row_start[peer] = recv_row_start;
++                    if (args.operation_args.psum_recv_per_rank != nullptr)
++                        args.operation_args.psum_recv_per_rank[peer_order_idx] = static_cast<int32_t>(recv_row_start + num_recv_rows);
++                }
++                shared_num_recv_rows = num_recv_rows;
++                shared_recv_row_start = recv_row_start;
++                if constexpr (kIsDispatch) {
++                    if (width > 1) {
++                        cuda::atomic_ref<unsigned long long, cuda::thread_scope_device> ready(state.ready[peer]);
++                        ready.store(seq_value, cuda::memory_order_release);
++                    }
++                }
+             }
+-            shared_num_recv_rows = num_recv_rows;
+-            shared_recv_row_start = recv_row_start;
+         }
+         __syncthreads();
+         const unsigned num_recv_rows = shared_num_recv_rows;
+         const unsigned recv_row_start = shared_recv_row_start;
+         const auto* completion_slot = static_cast<const uint64_t*>(args.comm_state.completion.base) + stage_slot_offset + peer;
+-        for (unsigned row_idx = 0; row_idx < num_recv_rows; ++row_idx) {
++        for (unsigned row_idx = stripe; row_idx < num_recv_rows; row_idx += width) {
+             auto* src = slot_row_ptr(args.lsa_peer_workspaces[rank], stage_slot_offset + peer, peer, row_idx);
+             if constexpr (kIsDispatch)
+                 dispatch_epilogue<kNumRanks>(
+--- a/csrc/kernels/magic/runtime.cu
++++ b/csrc/kernels/magic/runtime.cu
+@@ -1,3 +1,5 @@
++#include <mutex>
++#include <memory>
+ #include <algorithm>
+ #include <utility>
+ #include <vector>
+@@ -13,27 +15,44 @@
+
+ using namespace kernels;
+
+-static constexpr unsigned kMaxCombineRowBytes = 32 << 10;
+-
+-__global__ void magic_barrier_kernel(ncclDevComm_t dev_comm) {
+-    const auto team = ncclTeamWorld(dev_comm);
+-    ncclGin gin(dev_comm, 0, NCCL_GIN_RESOURCE_SHARING_GPU);
+-    gin.flush(ncclCoopThread{});
+-    for (int peer = 0; peer < team.nRanks; ++peer)
+-        gin.signal(team, peer, ncclGin_SignalInc{static_cast<ncclGinSignal_t>(team.rank)});
+-    gin.flush(ncclCoopThread{});
+-    for (int peer = 0; peer < team.nRanks; ++peer)
+-        gin.waitSignal(ncclCoopThread{}, static_cast<ncclGinSignal_t>(peer), 1);
+-}
+-
++static constexpr unsigned kMaxCombineRowBytes = 5120 * 2;
++
++// One eager worker per device. Share a single reduction staging area
++// across the two prefill buffers and the draft buffer. The CUDA event
++// protects the last reduction even if the next combine uses another stream.
++struct ReduceScratch {
++    std::mutex lock;
++    uint8_t* mem=nullptr;
++    cudaEvent_t idle=nullptr;
++    int device=-1;
++    unsigned rank;
++    ReduceScratch(unsigned r):rank(r) {
++        CUDA_RUNTIME_CHECK(cudaGetDevice(&device));
++        CUDA_RUNTIME_CHECK(cudaMalloc(&mem, size_t(4096)*8*kMaxCombineRowBytes));
++        CUDA_RUNTIME_CHECK(cudaEventCreateWithFlags(&idle,cudaEventDisableTiming));
++    }
++    ~ReduceScratch(){cudaEventDestroy(idle);cudaFree(mem);}
++};
++static std::shared_ptr<ReduceScratch> scratch_for(unsigned rank){
++    static std::mutex construction;
++    static std::weak_ptr<ReduceScratch> shared;
++    std::lock_guard<std::mutex> guard(construction);
++    auto p=shared.lock();
++    if(!p) shared=p=std::make_shared<ReduceScratch>(rank);
++    int dev=-1; CUDA_RUNTIME_CHECK(cudaGetDevice(&dev));
++    EP_HOST_ASSERT(p->rank==rank && p->device==dev);
++    return p;
++}
+ struct Runtime::Context {
++    std::shared_ptr<ReduceScratch> scratch;
++    unsigned last_topk=0;
+     ncclComm_t host_comm = nullptr;
+     int device = -1;
+     MagicCommState comm_state{};
+     MagicAllToAllState* all_to_all_state = nullptr;
+     void* lsa_peer_workspaces[kMaxWorldSize]{};
+     uint64_t* lsa_peer_completion_ptrs[kMaxWorldSize]{};
+-    uint8_t* combine_staging = nullptr;
++
+     unsigned* send_counts = nullptr;
+     unsigned* recv_counts = nullptr;
+     unsigned* recv_peer_row_start = nullptr;
+@@ -49,18 +68,19 @@
+     void destroy() {
+         const c10::cuda::CUDAGuard device_guard(device);
+         CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
+-        magic_barrier_kernel<<<1, 1>>>(comm_state.dev_comm);
+-        CUDA_RUNTIME_CHECK(cudaGetLastError());
++        // Called collectively, with no pending streams or GPU users of the windows.
++        // Use the existing host communicator solely at orderly shutdown.
++        NCCL_CHECK(ncclAllReduce(send_counts, send_counts, 1, ncclUint32, ncclMax, host_comm, nullptr));
+         CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
+
+         NCCL_CHECK(ncclDevCommDestroy(host_comm, &comm_state.dev_comm));
+
+-        for (auto* region : {&comm_state.completion, &comm_state.recv_workspace, &comm_state.send_staging}) {
++        for (auto* region : {&comm_state.completion, &comm_state.recv_workspace}) {
+             NCCL_CHECK(ncclCommWindowDeregister(host_comm, region->window));
+             NCCL_CHECK(ncclMemFree(region->base));
+         }
+
+-        void* buffers[] = {token_row_counts, staging_row_indices, send_counts, combine_staging, all_to_all_state};
++        void* buffers[] = {token_row_counts, staging_row_indices, send_counts, all_to_all_state};
+         for (void* buffer : buffers)
+             CUDA_RUNTIME_CHECK(cudaFree(buffer));
+     }
+@@ -100,12 +120,18 @@
+         args.num_lsa_send_ctas = num_lsa_send_ctas;
+         args.num_gin_send_ctas = num_gin_send_ctas;
+         void* kernel_args[] = {&args};
+-        const auto kernel = comm_state.dev_comm.lsaSize == kNumRanks ? magic_all_to_all_kernel<kNumRanks, false, OperationArgs>
+-                                                                     : magic_all_to_all_kernel<kNumRanks, true, OperationArgs>;
+-        const size_t smem_bytes = num_gin_send_ctas != 0 ? kAllToAllWarps * slot.gin_warp_smem_bytes() : 0;
+-        CUDA_RUNTIME_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
+-        const dim3 grid(num_lsa_send_ctas + num_gin_send_ctas + num_recv_ctas);
+-        CUDA_RUNTIME_CHECK(cudaLaunchCooperativeKernel(kernel, grid, dim3(kAllToAllThreads), kernel_args, smem_bytes, stream));
++        constexpr bool dispatch = std::is_same_v<OperationArgs, DispatchOperationArgs>;
++        unsigned rx = 4;
++        if constexpr (dispatch) {
++            if (!operation_args.topk_weights || operation_args.row.topk != 6) rx = 1;
++        } else if (operation_args.codec == 5) {
++            args.num_lsa_send_ctas = 32;
++        }
++        const dim3 grid(args.num_lsa_send_ctas + num_recv_ctas * rx);
++        const auto kernel = rx == 4 ? magic_all_to_all_kernel<kNumRanks, false, OperationArgs, 4>
++                                    : magic_all_to_all_kernel<kNumRanks, false, OperationArgs, 1>;
++        CUDA_RUNTIME_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 0));
++        CUDA_RUNTIME_CHECK(cudaLaunchCooperativeKernel(kernel, grid, dim3(kAllToAllThreads), kernel_args, 0, stream));
+     }
+
+     template <typename OperationArgs>
+@@ -114,15 +140,8 @@
+                     unsigned* recv_counts,
+                     const OperationArgs& operation_args,
+                     cudaStream_t stream) {
+-        switch (world_size) {
+-            case 2: return launch_all_to_all<2>(slot, send_counts, recv_counts, operation_args, stream);
+-            case 4: return launch_all_to_all<4>(slot, send_counts, recv_counts, operation_args, stream);
+-            case 8: return launch_all_to_all<8>(slot, send_counts, recv_counts, operation_args, stream);
+-            case 16: return launch_all_to_all<16>(slot, send_counts, recv_counts, operation_args, stream);
+-            case 32: return launch_all_to_all<32>(slot, send_counts, recv_counts, operation_args, stream);
+-            case 64: return launch_all_to_all<64>(slot, send_counts, recv_counts, operation_args, stream);
+-            default: EP_HOST_UNREACHABLE("world_size must be 2, 4, 8, 16, 32 or 64");
+-        }
++        EP_HOST_ASSERT(world_size == 8 && lsa_size == world_size);
++        return launch_all_to_all<8>(slot, send_counts, recv_counts, operation_args, stream);
+     }
+ };
+
+@@ -139,23 +158,24 @@
+     ctx.max_tokens_per_rank = max_tokens_per_rank;
+     ctx.rank_slot_bytes = rank_slot_bytes;
+
++    ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
++    NCCL_CHECK(ncclCommQueryProperties(host_comm, &props));
++    EP_HOST_ASSERT(world_size == 8 && props.nRanks == 8 && props.rank == static_cast<int>(rank));
++    EP_HOST_ASSERT(props.deviceApiSupport && props.nLsaTeams == 1);
++    EP_HOST_ASSERT(max_tokens_per_rank > 0 && max_tokens_per_rank <= 4096);
+     ncclDevCommRequirements_t reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+-    reqs.ginContextCount = 1;
+-    reqs.ginExclusiveContexts = true;
+-    reqs.ginSignalCount = world_size;
+-    reqs.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
++    reqs.ginConnectionType = NCCL_GIN_CONNECTION_NONE;
+     NCCL_CHECK(ncclDevCommCreate(host_comm, &reqs, &ctx.comm_state.dev_comm));
++    EP_HOST_ASSERT(ctx.comm_state.dev_comm.lsaSize == 8 && ctx.comm_state.dev_comm.lsaRank == rank);
+
+     const size_t bytes = kNumStages * world_size * rank_slot_bytes;
+-    ctx.allocate_window(host_comm, ctx.comm_state.send_staging, bytes, NCCL_WIN_DEFAULT);
+     ctx.allocate_window(host_comm, ctx.comm_state.recv_workspace, bytes, NCCL_WIN_DEFAULT);
+     ctx.allocate_window(host_comm, ctx.comm_state.completion, kNumStages * world_size * sizeof(uint64_t), NCCL_WIN_STRICT_ORDERING);
+     ctx.lsa_size = static_cast<unsigned>(ctx.comm_state.dev_comm.lsaSize);
+     EP_HOST_ASSERT(world_size % ctx.lsa_size == 0 && ctx.comm_state.dev_comm.lsaRank == rank % ctx.lsa_size);
+-    EP_HOST_ASSERT(ctx.comm_state.dev_comm.ginContextCount == 1);
+-    const bool use_gin = ctx.lsa_size != world_size;
+-    ctx.num_lsa_send_ctas = get_env<int>("EP_MAGIC_NUM_LSA_SEND_CTAS", use_gin ? 8 : 16);
+-    ctx.num_gin_send_ctas = (world_size - ctx.lsa_size + kAllToAllWarps - 1) / kAllToAllWarps;
++    ctx.num_lsa_send_ctas = get_env<int>("EP_MAGIC_NUM_LSA_SEND_CTAS", 16);
++    EP_HOST_ASSERT(ctx.num_lsa_send_ctas >= 1 && ctx.num_lsa_send_ctas <= 16);
++    ctx.num_gin_send_ctas = 0;
+     ctx.num_recv_ctas = world_size;
+     ctx.lsa_bulk_rows = get_env<int>("EP_MAGIC_LSA_BULK_ROWS", 2);
+     EP_HOST_ASSERT(ctx.lsa_bulk_rows >= 1);
+@@ -173,11 +193,12 @@
+         NCCL_CHECK(ncclGetLsaDevicePointer(ctx.comm_state.recv_workspace.window, 0, peer % ctx.lsa_size, &ctx.lsa_peer_workspaces[peer]));
+         void* completion_ptr = nullptr;
+         NCCL_CHECK(ncclGetLsaDevicePointer(ctx.comm_state.completion.window, 0, peer % ctx.lsa_size, &completion_ptr));
++        EP_HOST_ASSERT(completion_ptr != nullptr && ctx.lsa_peer_workspaces[peer] != nullptr);
+         ctx.lsa_peer_completion_ptrs[peer] = static_cast<uint64_t*>(completion_ptr);
+     }
+
+     CUDA_RUNTIME_CHECK(cudaMalloc(&ctx.all_to_all_state, sizeof(MagicAllToAllState)));
+-    CUDA_RUNTIME_CHECK(cudaMalloc(&ctx.combine_staging, static_cast<size_t>(max_tokens_per_rank) * world_size * kMaxCombineRowBytes));
++    ctx.scratch=scratch_for(rank);
+     CUDA_RUNTIME_CHECK(cudaMalloc(&ctx.send_counts, 3 * world_size * sizeof(unsigned)));
+     ctx.recv_counts = ctx.send_counts + world_size;
+     ctx.recv_peer_row_start = ctx.recv_counts + world_size;
+@@ -211,6 +232,13 @@
+     EP_HOST_ASSERT(context != nullptr);
+     auto& ctx = *context;
+     EP_HOST_ASSERT(!ctx.dispatch_pending);
++    EP_HOST_ASSERT(args.num_tokens <= ctx.max_tokens_per_rank);
++    EP_HOST_ASSERT(args.recv_capacity <= ctx.max_tokens_per_rank * ctx.world_size);
++    EP_HOST_ASSERT((args.topk == 6 && (args.num_local_experts == 48 || args.num_local_experts == 49)) ||
++                   (args.topk == 3 && (args.num_local_experts == 16 || args.num_local_experts == 17)));
++    EP_HOST_ASSERT((args.topk == 6 && args.token_bytes == 2560 && args.scale_bytes == 160) ||
++                   (args.token_bytes == 5120 && args.scale_bytes == 160) ||
++                   (args.token_bytes == 10240 && args.scale_bytes == 0));
+     EP_HOST_ASSERT(args.token_bytes % sizeof(uint4) == 0 && args.scale_bytes % sizeof(uint4) == 0);
+     EP_HOST_ASSERT(reinterpret_cast<uintptr_t>(args.x) % sizeof(uint4) == 0);
+     EP_HOST_ASSERT(args.scale_bytes == 0 || reinterpret_cast<uintptr_t>(args.x_scale) % sizeof(uint4) == 0);
+@@ -235,6 +263,7 @@
+                                                row};
+     ctx.all_to_all(slot, ctx.send_counts, ctx.recv_counts, operation_args, stream);
+
++    ctx.last_topk=args.topk;
+     ctx.dispatch_num_tokens = args.num_tokens;
+     ctx.dispatch_recv_capacity = args.recv_capacity;
+     ctx.dispatch_pending = true;
+@@ -246,34 +275,36 @@
+     EP_HOST_ASSERT(ctx.dispatch_pending);
+     EP_HOST_ASSERT(args.num_tokens == ctx.dispatch_num_tokens && args.recv_capacity == ctx.dispatch_recv_capacity);
+-    EP_HOST_ASSERT(args.row_bytes <= kMaxCombineRowBytes);
++    const unsigned codec=args.combine_num_sf_packs;
++    EP_HOST_ASSERT((codec == 0 || codec == 5) && args.hidden_size==5120);
++    EP_HOST_ASSERT(!codec || ctx.last_topk==6);
++    std::lock_guard<std::mutex> guard(ctx.scratch->lock);
++    CUDA_RUNTIME_CHECK(cudaStreamWaitEvent(stream,ctx.scratch->idle,0));
++    EP_HOST_ASSERT(args.row_bytes == kMaxCombineRowBytes);
+     EP_HOST_ASSERT(args.row_bytes % sizeof(uint4) == 0);
+     EP_HOST_ASSERT(reinterpret_cast<uintptr_t>(args.x) % sizeof(uint4) == 0);
+-    const unsigned quant_block_size = args.combine_num_sf_packs != 0 ? args.hidden_size / args.combine_num_sf_packs : 0;
+-    if (args.combine_num_sf_packs != 0) {
+-        EP_HOST_ASSERT(args.hidden_size % args.combine_num_sf_packs == 0);
+-        EP_HOST_ASSERT(quant_block_size % sizeof(uint4) == 0);
+-    }
+-    const MagicSlotLayout slot = ctx.slot_layout(args.row_bytes);
++    const unsigned quant_block_size = 0;
++    const MagicSlotLayout slot = ctx.slot_layout(codec ? kWireBytes : args.row_bytes);
+
+     const CombineOperationArgs operation_args{static_cast<const uint8_t*>(args.x),
+                                               ctx.recv_peer_row_start,
+-                                              ctx.combine_staging,
++                                              ctx.scratch->mem,
+                                               ctx.staging_row_indices,
+                                               ctx.send_counts,
+                                               args.row_bytes,
+-                                              ctx.max_tokens_per_rank};
++                                              ctx.max_tokens_per_rank,codec};
+     ctx.all_to_all(slot, ctx.recv_counts, nullptr, operation_args, stream);
+
+     if (args.num_tokens) {
+-        const auto reduce_kernel = args.combine_num_sf_packs != 0 ? magic_combine_reduce_kernel<true> : magic_combine_reduce_kernel<false>;
++        const auto reduce_kernel = magic_combine_reduce_kernel<false>;
+         reduce_kernel<<<args.num_tokens, kReduceThreads, 0, stream>>>(ctx.world_size,
+                                                                       args.row_bytes,
+                                                                       args.hidden_size,
+                                                                       quant_block_size,
+-                                                                      ctx.combine_staging,
++                                                                      ctx.scratch->mem,
+                                                                       ctx.token_row_counts,
+                                                                       static_cast<__nv_bfloat16*>(args.out));
+         CUDA_RUNTIME_CHECK(cudaGetLastError());
+     }
++    CUDA_RUNTIME_CHECK(cudaEventRecord(ctx.scratch->idle,stream));
+     ctx.dispatch_pending = false;
+ }

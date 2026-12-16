@@ -74,7 +74,8 @@ def _unpack_mxfp8_scale(
 class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     """Prepare/Finalize using DeepEP v2 ElasticBuffer (unified API).
 
-    Supports two modes controlled by the `use_cudagraph` constructor arg:
+    PCIe Magic on DP8 also uses the non-expanded layout during eager
+    prefill. Execution mode stays eager. Other paths retain the two modes:
 
     **Decode mode (use_cudagraph=True):**
       - do_expand=False, do_cpu_sync=False
@@ -129,6 +130,14 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self.num_topk = num_topk
         self.use_fp8_dispatch = use_fp8_dispatch
         self.use_cudagraph = use_cudagraph
+        self._dp8_magic_eager = (
+            not use_cudagraph
+            and isinstance(buffer, DeepEPV2PCIeBuffer)
+            and buffer.dp8_lsa
+            and dp_size == num_dispatchers == 8
+            and sp_size == 1
+        )
+        self._nonexpanded = use_cudagraph or self._dp8_magic_eager
         self.sp_size = sp_size
 
         # Set by FusedMoEKernelModularImpl when the experts globalize
@@ -199,9 +208,9 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             token_data = (tokens, token_scales)
 
         # Decode: do_expand=False + do_cpu_sync=False (cudagraph-safe)
-        # Prefill: do_expand=True + do_cpu_sync=True (memory-efficient)
-        do_expand = not self.use_cudagraph
-        do_cpu_sync = not self.use_cudagraph
+        # Native eager keeps the expanded layout. PCIe Magic needs both off.
+        do_expand = not self._nonexpanded
+        do_cpu_sync = not self._nonexpanded
 
         # In do_expand=False mode, the recv buffer is the worst case
         # R * num_max_tokens_per_rank. Defaulting to the buffer's init value
@@ -223,9 +232,22 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             if dp_meta is not None:
                 n = int(dp_meta.num_tokens_across_dp_cpu.max())
                 n = cdiv(n, self.sp_size)
+            elif self._dp8_magic_eager:
+                # Missing DP metadata, e.g. some warmups. Never infer a
+                # group-wide receive capacity from a local row count alone.
+                n = self.buffer.num_max_tokens_per_rank
             else:
                 n = tokens.shape[0]
             num_max_tokens_per_rank = 1 << max(n - 1, 0).bit_length()
+            if self._dp8_magic_eager:
+                limit = self.buffer.num_max_tokens_per_rank
+                num_max_tokens_per_rank = min(
+                    self.buffer.chunk_capacity, num_max_tokens_per_rank
+                )
+                if n > limit or tokens.size(0) > num_max_tokens_per_rank:
+                    raise ValueError(
+                        "DP8 Magic capacity exceeded or inconsistent DP metadata"
+                    )
 
         (
             recv_x,
@@ -343,7 +365,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         if recv_topk_weights is not None and recv_topk_weights.ndim == 1:
             recv_topk_weights = recv_topk_weights.unsqueeze(1)
 
-        if self.use_cudagraph:
+        if self._nonexpanded:
             # Carry the per-rank prefix sum so SiTU can skip padding rows.
             # expert_num_tokens stays None: count-based consumers (DeepGEMM,
             # Triton) must treat a None field as "no counts" and derive their
@@ -439,6 +461,27 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     defer_input_quant=True,
                 )
 
+        if (
+            self._dp8_magic_eager
+            and self.buffer.num_topk == 6
+            and not defer_input_quant
+            and a1.shape[-1] == 5120
+            and a1.dtype == torch.bfloat16
+            and quant_config.weight_quant_dtype == "mxfp4"
+        ):
+            from vllm.model_executor.layers.fused_moe.tk300 import quantize_mxfp4
+
+            a1q, a1q_scale = quantize_mxfp4(a1.contiguous())
+            return self._do_dispatch(
+                tokens=a1q,
+                token_scales=a1q_scale,
+                rank_topk_ids=topk_ids,
+                rank_topk_weights=topk_weights,
+                num_experts=num_experts,
+                a1_scale=None,
+                quant_config=quant_config,
+                defer_input_quant=False,
+            )
         if _quantize_before_dispatch(quant_config, defer_input_quant):
             # Scales must be row-major [num_tokens, ...] here so each token's
             # scales can be shuffled with it; any swizzling the expert kernel
@@ -534,12 +577,16 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # DBO drives its own hook/receiver schedule; keep the combine
         # synchronous there (the receiver then only performs the copy).
         combine_async = do_async and not dbo_enabled()
+        dst = {}
+        if self._dp8_magic_eager and self.num_topk == 6 and output.is_contiguous():
+            dst["output"] = output
         combined_x, _, event = self.buffer.combine(
             x=fused_expert_output,
             handle=handle,
             topk_weights=None,
             async_with_compute_stream=combine_async,
             allocate_on_comm_stream=combine_async,
+            **dst,
         )
 
         if do_async:
@@ -550,11 +597,13 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             def _receiver():
                 if event.event is not None:
                     event.current_stream_wait()
-                output.copy_(combined_x, non_blocking=True)
+                if output is not combined_x:
+                    output.copy_(combined_x, non_blocking=True)
 
             return _receiver
         else:
-            output.copy_(combined_x, non_blocking=True)
+            if output is not combined_x:
+                output.copy_(combined_x, non_blocking=True)
             return None
 
     def finalize_async(

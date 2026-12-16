@@ -1,0 +1,61 @@
+base-commit: beabf5004585b03da60e927bbb803acbaa62fe36
+
+--- a/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/xv_rope_mma.cuh
++++ b/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/xv_rope_mma.cuh
+@@ -125,7 +125,7 @@
+   // a later math-wide reduction barrier before W quantization starts.
+ }
+
+-template <ModelType MT, int PAGE_BLOCK_SIZE, int N_HG>
++template <ModelType MT, int PAGE_BLOCK_SIZE, int N_HG, int W_LD = BI>
+ __device__ __forceinline__ void xv_rope_mma_mg(float acc_rope[N_HG][4], const float w_grp[N_HG][4],
+                                                const int32_t* __restrict__ tile_indices,
+                                                int valid_len, const uint8_t* __restrict__ KV_cache,
+@@ -142,15 +142,15 @@
+   const int gid = lane >> 2;
+   const int tid = lane & 3;
+   const int qk_nb = mwarp * ENTRIES_PER_WARP;
+-  constexpr int GROUP_STRIDE = HPB * BI;
++  constexpr int GROUP_STRIDE = HPB * W_LD;
+
+ #pragma unroll
+   for (int g = 0; g < N_HG; g++) {
+     bf16* group_weight = weight_smem + g * GROUP_STRIDE;
+-    group_weight[gid * BI + qk_nb + tid * 2] = __float2bfloat16(w_grp[g][0]);
+-    group_weight[gid * BI + qk_nb + tid * 2 + 1] = __float2bfloat16(w_grp[g][1]);
+-    group_weight[(gid + 8) * BI + qk_nb + tid * 2] = __float2bfloat16(w_grp[g][2]);
+-    group_weight[(gid + 8) * BI + qk_nb + tid * 2 + 1] = __float2bfloat16(w_grp[g][3]);
++    group_weight[gid * W_LD + qk_nb + tid * 2] = __float2bfloat16(w_grp[g][0]);
++    group_weight[gid * W_LD + qk_nb + tid * 2 + 1] = __float2bfloat16(w_grp[g][1]);
++    group_weight[(gid + 8) * W_LD + qk_nb + tid * 2] = __float2bfloat16(w_grp[g][2]);
++    group_weight[(gid + 8) * W_LD + qk_nb + tid * 2 + 1] = __float2bfloat16(w_grp[g][3]);
+   }
+   bar_sync_t<2, MATH_THREADS>();
+
+@@ -198,7 +198,7 @@
+ #pragma unroll
+     for (int g = 0; g < N_HG; g++) {
+       uint32_t a0, a1, a2, a3;
+-      ldmatrix_load_A_bf16(a0, a1, a2, a3, weight_smem + g * GROUP_STRIDE + k_base, BI, lane);
++      ldmatrix_load_A_bf16(a0, a1, a2, a3, weight_smem + g * GROUP_STRIDE + k_base, W_LD, lane);
+       MmaBf16Result r = mma_bf16_m16n8k16(a0, a1, a2, a3, b0, b1, acc_rope[g][0], acc_rope[g][1],
+                                           acc_rope[g][2], acc_rope[g][3]);
+       acc_rope[g][0] = r.d0;
+--- a/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_mg.cuh
++++ b/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_mg.cuh
+@@ -716,7 +716,14 @@
+         const int valid_len = (DUAL_CACHE && !is_main)
+                                   ? min(BI, topk_len_extra - (ti - main_ni) * BI)
+                                   : min(BI, topk_len - ti * BI);
+-        xv_rope_mma_mg<MT, PAGE_MAIN, MG_N_HG>(
++        // Skew BF16 weights by four banks on the validated dual-cache path.
++        constexpr bool skew = DUAL_CACHE && MT == ModelType::DSV4 &&
++                              QkMode == QkComputeMode::BF16 && NUM_HEADS == 64 &&
++                              MG_N_HG == 2 && BI == 64 && PAGE_MAIN == 0 && PAGE_EXTRA == 0;
++        constexpr int rope_ld = skew ? BI + 8 : BI;
++        static_assert(MG_N_HG * HPB * rope_ld * sizeof(bf16) <=
++                      SmemLayoutMG<MT, QkMode>::SMEM_W_FP8_MG);
++        xv_rope_mma_mg<MT, PAGE_MAIN, MG_N_HG, rope_ld>(
+             acc_rope, p, ib, valid_len, kv_global, mwarp, lane, kv_stride_bytes_now,
+             reinterpret_cast<bf16*>(sm.w_fp8()), addresses + (ti & 1) * BI);
+       }

@@ -71,6 +71,7 @@ from vllm.utils.multi_stream_utils import (
 from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV41IndexerBackend,
+    dp8_lsa_prefill,
     dsa_indexer_uses_fp4,
     get_max_prefill_buffer_size,
 )
@@ -96,6 +97,16 @@ def _replace_layer_index(prefix: str, layer_id: int) -> str:
     new_prefix, n = re.subn(r"\.layers\.\d+\.", f".layers.{layer_id}.", prefix)
     assert n == 1, f"Cannot locate layer index in prefix {prefix}"
     return new_prefix
+
+
+def _dual_indexer_cache(config: VllmConfig) -> bool:
+    return (
+        dp8_lsa_prefill()
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+        and config.cache_config.cache_dtype == "fp8_ds_mla"
+        and dsa_indexer_uses_fp4(config)
+    )
 
 
 def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
@@ -450,7 +461,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             if self.is_kv_source:
                 index_k_cache = DeepseekV4IndexerCache(
                     head_dim=_indexer_k_cache_head_dim(
-                        config.index_head_dim, dsa_indexer_uses_fp4(vllm_config)
+                        config.index_head_dim,
+                        dsa_indexer_uses_fp4(vllm_config)
+                        and not _dual_indexer_cache(vllm_config),
                     ),
                     dtype=torch.uint8,
                     prefix=f"{prefix}.indexer.k_cache",
@@ -1290,6 +1303,7 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         self.dtype = dtype
         self.compress_ratio = compress_ratio
         vllm_config = get_current_vllm_config()
+        self._local_mx = _dual_indexer_cache(vllm_config)
         self.sparse_logits = vllm_config.attention_config.indexer_sparse_logits
         # aiter's paged MXFP4 kernels write this cache and read it in place.
         self.rocm_mxfp4 = current_platform.is_rocm() and dsa_indexer_uses_fp4(
@@ -1302,7 +1316,16 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         # [B, H=1, N, C] -> [B, N, C]
-        self.kv_cache = kv_cache.squeeze(1)
+        wire = kv_cache.squeeze(1)
+        self.wire_cache = wire
+        if self._local_mx:
+            if wire.ndim != 3 or wire.shape[-1] != 132 or wire.dtype != torch.uint8:
+                raise RuntimeError(
+                    f"Invalid indexer wire geometry {wire.shape} {wire.dtype}"
+                )
+            self.kv_cache = wire.new_empty((wire.size(0), wire.size(1), 68))
+        else:
+            self.kv_cache = wire
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         # head_dim already carries the fp8 scale padding
@@ -1525,6 +1548,18 @@ class DeepseekV4Indexer(nn.Module):
         # non-boundary tokens hold garbage latent and are skipped by the
         # store kernel.
         k_pre, _ = self.wk(latent)
+        if self.k_cache._local_mx:
+            indexer_k_norm_rope_store(
+                k_pre,
+                positions,
+                rotary_emb.cos_sin_cache,
+                self.k_norm.weight,
+                self.k_norm.variance_epsilon,
+                self.k_cache.wire_cache,
+                indexer_metadata.slot_mapping,
+                self.compress_ratio,
+                False,
+            )
         indexer_k_norm_rope_store(
             k_pre,
             positions,
