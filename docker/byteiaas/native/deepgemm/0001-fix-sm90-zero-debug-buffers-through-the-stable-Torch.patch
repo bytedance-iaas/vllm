@@ -1,0 +1,50 @@
+From 25c0d54413ad2372b68a39823a23db7522fd6ba6 Mon Sep 17 00:00:00 2001
+From: wangyicong <wangyicong@bytedance.com>
+Date: Wed, 16 Dec 2026 15:01:53 +0800
+Subject: [PATCH] fix(sm90): zero debug buffers through the stable Torch
+ adapter
+
+The release build uses torch::stable::Tensor, which has no zero_ member. Match the existing SM100 implementation with torch_compat::zero_ in all three SM90 debug branches. This restores Torch 2.14 compilation without changing the production kernel path; no new performance gain is claimed.
+---
+ csrc/apis/sm90_mega.hpp    | 4 ++--
+ csrc/apis/sm90_mega_rs.hpp | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/csrc/apis/sm90_mega.hpp b/csrc/apis/sm90_mega.hpp
+index 2e381c2..d6c70df 100644
+--- a/csrc/apis/sm90_mega.hpp
++++ b/csrc/apis/sm90_mega.hpp
+@@ -288,7 +288,7 @@ static void fp8_mega_moe(
+                      activation_clamp, fast_math);
+ 
+     if (deep_jit::get_env<int>("DG_COMM_KERNEL_DEBUG"))
+-        sym_buffer.zero_();
++        torch_compat::zero_(sym_buffer);
+ }
+ 
+ static void fp8_fp4_mega_moe_sm90(
+@@ -402,7 +402,7 @@ static void fp8_fp4_mega_moe_sm90(
+                           num_sms_override);
+ 
+     if (deep_jit::get_env<int>("DG_COMM_KERNEL_DEBUG"))
+-        sym_buffer.zero_();
++        torch_compat::zero_(sym_buffer);
+ }
+ 
+ } // namespace deep_gemm::mega
+diff --git a/csrc/apis/sm90_mega_rs.hpp b/csrc/apis/sm90_mega_rs.hpp
+index 38fec3d..8695174 100644
+--- a/csrc/apis/sm90_mega_rs.hpp
++++ b/csrc/apis/sm90_mega_rs.hpp
+@@ -113,7 +113,7 @@ static void fp8_fp4_mega_moe_sm90_rs(
+                           activation_clamp, fast_math, num_sms_override);
+ 
+     if (deep_jit::get_env<int>("DG_COMM_KERNEL_DEBUG"))
+-        sym_buffer.zero_();
++        torch_compat::zero_(sym_buffer);
+ }
+ 
+ } // namespace deep_gemm::mega
+-- 
+2.50.1 (Apple Git-155)
+
