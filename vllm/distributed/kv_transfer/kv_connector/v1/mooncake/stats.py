@@ -16,6 +16,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 from vllm.v1.metrics.utils import create_metric_per_engine
+from vllm.v1.observability.level import edge_counters
 
 # Bucket edges for the per-transfer series, named after the series each feeds.
 # Timing covers 5ms to 5s; post time is not measured, so there is no
@@ -81,7 +82,7 @@ class MooncakeKVConnectorStats(KVConnectorStats):
         self._lock = threading.Lock()
 
     def reset(self):
-        self.data: dict[str, list[float | int]] = {
+        self.data: dict[str, list[Any]] = {
             "transfer_duration": [],
             "bytes_transferred": [],
             "num_descriptors": [],
@@ -110,11 +111,15 @@ class MooncakeKVConnectorStats(KVConnectorStats):
         with self._lock:
             self.data["num_kv_expired_reqs"].append(1)
 
+    def record_pin_snapshot(self, worker_rank: int, active: int, aged: int) -> None:
+        with self._lock:
+            self.data["pin_samples"] = [(worker_rank, active, aged)]
+
     def clone_and_reset(self) -> "MooncakeKVConnectorStats":
         # Copy lists under the lock for length alignment; return a fresh
         # instance so the snapshot has its own _lock.
         with self._lock:
-            snapshot_data: dict[str, list[float | int]] = {
+            snapshot_data: dict[str, list[Any]] = {
                 k: list(v) for k, v in self.data.items()
             }
             self.reset()
@@ -126,12 +131,15 @@ class MooncakeKVConnectorStats(KVConnectorStats):
             and len(self.data["num_failed_transfers"]) == 0
             and len(self.data["num_failed_recvs"]) == 0
             and len(self.data["num_kv_expired_reqs"]) == 0
+            and not self.data.get("pin_samples")
         )
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
         if not other.is_empty():
             for k, v in other.data.items():
-                accumulator = self.data[k]
+                accumulator = (
+                    self.data.setdefault(k, []) if k == "pin_samples" else self.data[k]
+                )
                 assert isinstance(accumulator, list)
                 accumulator.extend(v)
         return self
@@ -257,7 +265,37 @@ class MooncakePromMetrics(KVConnectorPromMetrics):
             counter_mooncake_num_kv_expired_reqs, self.per_engine_labelvalues
         )
 
+        self._pin_metrics = {}
+        if edge_counters():
+            self._pin_metrics = {
+                name: self._gauge_cls(
+                    name=f"vllm:{name}",
+                    documentation=description,
+                    labelnames=[*labelnames, "worker_rank"],
+                    multiprocess_mode="mostrecent",
+                )
+                for name, description in (
+                    (
+                        "mooncake_active_pins",
+                        "Producer KV transfers holding request pages.",
+                    ),
+                    (
+                        "mooncake_orphan_pins_over_30s",
+                        "Ready producer KV holds older than 30s without a send.",
+                    ),
+                )
+            }
+
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0) -> None:
+        if self._pin_metrics:
+            labels = self.per_engine_labelvalues[engine_idx]
+            for rank, active, aged in transfer_stats_data.get("pin_samples", ()):
+                self._pin_metrics["mooncake_active_pins"].labels(*labels, rank).set(
+                    active
+                )
+                self._pin_metrics["mooncake_orphan_pins_over_30s"].labels(
+                    *labels, rank
+                ).set(aged)
         # A snapshot always carries every declared key, so a miss here is a
         # connector bug and should surface rather than silently drop samples.
         for per_engine_metrics, stats_key in (

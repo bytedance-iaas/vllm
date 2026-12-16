@@ -17,9 +17,28 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
     VllmTritonJitKernel,
 )
+from vllm.models.deepseek_v4.common.ops.fused_indexer_q import _fp32x2_to_fp4x2
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
+
+
+@triton.jit
+def _inverse_rope(
+    input_base, cache_base, offsets, NOPE_DIM: tl.constexpr, HALF_ROPE: tl.constexpr
+):
+    x = tl.load(input_base + offsets).to(tl.float32)
+    is_rope = offsets >= NOPE_DIM
+    rope_local = offsets - NOPE_DIM
+    partner = tl.load(input_base + (offsets ^ 1), mask=is_rope, other=0.0)
+    partner = partner.to(tl.float32)
+    cs_idx = tl.maximum(rope_local >> 1, 0)
+    cos_v = tl.load(cache_base + cs_idx, mask=is_rope, other=1.0)
+    sin_v = tl.load(cache_base + HALF_ROPE + cs_idx, mask=is_rope, other=0.0)
+    rotated = tl.where(
+        (rope_local & 1) == 0, x * cos_v + partner * sin_v, x * cos_v - partner * sin_v
+    )
+    return tl.where(is_rope, rotated, x)
 
 
 class FusedInvRopeFP8QuantKernel(
@@ -117,25 +136,9 @@ class FusedInvRopeFP8QuantKernel(
 
         HEAD_DIM: tl.constexpr = CHUNKS_PER_HEAD * QUANT_GROUP_SIZE
         offsets = tl.arange(0, HEAD_DIM)
-        x = tl.load(input_base + offsets).to(tl.float32)
-
-        rope_abs_start: tl.constexpr = NOPE_DIM
         pos = tl.load(positions_ptr + pid_token)
         cache_base = cos_sin_cache_ptr + pos * cache_stride_pos
-        is_rope = offsets >= rope_abs_start
-        rope_local = offsets - rope_abs_start
-
-        x_partner = tl.load(input_base + (offsets ^ 1), mask=is_rope, other=0.0).to(
-            tl.float32
-        )
-        cs_idx = tl.maximum(rope_local >> 1, 0)
-        cos_v = tl.load(cache_base + cs_idx, mask=is_rope, other=1.0)
-        sin_v = tl.load(cache_base + HALF_ROPE + cs_idx, mask=is_rope, other=0.0)
-        x_add = x * cos_v + x_partner * sin_v
-        x_sub = x * cos_v - x_partner * sin_v
-        is_even = (rope_local & 1) == 0
-        rotated = tl.where(is_even, x_add, x_sub)
-        x = tl.where(is_rope, rotated, x)
+        x = _inverse_rope(input_base, cache_base, offsets, NOPE_DIM, HALF_ROPE)
 
         if not QUANTIZE:
             out_base = (
@@ -347,6 +350,99 @@ class FusedInvRopeFP8QuantKernel(
             num_stages=1,
             num_warps=1,
         )
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _fused_inv_rope_mx_quant(
+    o,
+    positions,
+    cos_sin,
+    output,
+    scales,
+    num_tokens,
+    token_stride,
+    head_stride,
+    position_stride,
+    HEADS_PER_GROUP: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NOPE_DIM: tl.constexpr,
+    HALF_ROPE: tl.constexpr,
+    FP4: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    bits: tl.constexpr = 4 if FP4 else 8
+    max_value: tl.constexpr = 6.0 if FP4 else 448.0
+    group = head // HEADS_PER_GROUP
+    row_start = (group * num_tokens + token) * HEADS_PER_GROUP + head % HEADS_PER_GROUP
+    pos = tl.load(positions + token)
+    x = _inverse_rope(
+        o + token * token_stride + head * head_stride,
+        cos_sin + pos * position_stride,
+        tl.arange(0, HEAD_DIM),
+        NOPE_DIM,
+        HALF_ROPE,
+    )
+    blocks = tl.reshape(x, (HEAD_DIM // 32, 32))
+    absmax = tl.maximum(tl.max(tl.abs(blocks), axis=1), max_value * (2**-126))
+    exponent = tl.clamp(tl.ceil(tl.log2(absmax * (1.0 / max_value))), -126.0, 127.0)
+    q = tl.reshape(blocks / tl.exp2(exponent)[:, None], (HEAD_DIM,))
+    if FP4:
+        lo, hi = tl.split(tl.reshape(q, (HEAD_DIM // 2, 2)))
+        values = _fp32x2_to_fp4x2(lo, hi)
+    else:
+        values = tl.clamp(q, -max_value, max_value).to(tl.float8e4nv)
+    width: tl.constexpr = HEAD_DIM * bits // 8
+    tl.store(output + row_start * width + tl.arange(0, width), values)
+    tl.store(
+        scales + row_start * (HEAD_DIM // 32) + tl.arange(0, HEAD_DIM // 32),
+        (exponent + 127.0).to(tl.uint8),
+    )
+
+
+def fused_inv_rope_mx_quant(
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    n_groups: int,
+    heads_per_group: int,
+    nope_dim: int,
+    rope_dim: int,
+    *,
+    fp4: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Inverse RoPE and emit Humming's group-major MX activations and scales."""
+    tokens, heads, head_dim = o.shape
+    assert heads == n_groups * heads_per_group
+    assert head_dim == nope_dim + rope_dim and head_dim % 32 == 0
+    assert o.stride(-1) == 1 and cos_sin_cache.stride(-1) == 1
+    k = heads_per_group * head_dim
+    values = torch.empty(
+        (n_groups, tokens, k // 2 if fp4 else k),
+        device=o.device,
+        dtype=torch.uint8 if fp4 else torch.float8_e4m3fn,
+    )
+    scales = torch.empty(
+        (n_groups, tokens, k // 32), dtype=torch.uint8, device=o.device
+    )
+    _fused_inv_rope_mx_quant[(tokens, heads)](
+        o,
+        positions,
+        cos_sin_cache,
+        values,
+        scales,
+        tokens,
+        o.stride(0),
+        o.stride(1),
+        cos_sin_cache.stride(0),
+        heads_per_group,
+        head_dim,
+        nope_dim,
+        rope_dim // 2,
+        fp4,
+        num_warps=1,
+    )
+    return values.transpose(0, 1), scales
 
 
 def fused_inv_rope_fp8_quant(

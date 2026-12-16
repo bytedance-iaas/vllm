@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Translate vLLM KV cache metadata for native offloading backends."""
 
+import math
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv, round_up
@@ -35,6 +36,39 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
 
 
+# Full-Prefill PCP8 certifies these source-layer spans. SWA and the DSpark
+# ring are reconstructed or handed off by the existing runtime paths.
+_DSV41_PCP_SOURCE_LAYERS = {
+    f"language_model.model.layers.{layer}.attn{suffix}"
+    for layer in (2, 8, 14, 20)
+    for suffix in ("", ".indexer.k_cache")
+}
+_DSV41_PCP_PAYLOAD_RANGES = (
+    (0, 37376),
+    (37440, 74816),
+    (74880, 112256),
+    (112320, 120768),
+    (120960, 129408),
+    (129600, 138048),
+    (138240, 212992),
+    (213120, 230016),
+)
+# SM120 inline NVFP4 compressed KV with the FP8 Indexer. Each source
+# page is aligned to 512 B; contiguous spans are coalesced by the mapper.
+_DSV41_PCP_INLINE_NVFP4_PAYLOAD_RANGES = (
+    (0, 63744),
+    (64000, 72448),
+    (72704, 81152),
+    (81408, 135168),
+)
+_DSV41_PCP_INLINE_NVFP4_MXFP4_PAYLOAD_RANGES = (
+    (0, 59648),
+    (59904, 64256),
+    (64512, 68864),
+    (69120, 114688),
+)
+
+
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:
     if kv_cache_config.hisparse_host_num_blocks is None:
         return kv_cache_config.prefix_cacheable_group_ids
@@ -56,6 +90,32 @@ def _group_kv_bytes_per_block(group: "KVCacheGroupSpec") -> int:
     if isinstance(spec, UniformTypeKVCacheSpecs):
         return spec.page_size_bytes
     return spec.page_size_bytes * len(group.layer_names)
+
+
+def _packed_group_byte_ranges(
+    kv_cache_config: "KVCacheConfig",
+    selected_groups: tuple[tuple[int, "KVCacheGroupSpec"], ...],
+    worker_block_bytes: int,
+) -> tuple[tuple[int, tuple[tuple[int, int], ...]], ...]:
+    layers: dict[str, tuple[int, int]] = {}
+    for tensor in kv_cache_config.kv_cache_tensors:
+        payload = tensor.packed_page_payload_bytes
+        if payload is None or tensor.block_stride != worker_block_bytes:
+            continue
+        for index, layer_name in enumerate(tensor.layers):
+            start = tensor.offset + index * tensor.layer_stride
+            layers[layer_name] = (start, start + payload)
+
+    groups = []
+    for group_id, group in selected_groups:
+        ranges: list[tuple[int, int]] = []
+        for start, end in sorted(layers[name] for name in group.layer_names):
+            if ranges and start == ranges[-1][1]:
+                ranges[-1] = (ranges[-1][0], end)
+            else:
+                ranges.append((start, end))
+        groups.append((group_id, tuple(ranges)))
+    return tuple(groups)
 
 
 def get_sliding_window_size_in_chunks(
@@ -87,6 +147,8 @@ def get_sliding_window_size_in_chunks(
 def build_offloading_config(
     vllm_config: "VllmConfig",
     kv_cache_config: "KVCacheConfig",
+    *,
+    dsv41_full_prefill_pcp: bool = False,
 ) -> OffloadingConfig:
     """Translate vLLM configuration into the native offloading boundary."""
     kv_transfer_config = vllm_config.kv_transfer_config
@@ -281,6 +343,82 @@ def build_offloading_config(
             )
         )
 
+    packed_ranges = ()
+    packed_pcp_replicated_groups = ()
+    packed_pcp_single_copy_host = extra_config.get("packed_pcp_single_copy_host", False)
+    if not isinstance(packed_pcp_single_copy_host, bool):
+        raise ValueError("packed_pcp_single_copy_host must be boolean")
+    secondary_tiers = extra_config.get("secondary_tiers", [])
+    if packed_pcp_single_copy_host and not isinstance(secondary_tiers, list):
+        raise ValueError("Single-copy PCP Host L2 requires a list of secondary tiers")
+    eic_tiers = [
+        tier
+        for tier in secondary_tiers
+        if tier.get("type") == "eic"
+    ]
+    if eic_tiers or packed_pcp_single_copy_host:
+        if (
+            canonical_layout
+            or replicated_layout
+            or parallel_config.pipeline_parallel_size != 1
+            or parallel_config.nnodes_within_dp != 1
+        ):
+            if eic_tiers:
+                raise ValueError("EIC requires a single-node direct packed layout")
+            raise ValueError("Single-copy PCP Host L2 requires a single-node packed layout")
+        try:
+            packed_ranges = _packed_group_byte_ranges(
+                kv_cache_config, selected_groups, worker_kv_bytes_per_block
+            )
+        except KeyError as error:
+            if eic_tiers:
+                raise ValueError("Missing effective packed KV range for EIC") from error
+            raise ValueError("Missing effective packed KV range for Host L2") from error
+        if (
+            (
+                dsv41_full_prefill_pcp
+                or (
+                    parallel_config.world_size == 1
+                    and any(tier.get("protocol_version") == "v5" for tier in eic_tiers)
+                )
+            )
+            and blocks_per_chunk == 1
+            and tokens_per_hash == 128
+        ):
+            is_inline_nvfp4 = (
+                extra_config.get("dsv41_sm120_inline_nvfp4_layout") is True
+                and vllm_config.cache_config.cache_dtype == "nvfp4_ds_mla"
+                and worker_kv_bytes_per_block % math.lcm(528, 288) == 0
+            )
+            expected_spans = ()
+            if is_inline_nvfp4:
+                expected_spans = (
+                    _DSV41_PCP_INLINE_NVFP4_MXFP4_PAYLOAD_RANGES
+                    if vllm_config.attention_config.indexer_kv_dtype == "mxfp4"
+                    else _DSV41_PCP_INLINE_NVFP4_PAYLOAD_RANGES
+                )
+            elif worker_kv_bytes_per_block == 230400:
+                expected_spans = _DSV41_PCP_PAYLOAD_RANGES
+            packed_pcp_replicated_groups = tuple(
+                group.group_id
+                for group, (group_idx, spans) in zip(groups, packed_ranges, strict=True)
+                if group.group_id == group_idx
+                and group.tokens_per_block == 128
+                and set(group.layer_names) == _DSV41_PCP_SOURCE_LAYERS
+                and spans == expected_spans
+            )
+    if packed_pcp_single_copy_host:
+        if not packed_pcp_replicated_groups or len(packed_pcp_replicated_groups) != len(
+            groups
+        ):
+            raise ValueError("Single-copy PCP Host L2 requires certified packed KV groups")
+        if secondary_tiers and (
+            len(secondary_tiers) != 1
+            or len(eic_tiers) != 1
+            or not eic_tiers[0].get("canonical_replicated_pages")
+        ):
+            raise ValueError("Single-copy PCP Host L2 requires the certified EIC layout")
+
     kv_events_config = vllm_config.kv_events_config
     cache_dtype = (
         vllm_config.model_config.dtype
@@ -320,4 +458,7 @@ def build_offloading_config(
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
+        packed_group_byte_ranges=packed_ranges,
+        packed_pcp_replicated_groups=packed_pcp_replicated_groups,
+        packed_pcp_single_copy_host=packed_pcp_single_copy_host,
     )

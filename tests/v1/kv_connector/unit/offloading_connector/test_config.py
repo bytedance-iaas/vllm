@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for translating vLLM cache metadata to native offloading config."""
 
+import json
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -9,7 +10,14 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import MockOffloadingSpec
-from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    KVTransferConfig,
+    ModelConfig,
+    ParallelConfig,
+    VllmConfig,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
@@ -37,6 +45,87 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+
+
+@pytest.mark.parametrize(
+    ("tiers", "certified", "error"),
+    [
+        ([], True, None),
+        ([], False, "certified (packed KV groups|EIC layout)"),
+        ([{"type": "fs"}], True, "certified EIC layout"),
+        ([{"type": "eic"}], True, "certified EIC layout"),
+        ([{"type": "eic", "canonical_replicated_pages": True}], True, None),
+    ],
+)
+def test_single_copy_host_l2_certifies_the_same_packed_pages_with_or_without_eic(
+    tmp_path, tiers, certified, error
+):
+    model_metadata = {
+        "model_type": "gpt2",
+        "architectures": ["GPT2LMHeadModel"],
+        "n_head": 1,
+        "n_layer": 1,
+        "n_embd": 16,
+        "n_positions": 128,
+        "vocab_size": 128,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(model_metadata))
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), dtype="float16"),
+        device_config=DeviceConfig(device="cpu"),
+        cache_config=CacheConfig(block_size=128, enable_prefix_caching=True),
+        parallel_config=ParallelConfig(
+            prefill_context_parallel_size=8, distributed_executor_backend="mp"
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "cpu_bytes_to_use": 64 * 1024**3,
+                "packed_pcp_single_copy_host": True,
+                "secondary_tiers": tiers,
+            },
+        ),
+    )
+    layers = [
+        f"language_model.model.layers.{layer}.attn{suffix}"
+        for layer in (2, 8, 14, 20)
+        for suffix in ("", ".indexer.k_cache")
+    ]
+    spans = [
+        (0, 37376),
+        (37440, 74816),
+        (74880, 112256),
+        (112320, 120768),
+        (120960, 129408),
+        (129600, 138048),
+        (138240, 212992),
+        (213120, 230016),
+    ]
+    kv_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=4 * 230400,
+                layers=[layer],
+                layer_stride=hi - lo,
+                block_stride=230400,
+                offset=lo,
+                packed_page_payload_bytes=hi - lo,
+            )
+            for layer, (lo, hi) in zip(layers, spans, strict=True)
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layers, _mla_spec(block_size=128))],
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            build_offloading_config(vllm_config, kv_config, dsv41_full_prefill_pcp=certified)
+        return
+
+    config = build_offloading_config(vllm_config, kv_config, dsv41_full_prefill_pcp=certified)
+    assert config.packed_pcp_single_copy_host
+    assert config.packed_pcp_replicated_groups == (0,)
+    assert config.packed_group_byte_ranges == ((0, tuple(spans)),)
 
 
 def _make_vllm_config(

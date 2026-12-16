@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterator
+import os
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import cache
 
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
@@ -16,11 +19,17 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
 from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import nvfp4_block_scale_interleave
+from vllm.utils.torch_utils import current_stream
 from vllm.v1.worker.ubatching import (
     dbo_enabled,
     dbo_switch_to_compute_sync,
     dbo_yield_and_switch_from_compute_to_comm,
 )
+
+
+@cache
+def _pcp_combine_stream(device: torch.device) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device)
 
 
 def _quantize_and_setup_dispatch(
@@ -32,6 +41,16 @@ def _quantize_and_setup_dispatch(
     if defer_input_quant:
         a1q = a1
         a1q_scale = None
+    elif getattr(quant_config, "pre_dispatch_mx", False):
+        from vllm.model_executor.layers.quantization.utils.humming.moe import (
+            HummingMoEQuantConfig,
+        )
+
+        assert isinstance(quant_config, HummingMoEQuantConfig)
+        a1q, a1q_scale = quant_config.quantize_mx_for_dispatch(a1)
+        # The packed int32 scales keep their native row order through gather
+        # and expert permutation, without unpacking the E8M0 exponents.
+        return a1q, [a1q_scale], a1q_scale
     else:
         input_sf = (
             quant_config.a1_gscale
@@ -98,6 +117,18 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # hidden_states and writes the gathered result back to the context so
         # experts can use the per-rank-local mapping.
         self._lora_context = None
+        cfg = get_current_vllm_config_or_none()
+        self._pcp_overlap_finalize = (
+            os.getenv("VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE") == "1"
+            and cfg is not None
+            and cfg.is_dsv41_full_prefill_pcp_mooncake
+            and cfg.model_config.enforce_eager
+            and cfg.lora_config is None
+            and not cfg.parallel_config.enable_dbo
+            and not cfg.parallel_config.enable_eplb
+            and cfg.parallel_config.all2all_backend == "allgather_reducescatter"
+            and current_platform.is_cuda()
+        )
 
     def set_lora_context(self, ctx) -> None:
         self._lora_context = ctx
@@ -148,6 +179,37 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # supports_async() stays False: it also selects MK-internal
         # shared-expert overlap. Only validated on ROCm so far.
         return current_platform.is_rocm()
+
+    def supports_async_finalize(self) -> bool:
+        return self._pcp_overlap_finalize
+
+    def finalize_async(
+        self,
+        output: torch.Tensor,
+        fused_expert_output: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        apply_router_weight_on_input: bool,
+        weight_and_reduce_impl: mk.TopKWeightAndReduce,
+    ) -> Callable[[], None]:
+        assert self._pcp_overlap_finalize and not dbo_enabled()
+        compute = current_stream()
+        comm = _pcp_combine_stream(output.device)
+        comm.wait_stream(compute)
+        try:
+            with torch.cuda.stream(comm):
+                self.finalize(
+                    output,
+                    fused_expert_output,
+                    topk_weights,
+                    topk_ids,
+                    apply_router_weight_on_input,
+                    weight_and_reduce_impl,
+                )
+        except BaseException:
+            compute.wait_stream(comm)
+            raise
+        return lambda: compute.wait_stream(comm)
 
     @contextmanager
     def _comm_region(self) -> Iterator[None]:

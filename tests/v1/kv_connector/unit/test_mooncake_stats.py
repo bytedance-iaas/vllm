@@ -30,6 +30,19 @@ def test_is_empty_on_fresh_stats():
     assert stats.num_successful_transfers == 0
 
 
+def test_pin_snapshots_preserve_rank_identity_through_aggregation():
+    first = MooncakeKVConnectorStats()
+    first.record_pin_snapshot(worker_rank=2, active=4, aged=1)
+    snapshot = first.clone_and_reset()
+    assert first.is_empty()
+    assert not snapshot.is_empty()
+    second = MooncakeKVConnectorStats()
+    second.record_pin_snapshot(worker_rank=5, active=0, aged=0)
+    snapshot.aggregate(second)
+    assert snapshot.data["pin_samples"] == [(2, 4, 1), (5, 0, 0)]
+    assert snapshot.num_successful_transfers == 0
+
+
 def test_record_transfer_and_reduce():
     stats = MooncakeKVConnectorStats()
     # 1 MB transfer in 1 ms -> 1000 MB/s throughput

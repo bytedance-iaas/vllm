@@ -27,6 +27,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingHistogramMetadata,
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+from vllm.v1.kv_offload.tiering import eic
 from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
 
 LOAD_BYTES = _TransferMetricName.LOAD_BYTES
@@ -715,6 +716,29 @@ def test_prom_metrics_registers_tiering_metrics_from_spec():
         TieringOffloadingMetrics.CHUNK_QUERIES
     ]
     assert metric.kwargs["labelnames"] == ["model_name", "engine", "tier"]
+
+
+def test_prom_metrics_publishes_the_eic_read_progress_counter(monkeypatch):
+    monkeypatch.setattr(eic, "edge_counters", lambda: True)
+    prom_metrics = OffloadPromMetrics(
+        vllm_config=_FakeVllmConfig(
+            store_threshold=0,
+            extra_config={
+                "spec_name": "TieringOffloadingSpec",
+                "secondary_tiers": [{"type": "eic"}],
+            },
+        ),
+        metric_types={Gauge: _FakeMetric, Counter: _FakeMetric, Histogram: _FakeMetric},
+        labelnames=["model_name", "engine"],
+        per_engine_labelvalues={0: ["model", "0"]},
+    )
+    stats = OffloadingConnectorStats()
+    name = eic._READ_PROGRESS_DECISION
+    stats.increase_counter(name, 2, ("continue",))
+    stats.increase_counter(name, 1, ("retire",))
+    prom_metrics.observe(stats.data)
+    assert prom_metrics.offloading_metrics[(0, name, ("continue",))].increments == [2]
+    assert prom_metrics.offloading_metrics[(0, name, ("retire",))].increments == [1]
 
 
 def test_aggregate_into_empty_stats():

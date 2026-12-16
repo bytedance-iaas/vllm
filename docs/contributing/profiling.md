@@ -129,6 +129,11 @@ bounds do not apply to the AsyncLLM frontend CPU profiler, which records from
 after the worker reaches `max_iterations`; starting another session before
 stopping the current one returns HTTP 409.
 
+Set `"skip_empty_steps": true` in `--profiler-config` to defer worker profiling
+until the scheduler supplies tokens and to exclude zero-token steps from the
+delay and collection limits. Workers count steps from their own scheduler
+output. Use `"ignore_frontend": true` to disable the separate frontend trace.
+
 ## Profile with Triton Proton
 
 [Proton](https://github.com/triton-lang/triton/tree/main/third_party/proton)

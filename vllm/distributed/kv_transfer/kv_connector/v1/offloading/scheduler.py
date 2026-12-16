@@ -6,7 +6,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import chain, islice
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
@@ -61,10 +61,26 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+from vllm.v1.observability.level import (
+    ENGINE_LEVEL,
+    ObsLevel,
+    detailed_transfers,
+    edge_counters,
+    runtime_allows,
+    runtime_details,
+)
+from vllm.v1.observability.request_stages import RequestStage
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
+if TYPE_CHECKING:
+    from vllm.v1.kv_offload.tiering.eic import EicTierManager
+    from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
+
 logger = init_logger(__name__)
+_DETAILED_OFFLOAD_METRICS = detailed_transfers()
+_EDGE_COUNTERS = edge_counters()
+_LOAD_STAGE_CAPABLE = ENGINE_LEVEL == ObsLevel.L2_STAGE
 
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
@@ -549,6 +565,9 @@ def _create_req_context(req: Request) -> ReqContext:
         kv_transfer_params=params,
         kv_hints=req.kv_hints,
         load_tier_filter=load_filter,
+        prompt_tokens=req.num_prompt_tokens,
+        stage_span=req.stage_span,
+        eic_prefetch_ticket=req.eic_prefetch_ticket,
     )
 
 
@@ -783,6 +802,7 @@ class OffloadingConnectorScheduler:
         hit_count = 0
         defer_lookup = False
         for local_idx, key in enumerate(keys):
+            req_context.lookup_prefix_blocked = False
             result = self.manager.lookup(key, req_context)
             match result:
                 case LookupResult.HIT | LookupResult.HIT_PENDING:
@@ -795,6 +815,8 @@ class OffloadingConnectorScheduler:
                     hit_count += 1
                     defer_lookup |= result is LookupResult.HIT_PENDING
                 case LookupResult.RETRY:
+                    if req_context.lookup_prefix_blocked:
+                        return None
                     # Don't break: keep scanning to let manager kick off
                     # async lookups (until a miss is detected).
                     defer_lookup = True
@@ -1194,8 +1216,8 @@ class OffloadingConnectorScheduler:
             )
         return True, False
 
-    def on_new_request(self, request: Request) -> None:
-        """Called when a new request is added to the scheduler."""
+    def on_new_request(self, request: Request) -> RequestOffloadState:
+        """Register the request and return its offloading state."""
         req_context = _create_req_context(request)
         with self._manager_locked():
             offloading_context = self.manager.on_new_request(req_context)
@@ -1206,6 +1228,25 @@ class OffloadingConnectorScheduler:
             offloading_context=offloading_context,
         )
         self._req_status[request.request_id] = req_status
+        return req_status
+
+    def has_ready_serial_eic_load(self, request: Request, tier: "EicTierManager") -> bool:
+        if (
+            self._chunks_being_loaded is None
+            or self._chunks_being_loaded
+            or self._current_batch_load_jobs
+            or self._reset_fence
+        ):
+            return False
+        context = self._req_status[request.request_id].req_context
+        endpoints = tier.admission_ready_endpoints(context)
+        if endpoints is None:
+            return False
+        # Share the step lock with the normal lookup and slot allocation.
+        # They still validate all interior keys and retain transfer ownership.
+        self._acquire_step()
+        primary = cast("TieringOffloadingManager", self.manager).primary_tier
+        return all(primary.lookup(key, context) is LookupResult.HIT for key in endpoints)
 
     def get_num_new_matched_tokens(
         self,
@@ -1253,22 +1294,25 @@ class OffloadingConnectorScheduler:
 
         req_status.update_offload_keys()
         req_status.num_locally_computed_tokens = num_computed_tokens
+        req_status.req_context.local_cache_hit_tokens = num_computed_tokens
 
         num_hit_tokens: int | None
         if request.skip_reading_prefix_cache:
             num_hit_tokens = 0
         else:
-            lookup_start = time.monotonic()
+            detail_lookup = _DETAILED_OFFLOAD_METRICS and runtime_details()
+            lookup_start = time.monotonic() if detail_lookup else None
             num_hit_tokens = self._lookup(req_status, max_num_new_tokens)
-            self._connector_stats.observe_histogram(
-                _ConnectorMetricName.LOOKUP_SYNC_DELAY,
-                time.monotonic() - lookup_start,
-            )
-            if num_hit_tokens is None:
-                if req_status.deferred_lookup_start_time is None:
-                    req_status.deferred_lookup_start_time = lookup_start
-            else:
-                self._maybe_observe_lookup_async_delay(req_status)
+            if lookup_start is not None:
+                self._connector_stats.observe_histogram(
+                    _ConnectorMetricName.LOOKUP_SYNC_DELAY,
+                    time.monotonic() - lookup_start,
+                )
+                if num_hit_tokens is None:
+                    if req_status.deferred_lookup_start_time is None:
+                        req_status.deferred_lookup_start_time = lookup_start
+                else:
+                    self._maybe_observe_lookup_async_delay(req_status)
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
 
         sync_load = self._reserve_sync_load(
@@ -1295,6 +1339,14 @@ class OffloadingConnectorScheduler:
         # Overestimates sliding-window and recurrent groups, which load less.
         num_bytes = num_hit_tokens * self.config.kv_bytes_per_token
         budget = self.config.sync_load_budget_bytes
+        if _LOAD_STAGE_CAPABLE and runtime_allows(ObsLevel.L2_STAGE):
+            logger.info(
+                "KV sync-load budget request=%s at_ns=%d hit_tokens=%d "
+                "charged_bytes_per_token=%d charged_bytes=%d remaining_bytes=%d",
+                req_id, time.monotonic_ns(), num_hit_tokens,
+                self.config.kv_bytes_per_token, num_bytes,
+                budget - self._current_batch_sync_load_bytes,
+            )
         if self._current_batch_sync_load_bytes + num_bytes > budget:
             return False
         self._current_batch_sync_load_bytes += num_bytes
@@ -1483,6 +1535,17 @@ class OffloadingConnectorScheduler:
             dst_spec=dst_spec,
             sync=sync_load,
         )
+        if _LOAD_STAGE_CAPABLE and runtime_allows(ObsLevel.L2_STAGE):
+            logger.info(
+                "KV scheduled load request=%s job=%d at_ns=%d sync=%s "
+                "charged_bytes_per_token=%d host_chunks=%d "
+                "gpu_blocks_by_group=%s block_start_by_group=%s",
+                request.request_id, load_job_id, time.monotonic_ns(), sync_load,
+                self.config.kv_bytes_per_token, len(keys_to_load),
+                group_sizes, block_indices,
+            )
+        if (span := req_status.req_context.stage_span) is not None:
+            span.mark_first(RequestStage.HOST_TO_DEVICE_SCHEDULED)
         # a load can only be issued when no other jobs are pending.
         assert not req_status.transfer_jobs
         req_status.transfer_jobs.add(load_job_id)
@@ -1509,6 +1572,22 @@ class OffloadingConnectorScheduler:
         for req_id, block_id_groups, is_full_table in yield_req_data(scheduler_output):
             req_status = self._req_status[req_id]
             req_status.update_offload_keys()
+            if _EDGE_COUNTERS and (
+                span := req_status.req_context.eic_recompute_span
+            ) is not None:
+                start = req_status.req.num_computed_tokens
+                end = start + scheduler_output.num_scheduled_tokens.get(req_id, 0)
+                tokens = min(span[1], end) - max(span[0], start)
+                if tokens > 0:
+                    self._connector_stats.increase_counter(
+                        _ConnectorMetricName.EIC_FALLBACK_RECOMPUTE,
+                        tokens,
+                        labelvalues=("read_unavailable",),
+                    )
+                if end > span[0]:
+                    req_status.req_context.eic_recompute_span = (
+                        (end, span[1]) if end < span[1] else None
+                    )
 
             if is_full_table:
                 for group_state in req_status.group_states:
@@ -2238,10 +2317,11 @@ class OffloadingConnectorScheduler:
                     _TransferMetricName.LOAD_BYTES,
                     meta.transfer_stats.load.bytes,
                 )
-                transfer_stats.increase_counter(
-                    _TransferMetricName.LOAD_TIME,
-                    meta.transfer_stats.load.time,
-                )
+                if _DETAILED_OFFLOAD_METRICS and runtime_details():
+                    transfer_stats.increase_counter(
+                        _TransferMetricName.LOAD_TIME,
+                        meta.transfer_stats.load.time,
+                    )
                 for size in meta.transfer_stats.load.sizes:
                     transfer_stats.observe_histogram(
                         _TransferMetricName.LOAD_SIZE, size
@@ -2251,10 +2331,11 @@ class OffloadingConnectorScheduler:
                     _TransferMetricName.STORE_BYTES,
                     meta.transfer_stats.store.bytes,
                 )
-                transfer_stats.increase_counter(
-                    _TransferMetricName.STORE_TIME,
-                    meta.transfer_stats.store.time,
-                )
+                if _DETAILED_OFFLOAD_METRICS and runtime_details():
+                    transfer_stats.increase_counter(
+                        _TransferMetricName.STORE_TIME,
+                        meta.transfer_stats.store.time,
+                    )
                 for size in meta.transfer_stats.store.sizes:
                     transfer_stats.observe_histogram(
                         _TransferMetricName.STORE_SIZE, size
@@ -2291,6 +2372,8 @@ class OffloadingConnectorScheduler:
                 self.manager.complete_store(job_status.keys, req_status.req_context)
             else:
                 self.manager.complete_load(job_status.keys, req_status.req_context)
+                if (span := req_status.req_context.stage_span) is not None:
+                    span.mark(RequestStage.HOST_TO_DEVICE_ACK)
                 if self._chunks_being_loaded:
                     self._chunks_being_loaded.difference_update(job_status.keys)
             if self._block_id_to_pending_jobs:

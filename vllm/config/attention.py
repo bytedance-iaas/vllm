@@ -90,6 +90,12 @@ class AttentionConfig:
     CuTe DSL requires FP8 queries for head dimension 192 and does not support
     head dimension 256. New-token prefill always uses TRTLLM."""
 
+    dsv41_sm120_nvfp4_mla_backend: Literal["auto", "cake", "inline"] = "auto"
+    """Mixed NVFP4 sparse MLA implementation for DeepSeek V4.1 on SM120.
+    Auto keeps the existing connector-based selection. Explicit choices are
+    independent of the KV connector role.
+    """
+
     indexer_kv_dtype: IndexerKVDType | str = "auto"
     """Data type for the sparse-attention indexer K cache. "auto" picks the
     model's default (bf16 for MiniMax M3, fp8 for the DeepSeek sparse

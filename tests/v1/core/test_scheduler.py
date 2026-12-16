@@ -7842,6 +7842,77 @@ def test_ec_connector_pending_prefetch_only_checks_future_mm_features():
     )
 
 
+@pytest.mark.parametrize(
+    ("enabled", "head_ready", "async_load", "admitted"),
+    [(False, True, True, False), (True, False, True, False),
+     (True, True, False, False), (True, True, True, True)],
+)
+@pytest.mark.skip_global_cleanup
+def test_serial_eic_load_only_admits_the_head_of_a_full_step(
+    tmp_path, enabled, head_ready, async_load, admitted
+):
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}'
+    )
+    block_size = 16
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_num_batched_tokens=block_size,
+        num_blocks=80,
+        use_kv_connector=mock_kv(matched_tokens=block_size, is_async=True),
+    )
+    scheduler.eic_serial_load_when_full = enabled
+    connector = scheduler.connector
+    assert connector is not None
+    running, head, later = create_requests(
+        num_requests=3,
+        num_tokens=block_size * 5,
+        block_size=block_size,
+        req_ids=["running", "head", "later"],
+    )
+    connector.has_ready_serial_eic_load = Mock(
+        side_effect=lambda req: req is later or (head_ready and req is head)
+    )
+    connector.get_num_new_matched_tokens = Mock(
+        side_effect=lambda req, _: (block_size, async_load)
+        if req in (head, later)
+        else (0, False)
+    )
+    connector.update_state_after_alloc = Mock()
+    scheduler.add_request(running)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {running.request_id: block_size}
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(
+            req_ids=[running.request_id],
+            req_id_to_index={running.request_id: 0},
+            sampled_token_ids=[[]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    connector.get_num_new_matched_tokens.reset_mock()
+    connector.update_state_after_alloc.reset_mock()
+    scheduler.add_request(head)
+    scheduler.add_request(later)
+
+    full = scheduler.schedule()
+
+    assert full.num_scheduled_tokens == {running.request_id: block_size}
+    assert not full.scheduled_new_reqs
+    assert list(scheduler.waiting) == ([later] if admitted else [head, later])
+    assert head.status == (
+        RequestStatus.WAITING_FOR_REMOTE_KVS if admitted else RequestStatus.WAITING
+    )
+    assert later.status == RequestStatus.WAITING
+    assert connector.has_ready_serial_eic_load.call_count == int(enabled)
+    assert connector.get_num_new_matched_tokens.call_count == int(enabled and head_ready)
+    assert connector.update_state_after_alloc.call_count == int(admitted)
+
+
 def test_async_load_reservation_prevents_wedge_e2e():
     """Same wedge scenario as PR #40968's lateral-preemption e2e test, but
     resolved by reservation-based admission control instead of preemption.

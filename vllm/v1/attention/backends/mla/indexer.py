@@ -27,6 +27,7 @@ from vllm.platforms import current_platform
 from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import (
+    get_paged_mqa_kernel_page_size,
     get_paged_mqa_logits_metadata,
     get_paged_mqa_page_sizes,
     has_deep_gemm,
@@ -525,6 +526,11 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     max_local_total_seq_lens: int = 0
 
     pcp_deinterleave_idx: torch.Tensor | None = None
+    # Single-request ragged metadata for FlashInfer's fused SM120 prefill
+    # indexer. Multi-request chunks keep using the existing DeepGEMM + top-k
+    # path until their query segments can be represented without extra copies.
+    flashinfer_cu_seqlens_q: torch.Tensor | None = None
+    flashinfer_q_causal_offsets: torch.Tensor | None = None
 
 
 class BuildPrefillChunkMetadataKernel(
@@ -776,11 +782,13 @@ class DeepSeekV32IndexerDecodeMetadata:
     decode_lens: torch.Tensor
     requires_padding: bool
     schedule_metadata: torch.Tensor
+    kernel_block_table: torch.Tensor | None = None
     global_seq_lens: torch.Tensor | None = None
     per_req_decode_lens: torch.Tensor | None = None
     decode_is_uniform: bool = True
     write_max_decode_len: int = 0
     indices: torch.Tensor | None = None
+    kernel_page_size: int | None = None
 
 
 @dataclass
@@ -1097,6 +1105,22 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             else 0
         )
         self.indexer_uses_fp4 = dsa_indexer_uses_fp4(self.vllm_config)
+        self.use_ragged_for_paged_rows = (
+            self.indexer_uses_fp4
+            and current_platform.is_device_capability_family(120)
+            and self.vllm_config.is_dsv41_full_prefill_mooncake
+            and not self.use_pcp
+            and self.kv_cache_spec.num_states not in get_paged_mqa_page_sizes()
+        )
+        storage_page_size = self.kv_cache_spec.num_states
+        self.indexer_kernel_page_size = (
+            get_paged_mqa_kernel_page_size(storage_page_size)
+            if self.indexer_uses_fp4
+            and current_platform.is_device_capability_family(120)
+            and not self.use_ragged_for_paged_rows
+            else storage_page_size
+        )
+        self.indexer_page_split = storage_page_size // self.indexer_kernel_page_size
 
         next_n = self.num_speculative_tokens + 1
         self.decode_threshold = next_n
@@ -1171,6 +1195,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             dtype=torch.int32,
             device=self.device,
         )
+        self.kernel_block_table_buffer = torch.zeros(
+            (
+                scheduler_config.max_num_batched_tokens,
+                block_table_width * self.indexer_page_split,
+            ),
+            dtype=torch.int32,
+            device=self.device,
+        )
 
         # See: DeepGMM/csrc/apis/attention.hpp. Sized for one slot per SM;
         # build() narrows it to whatever the kernel actually schedules.
@@ -1241,6 +1273,16 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         out = self.decode_seq_lens_buffer[:num_decodes]
         out.copy_(local_seq_lens)
         return out
+
+    def _kernel_block_table_buffer(
+        self, block_table: torch.Tensor
+    ) -> torch.Tensor | None:
+        if self.indexer_page_split == 1:
+            return None
+        rows, columns = block_table.shape
+        return self.kernel_block_table_buffer[
+            :rows, : columns * self.indexer_page_split
+        ]
 
     def _prepare_decode_tensors(
         self,
@@ -1550,14 +1592,26 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 decode=None,
             )
 
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(
-                common_attn_metadata,
-                decode_threshold=self.decode_threshold,
-                require_uniform=not (self.use_flattening or self.supports_varlen),
-                treat_short_extends_as_decodes=not self.use_pcp,
+        if self.use_ragged_for_paged_rows:
+            # SM120 paged logits cannot score 128-state MXFP4 pages. Splitting
+            # a view would address the wrong scales: values and scales occupy
+            # separate regions of each physical page. The ragged scorer uses
+            # the ordinary gather from the original page layout.
+            logger.info_once(
+                "Using ragged MXFP4 indexer for %d-state SM120 Prefill pages",
+                self.kv_cache_spec.num_states,
             )
-        )
+            num_decodes, num_prefills = 0, num_reqs
+            num_decode_tokens, num_prefill_tokens = 0, num_tokens
+        else:
+            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+                split_decodes_and_prefills(
+                    common_attn_metadata,
+                    decode_threshold=self.decode_threshold,
+                    require_uniform=not (self.use_flattening or self.supports_varlen),
+                    treat_short_extends_as_decodes=not self.use_pcp,
+                )
+            )
 
         assert num_decodes + num_prefills == num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
@@ -1821,12 +1875,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             if seq_lens.dim() == 1:
                 seq_lens = seq_lens.unsqueeze(-1)
 
+            kernel_block_table = self._kernel_block_table_buffer(block_table)
+
             # DeepGEMM is required for the paged MQA logits on CUDA devices
             schedule_metadata = self.scheduler_metadata_buffer
             if current_platform.is_cuda() and has_deep_gemm():
                 metadata = get_paged_mqa_logits_metadata(
                     seq_lens,
-                    self.kv_cache_spec.num_states,
+                    self.indexer_kernel_page_size,
                     self.num_sms,
                     indices=decode_indices,
                 )
@@ -1835,11 +1891,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
             decode_metadata = DeepSeekV32IndexerDecodeMetadata(
                 block_table=block_table,
+                kernel_block_table=kernel_block_table,
                 seq_lens=seq_lens,
                 decode_lens=decode_lens,
                 requires_padding=requires_padding,
                 schedule_metadata=schedule_metadata,
                 indices=decode_indices,
+                kernel_page_size=self.indexer_kernel_page_size,
                 global_seq_lens=global_seq_lens_for_decode,
                 per_req_decode_lens=self.per_req_decode_lens_buffer[:num_decodes],
                 decode_is_uniform=write_is_uniform,
@@ -1876,9 +1934,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         assert self.dcp_world_size == 1
 
         # One query token per request, so the per-token decode block table is
-        # the request block table (at the indexer kernel's page size). build()
-        # may copy it into a builder buffer, so re-derive it for this batch.
-        decode.block_table.copy_(metadata.block_table[: metadata.num_decode_tokens])
+        # the request's physical block table. The forward path maps it to the
+        # indexer kernel's page axis after seeing the actual KV-cache stride.
+        block_table = metadata.block_table[: metadata.num_decode_tokens]
+        decode.block_table.copy_(block_table)
         if decode.indices is not None:
             decode.indices.copy_(self.arange_buffer[: metadata.num_decode_tokens])
         if decode.per_req_decode_lens is not None:
@@ -1908,7 +1967,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         if current_platform.is_cuda() and has_deep_gemm():
             schedule_metadata = get_paged_mqa_logits_metadata(
                 decode.seq_lens,
-                self.kv_cache_spec.num_states,
+                self.indexer_kernel_page_size,
                 self.num_sms,
                 indices=decode.indices,
             )
@@ -2024,6 +2083,32 @@ def build_prefill_chunk_metadata(
 
     pcp_deinterleave_idx = pcp_plan.deinterleave_idx if pcp_plan is not None else None
 
+    flashinfer_cu_seqlens_q = None
+    flashinfer_q_causal_offsets = None
+    if num_reqs == 1 and dcp_world_size == 1:
+        flashinfer_cu_seqlens_q = async_tensor_h2d(
+            [0, output_query_len], dtype=torch.int32, device=device
+        )
+        # FlashInfer defines visibility as
+        # floor((q_causal_offset + row + 1) / compress_ratio). The existing
+        # row-bound kernel uses the same expression with start_pos + qs_start.
+        flashinfer_q_causal_offsets = uncompressed_seq_lens[
+            start_idx : start_idx + 1
+        ].to(torch.int64)
+        flashinfer_q_causal_offsets.sub_(total_query_len - qs_start)
+    elif (
+        num_reqs > 1
+        and dcp_world_size == 1
+        and qs_start == 0
+        and qs_stop == total_query_len
+    ):
+        # The request chunker emits whole requests when it can fit more than
+        # one. Keep the original per-request query starts and causal lengths.
+        flashinfer_cu_seqlens_q = query_start_loc.to(torch.int32)
+        flashinfer_q_causal_offsets = uncompressed_seq_lens[start_idx:end_idx].to(
+            torch.int64
+        ) - torch.diff(query_start_loc)
+
     token_start = query_start_loc_cpu[start_idx].item()
     if query_slice is not None:
         token_end = token_start + qs_stop
@@ -2048,6 +2133,8 @@ def build_prefill_chunk_metadata(
         local_cu_seq_lens=local_cu_seq_lens,
         local_total_seq_lens=local_total_seq_lens,
         max_local_total_seq_lens=max_local_total_seq_lens,
+        flashinfer_cu_seqlens_q=flashinfer_cu_seqlens_q,
+        flashinfer_q_causal_offsets=flashinfer_q_causal_offsets,
     )
 
 

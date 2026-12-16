@@ -9,6 +9,7 @@ import torch
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
@@ -28,6 +29,8 @@ from vllm.v1.kv_cache_interface import (
     ChunkedLocalAttentionSpec,
     CircularBufferSpec,
     FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
     MambaSpec,
     RSWASpec,
     SlidingWindowSpec,
@@ -339,6 +342,155 @@ def get_chunked_local_attention_manager(
         needs_kv_cache_zeroing=needs_kv_cache_zeroing,
         max_admission_blocks_per_request=10**9,
     )
+
+
+def test_pd_page_hold_guards_allocator_growth_and_terminal_retries():
+    spec = FullAttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    manager = KVCacheManager(
+        KVCacheConfig(
+            num_blocks=12,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["full"], spec)],
+        ),
+        max_model_len=128,
+        scheduler_block_size=4,
+        hash_block_size=4,
+        enable_caching=False,
+    )
+    assert manager.reserve_pd_pages("t", 24, 0) == 6
+    assert manager.reserve_pd_pages("t", 24, 0) == 6
+    assert manager.reserve_pd_pages("too-big", 24, 0) is None
+    with pytest.raises(ValueError, match="changed its token budget"):
+        manager.reserve_pd_pages("t", 32, 0)
+    unrelated = Request(
+        request_id="other",
+        prompt_token_ids=list(range(24)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+    )
+    leased = Request(
+        request_id="owner",
+        prompt_token_ids=list(range(23)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+    )
+    assert manager.allocate_slots(unrelated, num_new_tokens=24) is None
+    assert not manager.bind_pd_pages("t", "owner", 23)
+    assert manager.bind_pd_pages("t", "owner", 24)
+    assert not manager.bind_pd_pages("t", "other", 24)
+    free_before = manager.block_pool.get_num_free_blocks()
+    assert (
+        manager.allocate_slots(
+            leased,
+            num_new_tokens=0,
+            num_external_computed_tokens=8,
+            delay_cache_blocks=True,
+        )
+        is not None
+    )
+    assert manager.get_pd_transport_pin_count("t") == 2
+    assert manager.allocate_slots(unrelated, num_new_tokens=24) is None
+    assert not manager.release_pd_pages("t")
+    manager.free(leased)
+    assert not manager.get_blocks(leased.request_id).blocks[0]
+    assert manager.block_pool.get_num_free_blocks() == free_before - 2
+    assert manager.get_pd_transport_pin_count("t") == 2
+    assert manager.release_pd_pages("t")
+    assert manager.block_pool.get_num_free_blocks() == free_before
+    assert manager.get_pd_transport_pin_count("t") == 0
+    assert manager.release_pd_pages("t")
+    with pytest.raises(ValueError, match="already settled"):
+        manager.reserve_pd_pages("t", 24, 0)
+    assert manager.allocate_slots(unrelated, num_new_tokens=24) is not None
+
+
+def test_pd_page_holds_credit_a_physically_shared_prefix_after_adoption():
+    init_none_hash(sha256)
+    spec = FullAttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    manager = KVCacheManager(
+        KVCacheConfig(
+            num_blocks=16,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["full"], spec)],
+        ),
+        max_model_len=128,
+        scheduler_block_size=4,
+        hash_block_size=4,
+    )
+
+    def make_request(name):
+        return Request(
+            request_id=name,
+            prompt_token_ids=list(range(12)),
+            sampling_params=SamplingParams(max_tokens=12),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(4, sha256),
+        )
+
+    a, b = make_request("a"), make_request("b")
+    assert manager.reserve_pd_pages("hold-a", 24, 0) == 6
+    assert manager.bind_pd_pages("hold-a", "a", 24)
+    assert manager.allocate_slots(a, num_new_tokens=8) is not None
+    assert manager.reserve_pd_pages("hold-b", 24, 0) == 6
+    assert manager.bind_pd_pages("hold-b", "b", 24)
+    assert manager.reserve_pd_pages("extra", 20, 0) is None
+    prefix, count, _ = manager.get_computed_blocks(b)
+    assert count == 8
+    assert (
+        manager.allocate_slots(
+            b,
+            num_new_tokens=0,
+            num_new_computed_tokens=count,
+            new_computed_blocks=prefix,
+        )
+        is not None
+    )
+    assert manager.get_block_ids(a.request_id) == manager.get_block_ids(b.request_id)
+    assert (
+        manager.get_pd_page_group_limits((b.request_id,))[0]["shared_by_transfer"] == 2
+    )
+    assert manager.reserve_pd_pages("extra", 20, 0) == 5
+    manager.free(a)
+    assert manager.release_pd_pages("hold-a")
+    assert len(manager.get_block_ids(b.request_id)[0]) == 2
+
+
+def test_pd_page_envelope_distinguishes_full_sliding_and_ring():
+    shape = dict(num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    full = FullAttentionSpec(block_size=128, **shape)
+    sliding = SlidingWindowSpec(block_size=32, sliding_window=128, **shape)
+    ring = CircularBufferSpec(block_size=8, **shape)
+    specs = [sliding] * 4 + [full, ring]
+    manager = KVCacheManager(
+        KVCacheConfig(
+            num_blocks=96_000,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec([f"layer{i}"], spec) for i, spec in enumerate(specs)
+            ],
+        ),
+        max_model_len=1_048_576,
+        max_in_flight_tokens=1024,
+        scheduler_block_size=128,
+        hash_block_size=8,
+        enable_caching=False,
+    )
+    groups = manager.get_pd_page_group_limits()
+    assert [group["mode"] for group in groups] == ["sliding_window"] * 4 + [
+        "full",
+        "ring",
+    ]
+    assert [group["max_blocks_per_request"] for group in groups] == [37] * 4 + [None, 1]
+    ring_manager = manager.coordinator.single_type_managers[-1]
+    ring_manager.allocate_external_computed_blocks("cold", 0, 1_044_479)
+    assert (
+        manager.get_pd_page_group_limits(("cold", "cold"))[-1]["held_by_transfer"] == 1
+    )
+    assert manager.get_pd_page_group_limits()[-1]["held_by_transfer"] == 0
 
 
 def test_circular_buffer_allocates_one_block_for_the_request_lifetime():

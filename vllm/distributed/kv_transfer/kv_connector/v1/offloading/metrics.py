@@ -21,8 +21,10 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+from vllm.v1.observability.level import detailed_transfers, runtime_details
 
 logger = init_logger(__name__)
+_RECORD_HISTOGRAMS = detailed_transfers()
 
 KV_OFFLOAD_CONFIG_INFO = "vllm:kv_offload_config_info"
 
@@ -53,6 +55,7 @@ class _ConnectorMetricName:
     LOOKUP_SYNC_DELAY = "vllm:kv_offload_lookup_sync_delay_seconds"
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_lookup_async_delay_seconds"
     ALLOCATION_FAILURE = "vllm:kv_offload_allocation_failure"
+    EIC_FALLBACK_RECOMPUTE = "vllm:eic_fallback_recompute_tokens"
 
 
 class _TransferType:
@@ -79,6 +82,10 @@ TRANSFER_SIZE_BUCKETS = (
 
 def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
     return {
+        _ConnectorMetricName.EIC_FALLBACK_RECOMPUTE: OffloadingCounterMetadata(
+            documentation="Prompt tokens recomputed after a failed EIC read.",
+            labelnames=("reason",),
+        ),
         _TransferMetricName.LOAD_BYTES: OffloadingCounterMetadata(
             documentation="Total bytes loaded from offload storage to GPU.",
         ),
@@ -363,6 +370,8 @@ class OffloadingConnectorStats(KVConnectorStats):
         labelvalues: tuple[str, ...] = (),
     ) -> None:
         """Record a histogram observation on the stats payload."""
+        if not _RECORD_HISTOGRAMS or not runtime_details():
+            return
         self._types.setdefault(histogram_name, _MetricType.HISTOGRAM)
         histogram_values = self._values.setdefault(histogram_name, {})
         histogram_values.setdefault(labelvalues, []).append(histogram_value)
@@ -377,6 +386,7 @@ class OffloadPromMetrics(KVConnectorPromMetrics):
         per_engine_labelvalues: dict[int, list[object]],
     ):
         super().__init__(vllm_config, metric_types, labelnames, per_engine_labelvalues)
+        self._observe_histograms = detailed_transfers()
         # (engine_idx, transfer_type) -> (metric with bounded labels)
         self.histogram_transfer_size: dict[tuple[int, str], PromMetricT] = {}
         self.counter_kv_bytes: dict[tuple[int, str], PromMetricT] = {}
@@ -608,6 +618,8 @@ class OffloadPromMetrics(KVConnectorPromMetrics):
                     assert isinstance(value, int | float)
                     self._set_gauge(key, value, labelvalues, engine_idx)
                 elif type_str == _MetricType.HISTOGRAM:
+                    if not self._observe_histograms:
+                        continue
                     assert isinstance(value, list)
                     assert all(isinstance(v, int | float) for v in value)
                     self._observe_histogram(key, value, labelvalues, engine_idx)

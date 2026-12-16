@@ -41,6 +41,7 @@ from vllm.v1.metrics.stats import (
     RequestStateStats,
     SchedulerStats,
 )
+from vllm.v1.observability.request_stages import relative_stage_attributes
 from vllm.v1.outputs import SamplingMaskLists
 
 if TYPE_CHECKING:
@@ -977,6 +978,11 @@ class OutputProcessor:
             SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_INFERENCE: inference_time,
             SpanAttributes.GEN_AI_REQUEST_ID: req_state.external_req_id,
         }
+
+        if engine_core_output.request_stage_ns is not None:
+            attributes.update(
+                relative_stage_attributes(engine_core_output.request_stage_ns)
+            )
 
         # Add optional request parameters
         if req_state.top_p:

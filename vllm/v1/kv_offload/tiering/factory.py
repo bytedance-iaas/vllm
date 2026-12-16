@@ -172,3 +172,9 @@ SecondaryTierFactory.register_tier(
     "vllm.v1.kv_offload.tiering.kvcr.manager",
     "KVCRSecondaryTierManager",
 )
+
+SecondaryTierFactory.register_tier(
+    "eic",
+    "vllm.v1.kv_offload.tiering.eic",
+    "EicTierManager",
+)

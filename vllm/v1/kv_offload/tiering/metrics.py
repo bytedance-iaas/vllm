@@ -16,6 +16,9 @@ from vllm.v1.kv_offload.tiering.base import (
     TieringOffloadingMetrics,
     TransferJob,
 )
+from vllm.v1.observability.level import detailed_transfers, runtime_details
+
+_RECORD_TIMING = detailed_transfers()
 
 TierLabel = tuple[str]
 PRIMARY_TIER_LABEL: TierLabel = ("0:primary",)
@@ -42,6 +45,7 @@ class _TierState:
     active_cascade_count: int = 0
     primary_write_chunk_count: int = 0
     primary_read_chunk_count: int = 0
+    deferred_release_chunk_count: int = 0
 
 
 class TieringMetricsTracker:
@@ -84,7 +88,7 @@ class TieringMetricsTracker:
         key: OffloadKey,
         tier_label: TierLabel,
         result: LookupResult,
-        lookup_duration: float,
+        lookup_duration: float | None,
     ) -> None:
         state = self._request_states.get(req_context.req_id)
         if state is None:
@@ -105,7 +109,11 @@ class TieringMetricsTracker:
                     lookup_duration,
                     start_time,
                 )
-        elif result is LookupResult.RETRY and state.observed_lookups is not None:
+        elif (
+            lookup_duration is not None
+            and result is LookupResult.RETRY
+            and state.observed_lookups is not None
+        ):
             observed = state.observed_lookups.setdefault(tier_label, {})
             observed.setdefault(key, time.monotonic() - lookup_duration)
 
@@ -124,9 +132,28 @@ class TieringMetricsTracker:
         self, job_metadata: _JobMetadataLike, result: JobResult
     ) -> None:
         self._observe_finished_job_stats(job_metadata, result)
-        if job_metadata.transfer_job.is_promotion:
+        if (
+            _RECORD_TIMING
+            and job_metadata.transfer_job.is_promotion
+            and runtime_details()
+        ):
             self._observe_promotion_latency(job_metadata, result)
         self._decrement_tier_state(job_metadata)
+
+    def on_release_deferred(self, tier_idx: int, chunk_count: int) -> None:
+        self._tier_states[tier_idx].deferred_release_chunk_count += chunk_count
+
+    def on_deferred_release_done(
+        self, tier_idx: int, chunk_count: int, hold_duration: float
+    ) -> None:
+        state = self._tier_states[tier_idx]
+        state.deferred_release_chunk_count -= chunk_count
+        assert state.deferred_release_chunk_count >= 0
+        self._stats.observe_histogram(
+            TieringOffloadingMetrics.DEFERRED_RELEASE_HOLD,
+            hold_duration,
+            self.tier_label(tier_idx),
+        )
 
     def on_promotion_allocation_failure(self) -> None:
         self._stats.increase_counter(
@@ -184,6 +211,7 @@ class TieringMetricsTracker:
             and state.active_cascade_count == 0
             and state.primary_write_chunk_count == 0
             and state.primary_read_chunk_count == 0
+            and state.deferred_release_chunk_count == 0
             for state in self._tier_states
         )
 
@@ -210,6 +238,10 @@ class TieringMetricsTracker:
         transfer_job = job_metadata.transfer_job
         labelvalues = self.tier_label(job_metadata.tier_idx)
         completed_key_count = len(transfer_job.keys)
+        if completed_job.promotion_skipped:
+            assert transfer_job.is_promotion and not completed_job.success
+            assert not completed_job.successful_keys
+            return
         if not completed_job.success:
             failure_metric = (
                 TieringOffloadingMetrics.PROMOTION_JOB_FAILURES
@@ -246,14 +278,18 @@ class TieringMetricsTracker:
 
         This is broader than the tier-reported `JobResult.transfer_time`, which
         covers only the active data movement, and so includes tier queueing.
-        Failed promotions are observed too; PROMOTION_JOB_FAILURES counts them.
+        Include both failed and skipped promotions in their own outcomes.
         """
+        if result.promotion_skipped:
+            outcome = "skipped"
+        else:
+            outcome = "success" if result.success else "failure"
         self._stats.observe_histogram(
             TieringOffloadingMetrics.PROMOTION_LATENCY,
             time.monotonic() - job_metadata.transfer_job.submit_time,
             (
                 *self.tier_label(job_metadata.tier_idx),
-                "success" if result.success else "failure",
+                outcome,
             ),
         )
 
@@ -290,12 +326,17 @@ class TieringMetricsTracker:
                 state.active_cascade_count,
                 labelvalues,
             )
+            stats.set_gauge(
+                TieringOffloadingMetrics.DEFERRED_RELEASE_CHUNKS,
+                state.deferred_release_chunk_count,
+                labelvalues,
+            )
 
     def _observe_resolved_lookup(
         self,
         tier_label: TierLabel,
         result: LookupResult,
-        lookup_duration: float,
+        lookup_duration: float | None,
         async_start_time: float | None,
     ) -> None:
         self._stats.increase_counter(
@@ -307,6 +348,8 @@ class TieringMetricsTracker:
                 TieringOffloadingMetrics.CHUNK_HITS,
                 labelvalues=tier_label,
             )
+        if lookup_duration is None:
+            return
         self._stats.observe_histogram(
             TieringOffloadingMetrics.LOOKUP_SYNC_DELAY,
             lookup_duration,
