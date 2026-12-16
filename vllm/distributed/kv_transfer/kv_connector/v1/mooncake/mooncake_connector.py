@@ -3119,7 +3119,7 @@ class MooncakeConnectorWorker:
                 self.receive_kv(remote_engine_id, pull_metas)
 
     async def record_send_reqs(self, metadata: MooncakeConnectorMetadata):
-        if not self.is_sender_worker:
+        if self.is_kv_consumer:
             return
         for p_req_id, (transfer_id, block_ids) in metadata.reqs_to_send.items():
             if block_ids or p_req_id in metadata.reqs_without_blocks:
