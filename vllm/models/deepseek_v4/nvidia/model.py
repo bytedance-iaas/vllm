@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import typing
 from collections.abc import Callable, Iterable
 from itertools import islice
@@ -36,6 +37,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_SM90_MXFP4,
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
+    _read_nonnegative_int_env,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
@@ -88,6 +90,8 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.deep_gemm import bf16_mega_gate
 from vllm.utils.math_utils import cdiv
+from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
+from vllm.utils.torch_utils import aux_stream
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
@@ -355,6 +359,31 @@ class DeepseekV4MoE(nn.Module):
         else:
             self._init_fused_moe_experts(vllm_config, config, quant_config, prefix)
 
+        overlap = _read_nonnegative_int_env("VLLM_DSV41_MEGAMOE_SHARED_OVERLAP")
+        if overlap > 1:
+            raise ValueError("VLLM_DSV41_MEGAMOE_SHARED_OVERLAP must be 0 or 1.")
+        self._shared_overlap_enabled = bool(
+            overlap
+            and self.use_native_mega_moe
+            and self.shared_experts is not None
+            and self.experts.is_sm90
+            and self.tp_size == 1
+            and self.ep_size == 8
+            and vllm_config.parallel_config.data_parallel_size == 8
+            and not self.use_sequence_parallel
+            and current_platform.is_device_capability_family(90)
+            and os.environ.get("VLLM_DSV41_DECODE_DENSE_TRITON", "0") == "1"
+            and self.experts._target_mega_moe_num_sms in (72, 76)
+        )
+        self._shared_overlap_stream = (
+            aux_stream() if self._shared_overlap_enabled else None
+        )
+        self._shared_overlap_events = (
+            (torch.cuda.Event(), torch.cuda.Event())
+            if self._shared_overlap_stream is not None
+            else None
+        )
+
     def _init_mega_moe_experts(
         self,
         vllm_config: VllmConfig,
@@ -536,9 +565,26 @@ class DeepseekV4MoE(nn.Module):
                 fix_routing_mask=fix_routing_mask,
                 unmapped_topk_idx=unmapped_topk_idx,
             )
-        final_hidden_states = self.experts(
-            hidden_states, topk_weights, topk_ids, self.shared_experts
+        use_shared_overlap = (
+            self._shared_overlap_enabled
+            and self.experts.get_target_mega_moe_num_sms(hidden_states.shape[0])
+            in (72, 76)
         )
+        if use_shared_overlap:
+            assert self._shared_overlap_events is not None
+            assert self.shared_experts is not None
+            final_hidden_states, shared_output = maybe_execute_in_parallel(
+                lambda: self.experts(hidden_states, topk_weights, topk_ids),
+                lambda: self.shared_experts(hidden_states),
+                self._shared_overlap_events[0],
+                self._shared_overlap_events[1],
+                self._shared_overlap_stream,
+            )
+            final_hidden_states += shared_output
+        else:
+            final_hidden_states = self.experts(
+                hidden_states, topk_weights, topk_ids, self.shared_experts
+            )
         return final_hidden_states.view(org_shape)
 
     def _forward_fused_moe(

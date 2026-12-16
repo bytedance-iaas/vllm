@@ -9,6 +9,7 @@ scales each token by its own FP32 scale.
 """
 
 import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from inspect import signature
@@ -38,6 +39,17 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
+
+
+def _read_nonnegative_int_env(name: str) -> int:
+    raw = os.environ.get(name, "0")
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, got {raw!r}.") from exc
+    if value < 0:
+        raise ValueError(f"{name} must be nonnegative, got {value}.")
+    return value
 
 
 @dataclass(frozen=True)
@@ -336,6 +348,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     _symm_buffers: ClassVar[dict[tuple, Any]] = {}
     _synchronized_ep_groups: ClassVar[set[tuple[int, int]]] = set()
+    _validated_sm_budgets: ClassVar[set[tuple[int, int, int, int]]] = set()
 
     def __init__(
         self,
@@ -408,6 +421,26 @@ class DeepGemmMegaMoEExperts(nn.Module):
             // sequence_parallel_size,
         )
         self._data_parallel_size = vllm_config.parallel_config.data_parallel_size
+        self._mega_moe_num_sms = (
+            _read_nonnegative_int_env("VLLM_DSV4_MEGAMOE_NUM_SMS")
+            if self.is_sm90
+            else 0
+        )
+        target = (
+            self.is_sm90
+            and hidden_size == 5120
+            and intermediate_size == 2304
+            and num_experts == 384
+            and top_k == 6
+            and sequence_parallel_size == 1
+            and extract_layer_index(prefix)
+            < vllm_config.model_config.hf_config.num_hidden_layers
+        )
+        self._target_mega_moe_num_sms = (
+            _read_nonnegative_int_env("VLLM_DSV41_TARGET_MEGAMOE_NUM_SMS")
+            if target
+            else 0
+        )
         self._capacity_buffers: tuple[tuple[int, Any], ...] | None = None
         self.activation = activation
         self.fast_math = fast_math
@@ -739,6 +772,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
             return
         from vllm.utils.deep_gemm import _import_deep_gemm
 
+        self._validate_ep_sm_budgets(self.w13_weight.device)
         alignment = get_sm90_mega_moe_token_alignment(_import_deep_gemm())
         capacities = sm90_mega_moe_capacities(
             self._decode_capacity, self.max_num_tokens, alignment
@@ -759,6 +793,64 @@ class DeepGemmMegaMoEExperts(nn.Module):
             self.max_num_tokens,
             capacities,
         )
+
+    def _validate_ep_sm_budgets(self, device: torch.device) -> None:
+        from vllm.utils.deep_gemm import _import_deep_gemm
+
+        group = get_ep_group()
+        key = (
+            id(group.device_group),
+            device.index or 0,
+            self._mega_moe_num_sms,
+            self._target_mega_moe_num_sms,
+        )
+        if key in self._validated_sm_budgets:
+            return
+        local = torch.tensor(
+            [
+                self._mega_moe_num_sms,
+                self._target_mega_moe_num_sms,
+                torch.cuda.get_device_properties(device).multi_processor_count,
+            ],
+            dtype=torch.int32,
+            device=device,
+        )
+        gathered = torch.empty(group.world_size * 3, dtype=torch.int32, device=device)
+        torch.distributed.all_gather_into_tensor(
+            gathered, local, group=group.device_group
+        )
+        values = gathered.view(group.world_size, 3).cpu()
+        if not bool((values[:, :2] == values[0, :2]).all()):
+            raise RuntimeError(
+                f"MegaMoE SM budgets must agree across EP ranks: {values.tolist()}."
+            )
+        limit = int(values[:, 2].min().item())
+        for budget in values[0, :2].tolist():
+            if budget and (budget < 2 or budget > limit or budget % 2):
+                raise ValueError(
+                    f"MegaMoE SM budget must be even and in [2, {limit}]: {budget}."
+                )
+        if bool(values[0, :2].any()) and (
+            "num_sms" not in signature(_import_deep_gemm().fp8_fp4_mega_moe).parameters
+        ):
+            raise RuntimeError("The installed SM90 MegaMoE API lacks num_sms.")
+        self._validated_sm_budgets.add(key)
+
+    def get_target_mega_moe_num_sms(self, num_tokens: int) -> int:
+        if (
+            self._target_mega_moe_num_sms
+            and num_tokens in (48, 56, 64)
+            and is_forward_context_available()
+        ):
+            metadata = get_forward_context().dp_metadata
+            if metadata is not None:
+                counts = metadata.num_tokens_across_dp_cpu
+                if counts.numel() and bool((counts == num_tokens).all()):
+                    return self._target_mega_moe_num_sms
+        return 0
+
+    def get_mega_moe_num_sms(self, num_tokens: int) -> int:
+        return self.get_target_mega_moe_num_sms(num_tokens) or self._mega_moe_num_sms
 
     def get_symm_buffer_for_num_tokens(self, num_tokens: int):
         if not self.is_sm90:
@@ -973,6 +1065,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
             shared_x_sf = symm_buffer.shared_l1_acts_sf
             shared_block_m = self.get_block_m(num_tokens)
         kwargs = dict(self._kernel_kwargs)
+        if self.is_sm90:
+            num_sms = self.get_mega_moe_num_sms(num_tokens)
+            if num_sms:
+                kwargs["num_sms"] = num_sms
         if fmt.uses_nvfp4_api:
             l2_activation_scale = self.l2_activation_scale
             prepare_megamoe_nvfp4_inputs(

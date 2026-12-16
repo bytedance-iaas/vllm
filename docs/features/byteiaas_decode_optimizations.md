@@ -139,6 +139,26 @@ wrapped linears keep their forward call. The fused path preserves BF16 GEMM
 and SiLU rounding boundaries. Retained weights are independent of fallback
 repacking, and reload updates existing buffers. The setting defaults to disabled.
 
+## Routed and shared SM90 expert overlap
+
+Set `VLLM_DSV41_MEGAMOE_SHARED_OVERLAP=1`,
+`VLLM_DSV41_TARGET_MEGAMOE_NUM_SMS=72` or `76`, and
+`VLLM_DSV41_DECODE_DENSE_TRITON=1` to overlap unfused shared experts with
+SM90 native routed experts on DP8/TP1/EP8 without sequence parallelism.
+The target geometry is hidden 5120, intermediate 2304, 384 experts and top-k 6;
+draft layers retain the serial path. Local padded rows must be 48/56/64 and
+match all DP counts. Other batches retain the serial expert call.
+
+`VLLM_DSV4_MEGAMOE_NUM_SMS` optionally sets a generic SM90 routed budget.
+Both budgets default to zero; overlap defaults to disabled. Startup requires
+EP-wide agreement, even nonzero budgets within every rank's SM count and a
+native API exposing `num_sms`. A generic budget cannot enable overlap.
+
+Persistent streams and events use the upstream parallel-execution helper.
+FULL capture retains its event dependencies; breakable capture runs the two
+callables sequentially. Each expert path runs once, preserving padded rows,
+MegaMoE capacity selection and downstream padding behavior.
+
 ## DSA candidate masking by live context
 
 Candidate flags clear only each row's live block range and its packed-column
