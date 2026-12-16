@@ -12,6 +12,8 @@ from vllm.model_executor.layers.indexer_topk import (
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 
+_ROW_PROGRAMS = 8
+
 
 @triton.jit
 def _max_with_nan(a, b):
@@ -94,10 +96,12 @@ def _store_candidates_kernel(
 def _candidate_flags_kernel(
     candidates,
     starts,
+    ends,
     flags,
     stride_row,
     stride_col,
     stride_start,
+    stride_end,
     width,
     nblocks,
     BLOCK_SIZE: tl.constexpr,
@@ -106,11 +110,14 @@ def _candidate_flags_kernel(
     ROW_REPEAT: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    offsets = tl.arange(0, 1024)
-    for tile in range(tl.cdiv(nblocks + 1, 1024)):
-        slots = tile * 1024 + offsets
-        tl.store(flags + row * (nblocks + 1) + slots, 0, slots <= nblocks)
     start = tl.load(starts + row // ROW_REPEAT * stride_start) if HAS_STARTS else 0
+    end = tl.minimum(tl.load(ends + row // ROW_REPEAT * stride_end), width)
+    row_blocks = tl.minimum(tl.cdiv(tl.maximum(end - start, 0), BLOCK_SIZE), nblocks)
+    offsets = tl.arange(0, 1024)
+    for tile in range(tl.cdiv(row_blocks, 1024)):
+        slots = tile * 1024 + offsets
+        tl.store(flags + row * (nblocks + 1) + slots, 0, slots < row_blocks)
+    tl.store(flags + row * (nblocks + 1) + nblocks, 0)
     cols = tl.arange(0, triton.next_power_of_2(K))
     block = tl.load(
         candidates + row * stride_row + cols * stride_col, cols < K, other=-1
@@ -139,19 +146,22 @@ def _mask_candidates_kernel(
     TILE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
     start = tl.load(starts + row // ROW_REPEAT * stride_start) if HAS_STARTS else 0
-    end = tl.load(ends + row // ROW_REPEAT * stride_end)
-    valid = (cols >= start) & (cols < end) & (cols < width)
-    block = (cols - start) // BLOCK_SIZE
-    keep = tl.load(flags + row * (nblocks + 1) + block, valid, other=0)
+    end = tl.minimum(tl.load(ends + row // ROW_REPEAT * stride_end), width)
     edge = tl.load(flags + row * (nblocks + 1) + nblocks)
-    keep = (keep != 0) | ((cols == width - 1) & (edge != 0))
-    tl.store(
-        logits + row * stride_row + cols * stride_col,
-        -float("inf"),
-        (cols < width) & ~(valid & keep),
-    )
+    for tile in range(
+        tl.program_id(1), tl.cdiv(tl.maximum(end - start, 0), TILE), tl.num_programs(1)
+    ):
+        cols = start + tile * TILE + tl.arange(0, TILE)
+        valid = cols < end
+        block = (cols - start) // BLOCK_SIZE
+        keep = tl.load(flags + row * (nblocks + 1) + block, valid, other=0)
+        keep = (keep != 0) | ((cols == width - 1) & (edge != 0))
+        tl.store(
+            logits + row * stride_row + cols * stride_col,
+            -float("inf"),
+            valid & ~keep,
+        )
 
 
 def select_candidate_blocks(
@@ -235,7 +245,11 @@ def apply_candidate_mask(
     block_size: int,
     row_repeat: int = 1,
 ) -> None:
-    """Mask packed logits outside causal bounds and request-local candidates."""
+    """Mask in-range packed logits to request-local candidates.
+
+    Consumers must scan only the same row bounds; out-of-range columns are
+    intentionally untouched to keep work proportional to the live context.
+    """
     assert logits.is_cuda
     rows, width = logits.shape
     if not rows or not width:
@@ -246,9 +260,11 @@ def apply_candidate_mask(
     _candidate_flags_kernel[(rows,)](
         candidate_blocks,
         row_ks,
+        row_ke,
         flags,
         *candidate_blocks.stride(),
         start_stride,
+        row_ke.stride(0),
         width,
         nblocks,
         block_size,
@@ -256,7 +272,7 @@ def apply_candidate_mask(
         row_ks is not None,
         row_repeat,
     )
-    _mask_candidates_kernel[(rows, triton.cdiv(width, 1024))](
+    _mask_candidates_kernel[(rows, _ROW_PROGRAMS)](
         logits,
         row_ks,
         row_ke,

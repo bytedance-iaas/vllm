@@ -68,6 +68,14 @@ compression ratio. The source refreshes its entries on each forward, including
 graph warmups that reuse metadata. The setting defaults to `0`; other values
 are rejected. Prefill and the upstream PCP metadata paths remain unchanged.
 
+## DSA candidate masking by live context
+
+Candidate flags clear only each row's live block range and its packed-column
+sentinel. Candidate masking uses a fixed eight-program grid per row and walks
+only the causal range. The shared ROCm caller uses the same row ends. Consumers
+continue to read only their row bounds; upstream length-aware block scoring,
+DeepSelect and NaN handling are preserved. This requires no additional setting.
+
 ## SWA replay boundary retention
 
 Generated bounded-replay cache specs retain one extra token so a partial
