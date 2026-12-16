@@ -928,10 +928,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
                     activation=self.activation.name,
                 )
             self._symm_buffers[key] = symm_buffer
-            # DeepGEMM measures the SM locality-domain map that MegaMoE reads through
-            # an MPS helper process, which stays alive until released. vLLM
-            # localizes no weights, so cache the map and stop the helper now.
-            if hasattr(deep_gemm, "destroy_localizer"):
+            # SM100 uses a locality map measured through an MPS helper. SM90
+            # kernels do not read this map, and releasing the localizer would
+            # unnecessarily build it (H20 has an odd number of TPCs).
+            if not self.is_sm90 and hasattr(deep_gemm, "destroy_localizer"):
                 deep_gemm.destroy_localizer()
         return symm_buffer
 
