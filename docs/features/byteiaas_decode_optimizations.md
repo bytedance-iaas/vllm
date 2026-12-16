@@ -114,6 +114,20 @@ only the causal range. The shared ROCm caller uses the same row ends. Consumers
 continue to read only their row bounds; upstream length-aware block scoring,
 DeepSelect and NaN handling are preserved. This requires no additional setting.
 
+## Mixed Decode and resumed replay graphs
+
+Set `VLLM_DSV41_MIXED_REPLAY_GRAPH=1` to let DSv4.1 batches mixing Decode and
+resumed Prefill replay use dedicated segmented replay graphs under
+`FULL_DECODE_ONLY`. Enable decoder replay graphs and breakable capture, with
+TP/PP/PCP/DCP all equal to 1, LoRA disabled and token IDs available. Startup
+rejects unsupported combinations; the default is disabled.
+
+Ranks agree on eligibility, the largest padded replay batch and captured
+segments before forcing replay. A missing segment on any rank keeps eager
+execution. Ordinary Decode keeps its FULL graphs, and upstream PCP replay and
+warmup behavior remain in effect. The path does not require an encoder-only
+producer; it runs on resumed replay batches created by the Decode consumer.
+
 ## SWA replay boundary retention
 
 Generated bounded-replay cache specs retain one extra token so a partial
