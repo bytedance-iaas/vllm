@@ -2783,6 +2783,7 @@ class ModelOptLinearMethod(LinearMethodBase):
                 if logical_out % 128:
                     layer._pbwo_logical_out = logical_out
             layer._dsv41_humming_dense = None
+            layer._dsv41_dense_mxfp8 = None
             return
         self.fmt.pre_process(layer)
         self.wkey.process(layer, WEIGHT)
@@ -2824,6 +2825,21 @@ class ModelOptLinearMethod(LinearMethodBase):
 
             dense = Dsv41HummingDense.from_layer(layer)
         layer._dsv41_humming_dense = dense
+        dense = None
+        if (
+            os.getenv("VLLM_DSV41_DECODE_DENSE_TRITON", "0") == "1"
+            and self.spec.weight == kMxfp8Static
+            and self.spec.activation == kMxfp8Dynamic
+            and type(self.fmt) is FormatScheme
+            and type(self.kernel).__name__
+            in ("HummingMxfp8LinearKernel", "MarlinMxfp8LinearKernel")
+        ):
+            from vllm.model_executor.layers.quantization.utils.dense_mxfp8_triton import (  # noqa: E501
+                Dsv41DenseMxfp8,
+            )
+
+            dense = Dsv41DenseMxfp8.from_layer(layer)
+        layer._dsv41_dense_mxfp8 = dense
         self.kernel.process_weights_after_loading(layer)
 
     def dequantize_weight(self, layer: torch.nn.Module) -> torch.Tensor:
@@ -2840,6 +2856,9 @@ class ModelOptLinearMethod(LinearMethodBase):
     def apply(self, layer, x, bias=None):
         def kernel_apply(lyr, inp, b):
             dense = getattr(lyr, "_dsv41_humming_dense", None)
+            if b is None and dense is not None and dense.supports(inp):
+                return dense(inp)
+            dense = getattr(lyr, "_dsv41_dense_mxfp8", None)
             if b is None and dense is not None and dense.supports(inp):
                 return dense(inp)
             return self.kernel.apply_weights(layer=lyr, x=inp, bias=b)

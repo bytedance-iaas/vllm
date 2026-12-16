@@ -125,6 +125,20 @@ retains native ordered Stream-K and projection-specific tuning but exposes no
 legacy three-slice cap; the migrated path does not claim identical slice counts
 or revalidated historical performance. The setting defaults to disabled.
 
+## Selected SM90 Triton dense projections
+
+Set `VLLM_DSV41_DECODE_DENSE_TRITON=1` to retain checkpoint-layout MXFP8
+weights for the target fused WQA/WKV and shared-expert gate/up and down
+projections. Eligibility requires SM90, TP1, no bias, BF16 and finite group32
+scales. Supported rows are 24/32/40/48/56/64/72/80/96/128; other inputs use
+the upstream kernel. Humming takes precedence whenever it supports the input.
+
+Shared gate/up projection and clamped SwiGLU fuse only for the bare
+`MergedColumnParallelLinear`, limit 10, alpha 1 and beta 0. Adapter and other
+wrapped linears keep their forward call. The fused path preserves BF16 GEMM
+and SiLU rounding boundaries. Retained weights are independent of fallback
+repacking, and reload updates existing buffers. The setting defaults to disabled.
+
 ## DSA candidate masking by live context
 
 Candidate flags clear only each row's live block range and its packed-column
