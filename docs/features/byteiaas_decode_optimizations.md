@@ -40,3 +40,12 @@ model's `ModelState` hook, matching model-specific metadata preparation during
 execution. Drafters with noncausal attention retain the per-group capture
 builder. Existing graph-context preparation and metadata-update capture remain
 in effect. This change requires no additional setting.
+
+## DSpark context trailing windows
+
+With `--swa-bounded-replay`, a DSpark drafter whose attention groups all use
+the same positive sliding window projects and stores only each request's
+trailing scheduled context rows. This avoids computing KV for rows the draft
+cannot read. Mixed or non-windowed draft attention retains all context rows.
+Trimmed batches store context eagerly and suppress duplicate graph KV writes;
+ordinary Decode keeps the existing FULL graph path.
