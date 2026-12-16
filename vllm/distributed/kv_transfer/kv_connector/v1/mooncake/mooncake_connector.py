@@ -718,6 +718,8 @@ class PullReqMeta:
     local_block_ids: list[list[int]]
     remote_engine_id: EngineId
     remote_bootstrap_addr: str
+    # Notification-only pulls do not park a Decode request for remote KV.
+    awaiting_kvs: bool = True
     # Set expire time to avoid infinitely sending requests.
     expire_time: float = float("inf")
     # Designed for one D pairing to multiple P
@@ -755,6 +757,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         local_block_ids: list[list[int]],
         kv_transfer_params: dict[str, Any],
         load_remote_cache: bool = True,
+        awaiting_kvs: bool = True,
     ):
         transfer_id = kv_transfer_params["transfer_id"]
         if load_remote_cache:
@@ -765,6 +768,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
                 remote_engine_id=remote_engine_id,
                 remote_bootstrap_addr=kv_transfer_params["remote_bootstrap_addr"],
                 transfer_id=transfer_id,
+                awaiting_kvs=awaiting_kvs,
             )
         else:
             self.reqs_to_send[request_id] = (transfer_id, local_block_ids)
@@ -1041,7 +1045,7 @@ class MooncakeConnectorScheduler:
         # Requests that need to start recv/send.
         # New requests are added by update_state_after_alloc in
         # the scheduler. Used to make metadata passed to Worker.
-        self._reqs_need_recv: dict[ReqId, tuple[Request, list[list[int]]]] = {}
+        self._reqs_need_recv: dict[ReqId, tuple[Request, list[list[int]], bool]] = {}
         self._reqs_need_send: dict[ReqId, tuple[Request, list[list[int]]]] = {}
         # Reqs to remove from processed set because they're not to send after
         # remote prefill or aborted.
@@ -1229,8 +1233,13 @@ class MooncakeConnectorScheduler:
                 )
                 local_block_ids = self.get_sw_clipped_blocks(unhashed_block_ids)
                 # Get unhashed blocks to pull from remote.
-                self._reqs_need_recv[request.request_id] = (request, local_block_ids)
-                if not any(local_block_ids):
+                awaiting_kvs = num_external_tokens > 0
+                self._reqs_need_recv[request.request_id] = (
+                    request,
+                    local_block_ids,
+                    awaiting_kvs,
+                )
+                if not awaiting_kvs:
                     # This pull only releases P's blocks and never reaches
                     # finished_recving, so stop renewing the lease now.
                     self._lease_reqs.pop(request.request_id, None)
@@ -1259,12 +1268,13 @@ class MooncakeConnectorScheduler:
 
         # Loop through scheduled reqs and convert to PullReqMeta.
         if not self.is_kv_producer:
-            for req_id, (req, block_ids) in self._reqs_need_recv.items():
+            for req_id, (req, block_ids, awaiting_kvs) in self._reqs_need_recv.items():
                 assert req.kv_transfer_params is not None
                 meta.add_new_req(
                     request_id=req_id,
                     local_block_ids=block_ids,
                     kv_transfer_params=req.kv_transfer_params,
+                    awaiting_kvs=awaiting_kvs,
                 )
             self._reqs_need_recv.clear()
 
@@ -1328,7 +1338,7 @@ class MooncakeConnectorScheduler:
             # we must add empty block_ids to _reqs_need_recv so that our
             # worker side will notify and free blocks in the prefill instance.
             assert not self.is_kv_producer
-            self._reqs_need_recv[request.request_id] = (request, [])
+            self._reqs_need_recv[request.request_id] = (request, [], False)
             params["do_remote_prefill"] = False
             return False, None
 
@@ -2752,14 +2762,13 @@ class MooncakeConnectorWorker:
             failed.append(req_id)
             self.xfer_stats.record_failed_recv()
 
+            if not pull_meta.awaiting_kvs:
+                self._complete_pull_task(pull_meta)
+                continue
             invalid = {b for group in pull_meta.local_block_ids for b in group}
             if not invalid:
-                # A pull with no local blocks only asks P to release its blocks
-                # for a request that never reached the scheduler (see
-                # AsyncLLM.notify_kv_transfer_request_rejected, which submits an
-                # abort_immediately request just to run request_finished). No D
-                # request is waiting on a load, and reporting one here would trip
-                # the scheduler's `assert req_id in self.requests`.
+                # A parked empty load has no block-level recompute target.
+                self._failed_recv_reqs.put(pull_meta.d_req_id)
                 self._complete_pull_task(pull_meta)
                 continue
             if self._is_hma_required:
@@ -2775,7 +2784,7 @@ class MooncakeConnectorWorker:
         # Bootstrap failures have no peer tasks to settle.
         if pull_meta.pull_tasks_count > 0:
             pull_meta.pull_tasks_count -= 1
-        if pull_meta.pull_tasks_count == 0 and any(pull_meta.local_block_ids):
+        if pull_meta.pull_tasks_count == 0 and pull_meta.awaiting_kvs:
             self.finished_recving_reqs.add(pull_meta.d_req_id)
 
     def get_block_ids_with_load_errors(self) -> set[int]:

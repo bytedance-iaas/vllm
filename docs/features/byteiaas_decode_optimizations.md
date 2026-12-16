@@ -128,6 +128,15 @@ execution. Ordinary Decode keeps its FULL graphs, and upstream PCP replay and
 warmup behavior remain in effect. The path does not require an encoder-only
 producer; it runs on resumed replay batches created by the Decode consumer.
 
+## Direct Mooncake awaited receives
+
+Direct Mooncake distinguishes remote KV loads from notification-only pulls.
+Only requests parked for a remote load report receive completion or failure to
+the scheduler. An awaited empty load can fail by request ID, and peer results
+settle before reporting completion. Unexpected receive completion for a live
+request is ignored without freeing its KV. This requires no new setting and
+retains the release lease, sticky-failure and aborted-load handling.
+
 ## SWA replay boundary retention
 
 Generated bounded-replay cache specs retain one extra token so a partial
