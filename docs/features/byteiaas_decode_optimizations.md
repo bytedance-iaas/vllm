@@ -59,3 +59,11 @@ sampler's logits capacity. It skips batches with any prefill rank, eager or
 non-FULL execution, PCP, multiple microbatches or changed local token counts.
 The setting defaults to disabled and does not introduce a batch-specific
 target-row calibration.
+
+## Shared Decode global top-k mappings
+
+Set `VLLM_DSV41_REUSE_DECODE_GLOBAL_TOPK=1` to let DSv4.1 FlashMLA consumer
+layers reuse an index source's Decode remap for the same KV source and
+compression ratio. The source refreshes its entries on each forward, including
+graph warmups that reuse metadata. The setting defaults to `0`; other values
+are rejected. Prefill and the upstream PCP metadata paths remain unchanged.
