@@ -98,6 +98,14 @@ share that immutable choice. Reload and EPLB keep the registered parameter
 storage. Hopper uses GateLinear routing at every batch size and computes the
 shared MLP separately once.
 
+SM90 prepares distinct Decode, next-boundary and full scheduler capacity
+buffers after loading, before profiling or graph capture. The selected
+native alignment determines the physical capacities (1920 for the bundled
+source). Reload reuses those buffers. Each forward chooses the smallest
+prepared buffer covering the DP-wide padded count in local sequence-parallel
+rows; eager batches use CPU DP metadata and FULL graphs use their uniform
+padded shape. No capacity allocation occurs in a captured forward.
+
 ## DSA candidate masking by live context
 
 Candidate flags clear only each row's live block range and its packed-column

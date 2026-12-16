@@ -397,6 +397,7 @@ class DeepseekV4MoE(nn.Module):
                 clamp=None if self.swiglu_limit is None else float(self.swiglu_limit),
             ),
             shared_experts=self.shared_experts if fuse_shared_experts else None,
+            sequence_parallel_size=self.tp_size if self.use_sequence_parallel else 1,
             prefix=f"{prefix}.experts",
         )
         if self.experts.has_fused_shared_experts:

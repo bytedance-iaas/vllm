@@ -18,7 +18,7 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_ep_group
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -255,6 +255,36 @@ def _linear_weight_scale(linear: nn.Module) -> torch.Tensor | None:
     return getattr(linear, "weight_scale_inv", None) if scale is None else scale
 
 
+def get_sm90_mega_moe_token_alignment(deep_gemm) -> int:
+    """Resolve the selected Python/native API and reject layout disagreement."""
+    alignments = []
+    for module in (deep_gemm, getattr(deep_gemm, "_C", None)):
+        accessor = getattr(module, "get_token_alignment_for_sm90_mega_moe", None)
+        if accessor is None:
+            continue
+        if not callable(accessor):
+            raise RuntimeError("DeepGEMM SM90 token alignment API is not callable.")
+        alignment = accessor()
+        if type(alignment) is not int or alignment <= 0:
+            raise RuntimeError(f"Invalid SM90 token alignment: {alignment!r}.")
+        alignments.append(alignment)
+    if not alignments or len(set(alignments)) != 1:
+        raise RuntimeError(
+            f"Missing or inconsistent SM90 token alignments: {alignments}."
+        )
+    return alignments[0]
+
+
+def sm90_mega_moe_capacities(decode: int, full: int, alignment: int) -> tuple[int, ...]:
+    """Distinct aligned Decode, next-boundary and full scheduler capacities."""
+    if not 0 < decode <= full or alignment <= 0:
+        raise ValueError("MegaMoE capacities and token alignment must be positive.")
+    align = lambda n: (n + alignment - 1) // alignment * alignment  # noqa: E731
+    return tuple(
+        sorted({align(decode), align(min(align(decode + 1), full)), align(full)})
+    )
+
+
 def _matches_weight_spec(linear: nn.Module, spec: MegaMoEWeightSpec) -> bool:
     """Whether a checkpoint linear can be written into a ``spec`` weight."""
     weight, scale = linear.weight, _linear_weight_scale(linear)
@@ -323,6 +353,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         num_logical_experts: int | None = None,
         fast_math: bool = True,
         max_num_tokens: int | None = None,
+        sequence_parallel_size: int = 1,
         prefix: str = "",
     ):
         super().__init__()
@@ -352,12 +383,32 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self.top_k = top_k
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
+        self.weight_format = weight_format
+        if sequence_parallel_size <= 0:
+            raise ValueError("MegaMoE sequence_parallel_size must be positive.")
+        self.sequence_parallel_size = sequence_parallel_size
         self.max_num_tokens = (
             max_num_tokens
             if max_num_tokens is not None
-            else vllm_config.scheduler_config.max_num_batched_tokens
+            else (
+                vllm_config.scheduler_config.max_num_batched_tokens
+                + (sequence_parallel_size - 1 if self.is_sm90 else 0)
+            )
+            // (sequence_parallel_size if self.is_sm90 else 1)
         )
-        self.weight_format = weight_format
+        speculative = vllm_config.speculative_config
+        tokens_per_seq = 1 + (speculative.num_speculative_tokens if speculative else 0)
+        self._decode_capacity = min(
+            self.max_num_tokens,
+            (
+                vllm_config.scheduler_config.max_num_seqs * tokens_per_seq
+                + sequence_parallel_size
+                - 1
+            )
+            // sequence_parallel_size,
+        )
+        self._data_parallel_size = vllm_config.parallel_config.data_parallel_size
+        self._capacity_buffers: tuple[tuple[int, Any], ...] | None = None
         self.activation = activation
         self.fast_math = fast_math
         self._kernel_kwargs = activation.kernel_kwargs()
@@ -683,16 +734,74 @@ class DeepGemmMegaMoEExperts(nn.Module):
         k = src.shape[-1]
         return dst.view(-1, 2, 8, k)[:, half], src.reshape(-1, 8, k)
 
-    def get_symm_buffer(self):
+    def process_weights_after_loading(self) -> None:
+        if not self.is_sm90 or self._capacity_buffers is not None:
+            return
+        from vllm.utils.deep_gemm import _import_deep_gemm
+
+        alignment = get_sm90_mega_moe_token_alignment(_import_deep_gemm())
+        capacities = sm90_mega_moe_capacities(
+            self._decode_capacity, self.max_num_tokens, alignment
+        )
+        buffers = []
+        for capacity in capacities:
+            buffer = self.get_symm_buffer(capacity)
+            if buffer.num_max_tokens_per_rank != capacity:
+                raise RuntimeError(
+                    "SM90 allocator disagrees with its alignment: "
+                    f"requested {capacity}, allocated {buffer.num_max_tokens_per_rank}."
+                )
+            buffers.append((min(capacity, self.max_num_tokens), buffer))
+        self._capacity_buffers = tuple(buffers)
+        logger.info_once(
+            "SM90 MegaMoE capacities: decode=%d full=%d physical=%s.",
+            self._decode_capacity,
+            self.max_num_tokens,
+            capacities,
+        )
+
+    def get_symm_buffer_for_num_tokens(self, num_tokens: int):
+        if not self.is_sm90:
+            return self.get_symm_buffer()
+        if self._capacity_buffers is None:
+            raise RuntimeError(
+                "SM90 capacities must be prepared before profiling/capture."
+            )
+        required = num_tokens
+        if is_forward_context_available():
+            context = get_forward_context()
+            if context.cudagraph_runtime_mode != CUDAGraphMode.FULL:
+                if context.dp_metadata is not None:
+                    required = (
+                        int(context.dp_metadata.num_tokens_across_dp_cpu.max().item())
+                        + self.sequence_parallel_size
+                        - 1
+                    ) // self.sequence_parallel_size
+                elif self._data_parallel_size > 1:
+                    required = self.max_num_tokens
+        elif self._data_parallel_size > 1:
+            required = self.max_num_tokens
+        if required < num_tokens or required > self.max_num_tokens:
+            raise ValueError(
+                f"MegaMoE DP-wide rows {required} do not cover local rows {num_tokens} "
+                f"within scheduler capacity {self.max_num_tokens}."
+            )
+        for capacity, buffer in self._capacity_buffers:
+            if required <= capacity:
+                return buffer
+        raise RuntimeError(f"No prepared MegaMoE capacity for {required} rows.")
+
+    def get_symm_buffer(self, capacity: int | None = None):
         from vllm.utils.deep_gemm import _import_deep_gemm
 
         deep_gemm = _import_deep_gemm()
         group = get_ep_group().device_group
+        capacity = self.max_num_tokens if capacity is None else capacity
         key = (
             id(group),
             torch.accelerator.current_device_index(),
             self.num_experts,
-            self.max_num_tokens,
+            capacity,
             self.top_k,
             self.hidden_size,
             self.intermediate_size,
@@ -706,7 +815,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
             args = (
                 group,
                 self.num_experts,
-                self.max_num_tokens,
+                capacity,
                 self.top_k,
                 self.hidden_size,
                 self.intermediate_size,
@@ -852,7 +961,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
         deep_gemm = _import_deep_gemm()
         fmt = self.weight_format
-        symm_buffer = self.get_symm_buffer()
+        symm_buffer = self.get_symm_buffer_for_num_tokens(num_tokens)
         if self.is_sm90 and (
             symm_buffer.x_sf.dtype != torch.float32
             or symm_buffer.x_sf.shape[1] != self.hidden_size // 128
