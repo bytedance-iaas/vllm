@@ -26,10 +26,11 @@ class DirectionalTransferStats:
             sizes=[*self.sizes, *other.sizes],
         )
 
-    def record(self, num_bytes: int, time: float) -> None:
+    def record(self, num_bytes: int, time: float | None) -> None:
         self.bytes += num_bytes
-        self.time += time
-        self.sizes.append(num_bytes)
+        if time is not None:
+            self.time += time
+            self.sizes.append(num_bytes)
 
     def is_empty(self) -> bool:
         return self.bytes == 0 and self.time == 0.0 and not self.sizes

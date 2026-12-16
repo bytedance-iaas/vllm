@@ -153,3 +153,20 @@ class KVTransferConfig:
             child.get("kv_connector") == connector_name
             for child in self.kv_connector_extra_config.get("connectors", [])
         )
+
+    def get_unique_connector_config(
+        self, connector_name: str
+    ) -> "KVTransferConfig | None":
+        """Resolve a connector whose settings are unambiguous across the role."""
+        if self.kv_connector == connector_name:
+            return self
+        if self.kv_connector != "MultiConnector":
+            return None
+        matches = [
+            child
+            for child in self.kv_connector_extra_config.get("connectors", [])
+            if child.get("kv_connector") == connector_name
+        ]
+        if len(matches) != 1:
+            return None
+        return KVTransferConfig(**{"engine_id": self.engine_id, **matches[0]})

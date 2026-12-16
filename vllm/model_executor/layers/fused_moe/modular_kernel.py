@@ -107,6 +107,8 @@ class ExpertTokensMetadata:
     # local->global expert-id offset, set when globalization is deferred to the
     # experts' fused align kernel.
     rank_expert_offset: int | None = None
+    # GPU offsets with an initial zero for already grouped, unpadded rows.
+    expanded_expert_offsets: torch.Tensor | None = None
 
     @staticmethod
     def make_from_list(
@@ -258,6 +260,10 @@ class FusedMoEPrepareAndFinalize(ABC):
         finalize_async.
         """
         return False
+
+    def supports_async_finalize(self) -> bool:
+        """Whether finalize can launch before the shared expert starts."""
+        return self.supports_async()
 
     def supports_dbo(self) -> bool:
         """Indicates whether or not this class can run under DBO.
@@ -1244,7 +1250,7 @@ class FusedMoEKernelModularImpl:
         shared_experts_input: torch.Tensor | None,
     ):
         if shared_experts is not None:
-            assert self.prepare_finalize.supports_async()
+            assert self.prepare_finalize.supports_async_finalize()
             assert shared_experts_input is not None
             shared_experts(
                 shared_experts_input,
@@ -1461,8 +1467,18 @@ class FusedMoEKernelModularImpl:
                 dimension) needed by the shared expert MLP.
 
         """
-        if not self.prepare_finalize.supports_async():
+        finalize_async = self.prepare_finalize.supports_async_finalize()
+        finalize_only = finalize_async and not self.prepare_finalize.supports_async()
+        if not finalize_async or (
+            finalize_only
+            and (
+                shared_experts_input is None
+                or torch._C._is_alias_of(output, shared_experts_input)
+            )
+        ):
             assert not dbo_enabled() or self.prepare_finalize.supports_dbo()
+            if finalize_only:
+                self._maybe_apply_shared_experts(shared_experts, shared_experts_input)
 
             self.prepare_finalize.finalize(
                 output,
@@ -1481,8 +1497,6 @@ class FusedMoEKernelModularImpl:
                 apply_router_weight_on_input,
                 self.fused_experts.finalize_weight_and_reduce_impl(),
             )
-            self._maybe_apply_shared_experts(shared_experts, shared_experts_input)
-
             # TODO(lucas): refactor this in the alternative schedules followup
             # currently unpack if we have hook + receiver pair or just
             # receiver (see finalize_async docstring)
@@ -1491,6 +1505,17 @@ class FusedMoEKernelModularImpl:
                 if isinstance(finalize_ret, tuple)
                 else (None, finalize_ret)
             )
+            if finalize_only:
+                assert hook is None
+                try:
+                    self._maybe_apply_shared_experts(
+                        shared_experts, shared_experts_input
+                    )
+                finally:
+                    receiver()
+                return output
+
+            self._maybe_apply_shared_experts(shared_experts, shared_experts_input)
 
             if hook is not None:
                 if dbo_enabled():
@@ -1768,7 +1793,7 @@ class FusedMoEKernel:
     @property
     def can_overlap_shared_experts(self) -> bool:
         if isinstance(self.impl, FusedMoEKernelModularImpl):
-            return self.impl.prepare_finalize.supports_async()
+            return self.impl.prepare_finalize.supports_async_finalize()
         else:
             return False
 

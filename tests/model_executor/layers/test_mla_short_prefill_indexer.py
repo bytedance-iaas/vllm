@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -15,6 +16,67 @@ from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 
 INDEXER_LAYER = "model.layers.0.self_attn.indexer.k_cache"
 MLA_LAYER = "model.layers.0.self_attn.attn"
+
+
+@pytest.mark.parametrize("candidate_write", [False, True])
+def test_flashinfer_fused_prefill_topk_maps_candidates(
+    monkeypatch: pytest.MonkeyPatch, candidate_write: bool
+) -> None:
+    observed: dict[str, object] = {}
+    module = ModuleType("flashinfer.dsa_indexer")
+
+    def fused(q, k, weights, cu_q, cu_k, **kwargs):
+        observed.update(
+            q=q,
+            k=k,
+            weights=weights,
+            cu_q=cu_q,
+            cu_k=cu_k,
+            kwargs=kwargs,
+        )
+        return kwargs["indices"], None
+
+    module.dsa_indexer_det_topk = fused  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "flashinfer.dsa_indexer", module)
+
+    q = torch.empty(4, 32, 128)
+    k = torch.empty(64, 128)
+    k_scale = torch.empty(64)
+    weights = torch.empty(4, 32)
+    cu_q = torch.tensor([0, 4], dtype=torch.int32)
+    cu_k = torch.tensor([0, 64], dtype=torch.int32)
+    offsets = torch.tensor([60], dtype=torch.int64)
+    indices = torch.empty(4, 512, dtype=torch.int32)
+    candidates = torch.empty(4, 16, dtype=torch.int32)
+
+    sparse_indexer._flashinfer_fused_prefill_topk(
+        q,
+        k,
+        k_scale,
+        weights,
+        cu_q,
+        cu_k,
+        offsets,
+        indices,
+        512,
+        64,
+        1,
+        candidates,
+        8,
+        candidate_write,
+    )
+
+    kwargs = observed["kwargs"]
+    assert isinstance(kwargs, dict)
+    assert kwargs["backend"] == "sm120"
+    assert kwargs["indices"] is indices
+    assert kwargs["return_scores"] is False
+    assert kwargs["q_causal_offsets"] is offsets
+    assert kwargs["ratio"] == 1
+    assert kwargs["max_seqlen_k"] == 64
+    assert kwargs["candidate_block_size"] == 8
+    assert kwargs["candidate_out"] is (candidates if candidate_write else None)
+    assert kwargs["candidate_blocks"] is (None if candidate_write else candidates)
 
 
 def test_sparse_attention_refreshes_batch_state_inside_eager_segment(

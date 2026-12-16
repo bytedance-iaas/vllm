@@ -13,6 +13,7 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
@@ -53,6 +54,10 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
         self.breakable_cg_runner: BreakableCUDAGraphWrapper = BreakableCUDAGraphWrapper(
             layers.run_layers, replay_config
         )
+        # Replay managers may be destroyed without clearing the full target
+        # graphs. Give each manager its own capture pool lifetime.
+        self.pool = current_platform.graph_pool_handle()
+        self.breakable_cg_runner.graph_pool = self.pool
         config, act = vllm_config.model_config.hf_config, vllm_config.model_config.dtype
         assert isinstance(act, torch.dtype)
         hc, h, f32 = config.hc_mult, config.hidden_size, torch.float32

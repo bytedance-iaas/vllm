@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from typing import Any
 
 import torch
@@ -13,7 +14,10 @@ from vllm.model_executor.layers.quantization.utils.humming import (
     prepare_humming_linear_layer_config,
     quant_key_to_input_schema,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp4Dynamic,
+    kMxfp8Dynamic,
+)
 from vllm.platforms import current_platform
 from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
@@ -111,7 +115,7 @@ class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
 
 
 class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
-    """Keep checkpoint MXFP8 weights for grouped, unquantized activations."""
+    """Grouped projection with checkpoint MXFP8 or online MXFP4 weights."""
 
     @classmethod
     def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
@@ -142,11 +146,37 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
         assert layer.weight.element_size() == 1
         scales = layer.weight_scale.data[:, : k // 32].contiguous()
         assert scales.shape == (total_n, k // 32)
-        scales = scales.view(torch.float8_e8m0fnu).reshape(groups, n, k // 32)
-        weight = layer.weight.data.contiguous().view(groups, n, k).view(torch.int32)
+        weight = layer.weight.data.contiguous()
         input_dtype = (
             dtypes.bfloat16 if layer.params_dtype == torch.bfloat16 else dtypes.float16
         )
+        input_schema = HummingInputSchema(a_dtype=input_dtype)
+        weight_dtype = dtypes.float8e4m3
+        self.mx_activation = os.getenv("VLLM_DSV41_WOA_MX", "")
+        if self.mx_activation:
+            if not current_platform.is_device_capability_family(120) or k % 128:
+                raise ValueError(
+                    "Grouped MX activations require SM120 and K aligned to 128"
+                )
+            if self.mx_activation == "mxfp4":
+                from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+                    mxfp4_quantize,
+                )
+                from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+                    dequant_mxfp8_to_bf16,
+                )
+
+                weight, scales = mxfp4_quantize(
+                    dequant_mxfp8_to_bf16(weight, scales.view(torch.uint8))
+                )
+                weight_dtype = dtypes.float4e2m1
+                input_schema = quant_key_to_input_schema(kMxfp4Dynamic)
+            elif self.mx_activation == "mxfp8":
+                input_schema = quant_key_to_input_schema(kMxfp8Dynamic)
+            else:
+                raise ValueError("Unsupported DeepSeek V4.1 grouped MX mode")
+        scales = scales.view(torch.float8_e8m0fnu).reshape(groups, n, k // 32)
+        weight = weight.view(groups, n, -1).view(torch.int32)
         assert layer.params_dtype in (torch.bfloat16, torch.float16)
         assert layer.params_dtype == self.config.params_dtype
         self.layer_config, tensors = prepare_and_transform_humming_tensors(
@@ -155,15 +185,19 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
             shape_k=k,
             num_experts=groups,
             weight_schema=HummingWeightSchema(
-                b_dtype=dtypes.float8e4m3,
+                b_dtype=weight_dtype,
                 bs_dtype=dtypes.float8e8m0,
                 weight_scale_group_size=32,
                 weight_scale_type=WeightScaleType.GROUP,
             ),
-            input_schema=HummingInputSchema(a_dtype=input_dtype),
+            input_schema=input_schema,
             torch_dtype=layer.params_dtype,
             device=weight.device,
         )
+        if self.mx_activation and self.layer_config.a_dtype != weight_dtype:
+            raise ValueError(
+                "Grouped MX projection must retain the requested activation type"
+            )
         for name, tensor in tensors.items():
             replace_parameter(layer, name, tensor)
         self.grouped_compute_config: dict[str, Any] = {
@@ -201,14 +235,22 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
+        *,
+        input_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         from humming.forward import humming_forward
 
         groups = self.config.bmm_batch_size
         assert groups is not None
-        m, actual_groups, k = x.shape
-        assert actual_groups == groups and k == self.config.weight_shape[1]
-        grouped_input = x.transpose(0, 1).contiguous().reshape(groups * m, k)
+        m, actual_groups, input_width = x.shape
+        k = self.config.weight_shape[1]
+        assert actual_groups == groups
+        if input_scale is None:
+            assert input_width == k
+        else:
+            assert input_width == (k // 2 if self.mx_activation == "mxfp4" else k)
+            input_scale = input_scale.reshape(groups * m, k // 32).view(torch.int32)
+        grouped_input = x.transpose(0, 1).contiguous().reshape(groups * m, input_width)
         if torch.compiler.is_compiling() or isinstance(m, torch.SymInt):
             expert_layout = self.group_ids * m
         else:
@@ -229,6 +271,7 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
         output = humming_forward(
             self.layer_config,
             inputs=grouped_input,
+            input_scale=input_scale,
             weight=layer.weight,
             weight_scale=layer.weight_scale,
             locks=self.locks,

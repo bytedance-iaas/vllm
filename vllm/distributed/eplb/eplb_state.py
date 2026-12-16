@@ -593,11 +593,12 @@ class EplbState:
             self.rearrange(is_profile=True)
             return
 
-        if (
-            log_stats
-            and self.expert_rearrangement_step
+        if log_stats and (
+            self.expert_rearrangement_step
             % self.parallel_config.eplb_config.log_balancedness_interval
             == 0
+            or self.expert_rearrangement_step
+            == self.expert_rearrangement_step_interval - 1
         ):
             # Sync the expert load pass for each model (main and drafter).
             # expert_load_pass: (num_moe_layers, num_physical_experts)
@@ -624,22 +625,26 @@ class EplbState:
 
                 # This gpu/cpu sync only happens with expert stat logging enabled.
                 with gpu_sync_allowed():
-                    tokens_tensors: list[float] = torch.stack(
-                        [avg_tokens_tensor, max_tokens_tensor]
+                    avg_tokens, max_tokens, *rank_token_totals = torch.cat(
+                        (
+                            torch.stack((avg_tokens_tensor, max_tokens_tensor)),
+                            num_tokens_per_rank.sum(dim=0),
+                        ),
                     ).tolist()
-                avg_tokens, max_tokens = tokens_tensors
                 balancedness = avg_tokens / max_tokens if max_tokens > 0 else 0.0
 
                 if ep_group.rank() == 0:
                     logger.info(
                         "EPLB step: %d for model %s: avg_tokens=%.2f, "
                         "max_tokens=%d, balancedness=%.4f, "
+                        "rank_token_totals=%s, "
                         "steps until the next rearrangement: %d",
                         self.expert_rearrangement_step,
                         eplb_model_state.model_name,
                         avg_tokens,
                         max_tokens,
                         balancedness,
+                        [int(total) for total in rank_token_totals],
                         self.expert_rearrangement_step_interval
                         - self.expert_rearrangement_step,
                     )
@@ -865,13 +870,16 @@ class EplbState:
                 # Get new expert mappings for the model. The policy runs on the
                 # host, so the load window and current map have to come back.
                 with gpu_sync_allowed():
+                    physical_to_logical_cpu = (
+                        eplb_model_state.physical_to_logical_map.cpu()
+                    )
                     new_physical_to_logical_map = self.policy.rebalance_experts(
                         global_expert_load_window.cpu(),
                         num_replicas,
                         num_groups,
                         num_nodes,
                         num_gpus,
-                        eplb_model_state.physical_to_logical_map.cpu(),
+                        physical_to_logical_cpu,
                     )
 
                 skip_rearrange = False
@@ -960,6 +968,21 @@ class EplbState:
                         " (profile) " if is_profile else " ",
                         gpu_elapsed,
                     )
+                    if (
+                        not is_profile
+                        and not skip_rearrange
+                        and self.parallel_config.eplb_config.log_balancedness
+                    ):
+                        changed_slots = (
+                            (physical_to_logical_cpu != new_physical_to_logical_map)
+                            .count_nonzero()
+                            .item()
+                        )
+                        logger.info(
+                            "EPLB committed %d changed expert slots for model %s",
+                            changed_slots,
+                            eplb_model_state.model_name,
+                        )
             else:
                 eplb_model_state.eplb_stats = EplbStats(
                     # We copy the tensor to snapshot the global_expert_load_window

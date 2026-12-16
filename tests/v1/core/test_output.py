@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from array import array
+from unittest.mock import Mock
+
+import pytest
 import torch
 
 from vllm.multimodal.inputs import (
@@ -33,6 +37,28 @@ def test_repr_with_none() -> None:
 
     assert "prompt_embeds_shape=None" in repr(new_requests_data)
     assert "prompt_embeds_shape=None" in new_requests_data.anon_repr()
+
+
+@pytest.mark.parametrize("pack_block_ids", [False, True])
+def test_getstate_packs_block_ids(pack_block_ids: bool) -> None:
+    """The v2 runner's workers receive block ids as int32 arrays, while the
+    scheduler (and its KV connectors) keep the lists."""
+    data = NewRequestData(
+        req_id="test_req",
+        prompt_token_ids=None,
+        mm_features=[],
+        sampling_params=None,
+        pooling_params=None,
+        block_ids=([1, 2, 3], []),
+        num_computed_tokens=0,
+        lora_request=None,
+        pack_block_ids=pack_block_ids,
+    )
+    block_ids = data.__getstate__()["block_ids"]
+
+    assert data.block_ids == ([1, 2, 3], [])
+    assert [list(ids) for ids in block_ids] == [[1, 2, 3], []]
+    assert all(isinstance(ids, array) == pack_block_ids for ids in block_ids)
 
 
 def test_repr_with_multi_element_tensor() -> None:
@@ -144,3 +170,65 @@ def test_strip_covered_mm_data_shm_address_item() -> None:
     stripped = strip_covered_mm_data([feature], num_computed_tokens=250)
 
     assert stripped[0].data is address_item
+
+
+@pytest.mark.parametrize(
+    "prefill,packed", [([1, 2, 3], True), ([3, 2, 1], False), ([1, 2, 3, 4], False)]
+)
+def test_pcp_token_snapshot(prefill: list[int], packed: bool) -> None:
+    data = _create_new_requests_data(None)
+    data.prompt_token_ids = [1, 2, 3]
+    data.prefill_token_ids = prefill
+    data.pack_token_ids = True
+    state = data.__getstate__()
+    assert isinstance(state["prefill_token_ids"], array) == packed
+    assert list(state["prefill_token_ids"]) == prefill
+    assert list(state["prompt_token_ids"]) == data.prompt_token_ids
+    if packed:
+        assert state["prompt_token_ids"] is state["prefill_token_ids"]
+        prefill[0] = 5
+        assert state["prefill_token_ids"][0] == 1
+    assert data.prefill_token_ids is prefill
+    assert type(data.prompt_token_ids) is list
+
+
+@pytest.mark.parametrize(
+    "exclude",
+    [
+        None,
+        "no_pack",
+        "uses_mrope",
+        "pooling_params",
+        "prompt_is_token_ids",
+        "prompt_embeds",
+        "mm_features",
+    ],
+)
+def test_pcp_int32_text_only(exclude: str | None) -> None:
+    request = Mock(
+        request_id="pcp",
+        prompt_token_ids=[1, 2],
+        num_computed_tokens=0,
+        sampling_params=None,
+        pooling_params=None,
+        prompt_embeds=None,
+        prompt_is_token_ids=None,
+        mm_features=[],
+        lora_request=None,
+        replay_start=0,
+    )
+    if exclude == "mm_features":
+        request.mm_features = [Mock(mm_position=PlaceholderRange(offset=0, length=1))]
+    elif exclude in ("pooling_params", "prompt_is_token_ids", "prompt_embeds"):
+        setattr(request, exclude, Mock())
+    data = NewRequestData.from_request(
+        request,
+        ([9, 4], []),
+        [1, 2],
+        uses_mrope=exclude == "uses_mrope",
+        pack_block_ids=exclude != "no_pack",
+    )
+    state = data.__getstate__()
+    assert isinstance(state["prompt_token_ids"], array) == (exclude is None)
+    assert isinstance(state["block_ids"][0], array) == (exclude != "no_pack")
+    assert data.prompt_token_ids is request.prompt_token_ids

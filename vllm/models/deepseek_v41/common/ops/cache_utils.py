@@ -829,6 +829,7 @@ def compute_global_topk_indices_and_lens(
     is_valid_token: torch.Tensor,
     *,
     unmasked_lens_out: torch.Tensor | None = None,
+    block_span: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Map local topk indices to global KV cache slots and count valid entries.
 
@@ -838,6 +839,7 @@ def compute_global_topk_indices_and_lens(
     3. Masking padding tokens to length 0
 
     Optionally write counts before padding is masked for other SWA groups.
+    When block_span is given, the result addresses rows in a packed cache.
     """
     num_tokens = topk_indices.shape[0]
     global_topk_indices = torch.empty_like(topk_indices)
@@ -855,6 +857,7 @@ def compute_global_topk_indices_and_lens(
         block_table.shape[0],
         block_table.shape[1],
         block_size,
+        block_size if block_span is None else block_span,
         is_valid_token,
         unmasked_lens_out,
         TRITON_BLOCK_SIZE=1024,
@@ -876,6 +879,7 @@ def _compute_global_topk_indices_and_lens_kernel(
     block_table_rows,
     block_table_cols,
     block_size: tl.constexpr,
+    block_span: tl.constexpr,
     is_valid_token_ptr,
     unmasked_lens_ptr,
     TRITON_BLOCK_SIZE: tl.constexpr,
@@ -905,7 +909,7 @@ def _compute_global_topk_indices_and_lens_kernel(
         )
         block_offsets = local_idx % block_size
 
-        slot_ids = block_numbers * block_size + block_offsets
+        slot_ids = block_numbers * block_span + block_offsets
         slot_ids = tl.where(valid_lookup, slot_ids, -1)
         tl.store(
             global_topk_indices_ptr + token_idx * global_topk_indices_stride + offset,

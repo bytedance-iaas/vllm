@@ -161,6 +161,57 @@ def _autotune_kimi_k3_kda_qkvg(model: torch.nn.Module) -> None:
         module.autotune_kda_qkvg(model)
 
 
+def _warmup_flashinfer_prefill_indexer(worker: "Worker") -> None:
+    if (
+        worker.vllm_config.kernel_config.sparse_indexer_topk_backend != "flashinfer"
+        or not current_platform.is_device_capability_family(120)
+    ):
+        return
+
+    from flashinfer.dsa_indexer import dsa_indexer_det_topk
+
+    config = worker.vllm_config.model_config.hf_text_config
+    device = worker.device
+    use_fp4 = (
+        worker.vllm_config.attention_config.resolve_indexer_kv_dtype("fp8") == "mxfp4"
+    )
+    heads, head_dim = config.index_n_heads, config.index_head_dim
+    if use_fp4:
+        dtype = torch.uint8
+        head_dim //= 2
+        # 0x7F encodes scale 1.0 in each of the four UE8M0 blocks.
+        k_scale = torch.full((16,), 0x7F7F7F7F, dtype=torch.int32, device=device)
+        fp4_scales = {
+            "q_scale": k_scale[0].expand(4, heads).contiguous(),
+        }
+    else:
+        dtype = torch.float8_e4m3fn
+        k_scale = torch.ones(16, dtype=torch.float32, device=device)
+        fp4_scales = {}
+    i32 = dict(dtype=torch.int32, device=device)
+    start = time.perf_counter()
+    dsa_indexer_det_topk(
+        torch.zeros((4, heads, head_dim), dtype=dtype, device=device),
+        torch.zeros((16, head_dim), dtype=dtype, device=device),
+        torch.ones((4, heads), dtype=torch.float32, device=device),
+        torch.tensor([0, 1, 4], **i32),
+        torch.tensor([0, 8, 16], **i32),
+        backend="sm120",
+        k_scale=k_scale,
+        q_causal_offsets=torch.tensor([7, 5], dtype=torch.int64, device=device),
+        max_seqlen_k=8,
+        top_k=config.index_topk,
+        return_scores=False,
+        **fp4_scales,
+    )
+    torch.cuda.synchronize(device)
+    logger.info(
+        "FlashInfer SM120 %s prefill Indexer ready in %.2fs.",
+        "MXFP4" if use_fp4 else "FP8",
+        time.perf_counter() - start,
+    )
+
+
 def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     from vllm.model_executor.warmup.minimax_m3_msa_warmup import (
         minimax_m3_msa_warmup,
@@ -206,6 +257,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         kimi_k3_triton_warmup(worker)
         watermark_sample_warmup(worker)
         qwen4_exp_qsa_triton_warmup(worker)
+        _warmup_flashinfer_prefill_indexer(worker)
 
     if enable_jit_warmup and current_platform.is_device_capability_family(100):
         _warmup_bf16x3_router_gemm(
@@ -385,6 +437,65 @@ def _run_flashinfer_autotune_dummy_runs(
             )
 
 
+def _tune_sm120_inline_fp4_prefill_mxfp8(runner: "GPUModelRunner") -> None:
+    config = runner.vllm_config
+    if (
+        runner.cache_config.cache_dtype != "nvfp4_ds_mla"
+        or not current_platform.is_device_capability_family(120)
+        or config.model_config.architecture != "DeepseekV41ForCausalLM"
+        or config.kv_transfer_config is None
+        or not config.kv_transfer_config.is_kv_producer
+    ):
+        return
+
+    from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+        FlashInferCutlassMxfp8LinearKernel,
+    )
+
+    rows = runner.scheduler_config.max_num_batched_tokens
+    pcp_manager = getattr(runner, "pcp_manager", None)
+    if pcp_manager is not None:
+        rows = pcp_manager.get_profile_num_tokens(
+            rows, runner.max_num_reqs, runner.decode_query_len
+        )
+    targets = [(rows, runner.get_model().modules())]
+    speculator = getattr(runner, "speculator", None)
+    context_window = getattr(speculator, "context_window", None)
+    if pcp_manager is not None and context_window:
+        draft = getattr(speculator, "model", None)
+        projection = getattr(getattr(draft, "model", None), "fc", None)
+        if projection is not None:
+            # The bounded-context producer now combines only trailing rows.
+            # The draft projection is not part of the target model's modules.
+            draft_rows = min(
+                runner.scheduler_config.max_num_batched_tokens,
+                runner.max_num_reqs * context_window,
+            )
+            targets.append((draft_rows, iter((projection,))))
+
+    seen: set[tuple[int, int, int, torch.dtype]] = set()
+    for target_rows, layers in targets:
+        # FlashInfer can round ragged tails up to the next 128 rows.
+        rows = (target_rows + 127) // 128 * 128
+        for layer in layers:
+            method = getattr(layer, "quant_method", None)
+            kernel = getattr(method, "kernel", None)
+            if not isinstance(kernel, FlashInferCutlassMxfp8LinearKernel):
+                continue
+            n, k = layer.weight.shape
+            dtype = layer.params_dtype
+            key = (rows, n, k, dtype)
+            if key in seen:
+                continue
+            seen.add(key)
+            logger.info(
+                "Tuning SM120 FP4 Prefill MXFP8 GEMM M=%d N=%d K=%d", rows, n, k
+            )
+            kernel.apply_weights(
+                layer, torch.zeros((rows, k), device=layer.weight.device, dtype=dtype)
+            )
+
+
 def _autotune_cache_fingerprint(path: Path) -> tuple[str, int] | None:
     """Identify a saved autotune file by its FlashInfer metadata and size."""
     try:
@@ -516,6 +627,7 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
                 autotune_hisparse_flashinfer_attention(runner)
             if not cache_hit:
                 _run_flashinfer_autotune_dummy_runs(runner, skip_attn=skip_attn)
+                _tune_sm120_inline_fp4_prefill_mxfp8(runner)
             replayssm_autotune_warmup(runner)
             _autotune_kimi_k3_kda_qkvg(runner.get_model())
     finally:

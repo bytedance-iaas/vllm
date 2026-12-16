@@ -26,27 +26,41 @@ There is no explicit lock.  Thread safety is achieved by ownership:
   the scheduler (get_nowait inside drain_results).  queue.SimpleQueue is
   thread-safe by design.
 
+* Lookup credit accounting uses a single writer for each counter. The owner
+  records accepted keys and cancellations before submission. The worker
+  records completed keys after each backend batch. In-flight keys retain
+  their credit through cleanup until their worker call completes.
+
 lookup() accumulates new keys in _lookup_batch without touching the queue.
 flush() is called once per step from the tier's on_schedule_end(), posting
 the entire batch as a single queue item so the background thread sees one
 batch per step.
-Results are drained on the first lookup after each flush, at flush(), and
-after worker shutdown. In-flight lookups with no remaining request references
+Results are posted after each backend batch and drained on the first lookup
+after a flush, when an in-flight key is revisited, at flush(), and after
+shutdown.
+In-flight lookups with no remaining request references
 are retained until their results are drained, allowing new requests to share
 the same probe.
 """
 
+import itertools
 import queue
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
-from enum import Enum, auto
+from enum import Enum, IntEnum, auto
 
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 
 logger = init_logger(__name__)
+
+
+class _WorkPriority(IntEnum):
+    FOREGROUND = 0
+    PREFETCH = 1
+    SHUTDOWN = 2
 
 
 class LookupPhase(Enum):
@@ -88,8 +102,20 @@ class AsyncLookupManager(ABC):
     def __init__(
         self,
         tier_type: str,
+        *,
+        max_outstanding_keys: int | None = None,
+        context_independent: bool = False,
+        max_prefetch_probes: int = 1,
+        step_consistent: bool = False,
     ) -> None:
+        if max_outstanding_keys is not None and max_outstanding_keys <= 0:
+            raise ValueError("max_outstanding_keys must be positive")
         self._tier_type = tier_type
+        self._max_outstanding_keys = max_outstanding_keys
+        self._accepted_keys = 0
+        self._completed_keys = 0
+        self._context_independent = context_independent
+        self._step_consistent = step_consistent
 
         # key → LookupState; scheduler-owned, no lock needed.
         self._lookup_state: dict[OffloadKey, LookupState] = {}
@@ -103,11 +129,17 @@ class AsyncLookupManager(ABC):
         # Flushed as one queue item per step by flush().
         self._lookup_batch: list[tuple[OffloadKey, ReqContext, int]] = []
 
-        # Scheduler → worker: one full step's batch per item.
-        # None is used as a shutdown sentinel.
-        self._lookup_queue: queue.SimpleQueue[
-            list[tuple[OffloadKey, ReqContext, int]] | None
-        ] = queue.SimpleQueue()
+        # Scheduler → worker. Preserve order within each priority and drain
+        # queued foreground batches before starting another advisory probe.
+        self._lookup_sequence = itertools.count()
+        self._lookup_queue: queue.PriorityQueue[
+            tuple[
+                _WorkPriority,
+                int,
+                list[tuple[OffloadKey, ReqContext, int]] | Callable[[], None] | None,
+            ]
+        ] = queue.PriorityQueue()
+        self._prefetch_slot = threading.BoundedSemaphore(max_prefetch_probes)
 
         # Worker → scheduler: completed result batches.
         # Each item is a list of (key, generation, found) triples.
@@ -155,7 +187,22 @@ class AsyncLookupManager(ABC):
             self._need_to_drain = False
         req_id = req_context.req_id
         state = self._lookup_state.get(key)
+        # For tiers with a per-job budget, draining mid-scan can split a
+        # request-scoped batch and leave just its last page eligible for
+        # promotion, failing the read budget for an otherwise complete hit.
+        if (
+            not self._step_consistent
+            and state is not None
+            and state.phase is LookupPhase.IN_FLIGHT
+            and not self._pending_results.empty()
+        ):
+            self.drain_results()
+            state = self._lookup_state.get(key)
         if state is None:
+            if (limit := self._max_outstanding_keys) is not None:
+                if self._accepted_keys - self._completed_keys >= limit:
+                    return self.on_capacity_rejected(req_context)
+                self._accepted_keys += 1
             state = LookupState(generation=self._next_generation)
             self._next_generation += 1
             self._lookup_state[key] = state
@@ -163,6 +210,10 @@ class AsyncLookupManager(ABC):
         state.request_ids.add(req_id)
         self._req_keys.setdefault(req_id, set()).add(key)
         return state.result
+
+    def on_capacity_rejected(self, req_context: ReqContext) -> bool | None:
+        """Return the tier's policy when a new key has no lookup credit."""
+        return False
 
     def flush(self) -> None:
         """Post this step's accumulated keys to the worker thread.
@@ -186,7 +237,9 @@ class AsyncLookupManager(ABC):
             state.phase = LookupPhase.IN_FLIGHT
             in_flight_batch.append((key, req_context, generation))
         if in_flight_batch:
-            self._lookup_queue.put(in_flight_batch)
+            self._lookup_queue.put(
+                (_WorkPriority.FOREGROUND, next(self._lookup_sequence), in_flight_batch)
+            )
 
     def drain_results(self) -> None:
         """Apply pending worker results to _lookup_state.
@@ -202,10 +255,10 @@ class AsyncLookupManager(ABC):
                 state = self._lookup_state.get(key)
                 if state is None or state.generation != generation:
                     continue
+                assert state.phase is LookupPhase.IN_FLIGHT
                 if not state.request_ids:
                     del self._lookup_state[key]
                     continue
-                assert state.phase is LookupPhase.IN_FLIGHT
                 # Each lookup generation is enqueued exactly once. A matching
                 # generation must not receive a second result; stale
                 # generations were discarded above.
@@ -239,13 +292,29 @@ class AsyncLookupManager(ABC):
             state = self._lookup_state[key]
             state.request_ids.discard(req_id)
             if not state.request_ids and state.phase is not LookupPhase.IN_FLIGHT:
+                if (
+                    state.phase is LookupPhase.PENDING
+                    and self._max_outstanding_keys is not None
+                ):
+                    self._accepted_keys -= 1
                 del self._lookup_state[key]
 
     def shutdown(self) -> None:
         """Stop the worker thread and drain completed lookups."""
-        self._lookup_queue.put(None)  # unblock _worker from _lookup_queue.get()
+        self._lookup_queue.put(
+            (_WorkPriority.SHUTDOWN, next(self._lookup_sequence), None)
+        )
         self._thread.join()
         self.drain_results()
+
+    def submit_prefetch(self, probe: Callable[[], None]) -> bool:
+        """Run one advisory probe with the same SDK owner as normal lookups."""
+        if not self._prefetch_slot.acquire(blocking=False):
+            return False
+        self._lookup_queue.put(
+            (_WorkPriority.PREFETCH, next(self._lookup_sequence), probe)
+        )
+        return True
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -253,26 +322,38 @@ class AsyncLookupManager(ABC):
 
     def _worker(self) -> None:
         while True:
-            pending = self._lookup_queue.get()
+            _, _, pending = self._lookup_queue.get()
             if pending is None:
                 break
+            if callable(pending):
+                try:
+                    pending()
+                except Exception:
+                    logger.debug(
+                        "Speculative %s lookup failed", self._tier_type, exc_info=True
+                    )
+                finally:
+                    self._prefetch_slot.release()
+                continue
 
-            # Group by req_id.
-            batches: dict[str, tuple[ReqContext, list[tuple[OffloadKey, int]]]] = {}
+            batches: dict[
+                str | None, tuple[ReqContext, list[tuple[OffloadKey, int]]]
+            ] = {}
             for key, req_context, generation in pending:
-                req_id = req_context.req_id
-                if req_id not in batches:
-                    batches[req_id] = (req_context, [])
-                batches[req_id][1].append((key, generation))
+                batch_id = None if self._context_independent else req_context.req_id
+                if batch_id not in batches:
+                    batches[batch_id] = (req_context, [])
+                batches[batch_id][1].append((key, generation))
 
             if not batches:
                 continue
 
-            results: list[tuple[OffloadKey, int, bool]] = []
             for req_context, entries in batches.values():
                 keys = [key for key, _ in entries]
                 try:
-                    hits: Iterable[bool] = list(self.batch_lookup(keys, req_context))
+                    hits = list(self.batch_lookup(keys, req_context))
+                    if len(hits) != len(keys):
+                        raise ValueError("batch_lookup returned an incomplete result")
                 except Exception as exc:
                     logger.warning(
                         "batch_lookup failed on tier %s for %d keys: %s",
@@ -280,11 +361,15 @@ class AsyncLookupManager(ABC):
                         len(keys),
                         exc,
                     )
-                    hits = (False for _ in keys)
+                    hits = [False] * len(keys)
 
-                for (key, generation), hit in zip(entries, hits):
-                    results.append((key, generation, hit))
-
-            # Post the entire batch as one item — no lock needed.
-            if results:
-                self._pending_results.put(results)
+                # Return capacity on the worker, independently of when the
+                # owner consumes the verdicts.
+                if self._max_outstanding_keys is not None:
+                    self._completed_keys += len(entries)
+                self._pending_results.put(
+                    [
+                        (key, generation, hit)
+                        for (key, generation), hit in zip(entries, hits)
+                    ]
+                )

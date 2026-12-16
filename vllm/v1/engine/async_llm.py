@@ -958,6 +958,29 @@ class AsyncLLM(EngineClient):
         if self.log_requests:
             logger.info("Aborted request(s) %s.", ",".join(request_ids))
 
+    async def pd_lease_state(
+        self,
+        transfer_id: str | None,
+        cancel_epoch: str | None,
+        rank: int | None,
+        producer_epoch: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return await self.engine_core.pd_lease_state_async(
+            transfer_id, cancel_epoch, rank, producer_epoch
+        )
+
+    async def pd_page_hold(
+        self,
+        rank: int,
+        transfer_id: str,
+        epoch: str,
+        token_horizon: int | None,
+        producer_epoch: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.engine_core.pd_page_hold_async(
+            rank, transfer_id, epoch, token_horizon, producer_epoch
+        )
+
     async def notify_kv_transfer_request_rejected(
         self,
         request_id: str,

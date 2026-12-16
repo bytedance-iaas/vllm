@@ -17,6 +17,7 @@ from vllm.model_executor.models.interfaces import (
     get_mixture_of_experts_model,
 )
 from vllm.models.deepseek_v4.common.eplb_util import dspark_draft_supports_eplb
+from vllm.v1.worker.gpu.async_utils import AsyncOutput
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -57,6 +58,14 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
             result = fn(self, *args, **kwargs)
             is_profile = kwargs.get("is_profile", False) if is_dummy else False
             self.eplb.step(is_dummy=is_dummy, is_profile=is_profile)
+            if (
+                isinstance(result, AsyncOutput)
+                and result.compute_completion_event is not None
+            ):
+                # EPLB writes its load window/recording flag after the runner
+                # returns. Include this work in an explicitly enabled output
+                # fence before its consumer can retire the GPU step.
+                result.fence_gpu_step(self.main_stream)
             return result
 
         return wrapper

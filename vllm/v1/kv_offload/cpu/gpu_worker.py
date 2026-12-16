@@ -32,6 +32,11 @@ from vllm.v1.kv_offload.cpu.swap_blocks_triton import (
     THRESHOLD_BYTES,
     swap_blocks_batch,
 )
+from vllm.v1.observability.level import (
+    RUNTIME_SWITCHABLE,
+    detailed_transfers,
+    runtime_details,
+)
 
 logger = init_logger(__name__)
 
@@ -69,7 +74,7 @@ def _select_swap_blocks_fn(
 class Transfer:
     job_id: int
     stream: torch.cuda.Stream
-    start_event: torch.Event
+    start_event: torch.Event | None
     end_event: torch.Event
     num_bytes: int
     batch_src: torch.Tensor
@@ -288,6 +293,8 @@ class SingleDirectionOffloadingHandler:
     executing only after the streams of previous transfers have finished.
     """
 
+    _timed_event_pool: list[torch.Event] | None = None
+
     def __init__(
         self,
         gpu_tensors: list[torch.Tensor],
@@ -297,6 +304,7 @@ class SingleDirectionOffloadingHandler:
         gpu_to_cpu: bool,
         canonical_layout: bool = False,
         host_memory_is_pinned: bool = True,
+        skip_store_copies: bool = False,
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -313,6 +321,8 @@ class SingleDirectionOffloadingHandler:
                 described by the refs' mappings.
             host_memory_is_pinned: whether the CPU tensors are pinned, so GPU
                 kernels may dereference them directly.
+            skip_store_copies: record the completion event without copying when
+                another rank owns the shared packed Host L2 slot.
 
         """
         assert len(gpu_tensors) == len(cpu_tensors)
@@ -348,6 +358,7 @@ class SingleDirectionOffloadingHandler:
             cpu_tensors if gpu_to_cpu else gpu_tensors
         )
         self.gpu_to_cpu: bool = gpu_to_cpu
+        self._skip_store_copies = gpu_to_cpu and skip_store_copies
         self.layer_refs_per_group = layer_refs_per_group
         self._swap_blocks_batch = _select_swap_blocks_fn(
             layer_refs_per_group, gpu_to_cpu, host_memory_is_pinned
@@ -384,6 +395,9 @@ class SingleDirectionOffloadingHandler:
         self._stream_pool: list[torch.cuda.Stream] = []
         # list of CUDA events available for re-use
         self._event_pool: list[torch.Event] = []
+        self._time_transfers = detailed_transfers()
+        if self._time_transfers and RUNTIME_SWITCHABLE:
+            self._timed_event_pool = []
         # list of pinned descriptor buffer sets available for re-use
         self._buffer_pool: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
@@ -421,6 +435,8 @@ class SingleDirectionOffloadingHandler:
         layout: one whole-page copy per (block, ref).
 
         Returns (op_idx past the filled descriptors, bytes added)."""
+        if self._skip_store_copies:
+            return op_idx, 0
         num_bytes = 0
         for data_ref in self.layer_refs_per_group[g_idx]:
             t_idx = data_ref.tensor_idx
@@ -674,15 +690,19 @@ class SingleDirectionOffloadingHandler:
         stream = (
             self._stream_pool.pop() if self._stream_pool else current_platform.Stream()
         )
-        start_event = (
-            self._event_pool.pop()
-            if self._event_pool
-            else torch.Event(enable_timing=True)
-        )
+        start_event = None
+        events = self._event_pool
+        time_transfer = self._time_transfers and runtime_details()
+        if time_transfer:
+            if self._timed_event_pool is not None:
+                events = self._timed_event_pool
+            start_event = (
+                events.pop()
+                if events
+                else torch.Event(enable_timing=True)
+            )
         end_event = (
-            self._event_pool.pop()
-            if self._event_pool
-            else torch.Event(enable_timing=True)
+            events.pop() if events else torch.Event(enable_timing=time_transfer)
         )
 
         # Stores must wait for the model to finish writing the KV they read.
@@ -705,7 +725,8 @@ class SingleDirectionOffloadingHandler:
         # by the transfer stream's wait_stream(compute) barrier.
         is_src_access_order_any = not self.gpu_to_cpu
         with current_platform.stream(stream):
-            start_event.record(stream)
+            if start_event is not None:
+                start_event.record(stream)
             if op_idx > 0:
                 self._swap_blocks_batch(
                     src,
@@ -736,9 +757,11 @@ class SingleDirectionOffloadingHandler:
         results: list[TransferResult] = []
         while self._transfers and self._transfers[0].end_event.query():
             transfer = self._transfers.popleft()
-            transfer_time = (
-                transfer.start_event.elapsed_time(transfer.end_event) * 1e-3
-            )  # elapsed_time is in milliseconds
+            transfer_time = None
+            if transfer.start_event is not None:
+                transfer_time = (
+                    transfer.start_event.elapsed_time(transfer.end_event) * 1e-3
+                )
             result = TransferResult(
                 job_id=transfer.job_id,
                 success=True,
@@ -748,8 +771,12 @@ class SingleDirectionOffloadingHandler:
 
             results.append(result)
             self._stream_pool.append(transfer.stream)
-            self._event_pool.append(transfer.end_event)
-            self._event_pool.append(transfer.start_event)
+            events = self._event_pool
+            if transfer.start_event is not None:
+                if self._timed_event_pool is not None:
+                    events = self._timed_event_pool
+                events.append(transfer.start_event)
+            events.append(transfer.end_event)
             self._buffer_pool.append(
                 (transfer.batch_src, transfer.batch_dst, transfer.batch_sizes)
             )
@@ -783,6 +810,8 @@ class SingleDirectionOffloadingHandler:
         self._transfer_events.clear()
         self._stream_pool.clear()
         self._event_pool.clear()
+        if self._timed_event_pool is not None:
+            self._timed_event_pool.clear()
         self._buffer_pool.clear()
         self.src_tensors.clear()
         self.dst_tensors.clear()
@@ -805,6 +834,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         num_cpu_chunks: int,
         mmap_region: SharedOffloadRegion | None = None,
         canonical_layout: bool = False,
+        skip_store_copies: bool = False,
     ):
         assert not canonical_layout or mmap_region is not None
         # The caller owns mmap_region until this constructor returns. After a
@@ -868,6 +898,7 @@ class CPUOffloadingWorker(OffloadingWorker):
             layer_refs_per_group=kv_caches.group_data_refs,
             canonical_layout=canonical_layout,
             host_memory_is_pinned=host_memory_is_pinned,
+            skip_store_copies=skip_store_copies,
         )
         self._store_handler = make_handler(gpu_to_cpu=True)
         self._load_handler = make_handler(gpu_to_cpu=False)

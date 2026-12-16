@@ -1493,6 +1493,8 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    # Effective bytes per layer page for block-outermost attention layouts.
+    packed_page_payload_bytes: int | None = None
 
 
 class KVCacheGroupRole(str, Enum):

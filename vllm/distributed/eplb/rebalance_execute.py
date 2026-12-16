@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-from torch.distributed import ProcessGroup, all_gather
+from torch.distributed import ProcessGroup
 
 from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent, device_stream
@@ -702,21 +702,22 @@ def rearrange_expert_weights_inplace(
     first_layer_weights = list(expert_weights[0])
 
     if is_profile:
-        if communicator.needs_profile_buffer_reservation:
-            # Reserve NCCL communication buffers via a dummy all_gather.
-            # Backends that pre-allocate their own transfer buffers
-            # skip this to avoid the extra memory spike during profiling.
-            profile_buffer: list[torch.Tensor] = [
-                torch.empty_like(w) for w in first_layer_weights
-            ]
-            for weight, buffer in zip(expert_weights[0], profile_buffer):
-                dummy_recv_buffer = [buffer for _ in range(ep_size)]
-                torch.distributed.barrier()
-                all_gather(
-                    dummy_recv_buffer,
-                    weight,
-                    group=ep_group,
+        if communicator.needs_profile_buffer_reservation and ep_size > 1:
+            # Reserve peer buffers on the same communicator the remap uses.
+            device = first_layer_weights[0].device
+            send_buffer = torch.zeros(1, dtype=torch.uint8, device=device)
+            recv_buffer = torch.empty(ep_size, dtype=torch.uint8, device=device)
+            for peer_rank in range(ep_size):
+                if peer_rank == ep_rank:
+                    continue
+                communicator.add_send([send_buffer], peer_rank, expert_id=0)
+                communicator.add_recv(
+                    [recv_buffer[peer_rank : peer_rank + 1]], peer_rank, expert_id=0
                 )
+            communicator.execute()
+            if device.type != "cpu":
+                with gpu_sync_allowed():
+                    torch.accelerator.synchronize(device)
         return
 
     weights_buffer = list(expert_buffer)

@@ -16,10 +16,12 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
         OffloadingConnectorStats,
     )
+    from vllm.v1.kv_offload.tiering.eic_prefetch import EicPrefetchTicket
 
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+from vllm.v1.observability.request_stages import RequestStageSpan
 
 # `OffloadKey` identifies an offloaded block. It combines a block hash with
 # its KV cache group index, encoded as raw bytes to avoid tuple GC overhead.
@@ -94,6 +96,18 @@ class ReqContext:
     kv_transfer_params: dict[str, Any] | None = None
     kv_hints: KvHintsEnvelope | None = None
     load_tier_filter: TierFilter = TierFilter.ALL
+    prompt_tokens: int | None = None
+    stage_span: RequestStageSpan | None = None
+    eic_prefetch_ticket: "EicPrefetchTicket | None" = None
+    local_cache_hit_tokens: int = field(default=0, init=False)
+    # A downstream lookup must confirm its first page before this bulk scan
+    # can issue more work. The prefix scanner clears this before each key.
+    lookup_prefix_blocked: bool = field(default=False, init=False)
+    # Known external pages that could not be restored. Bounds are prompt-token
+    # positions; the scheduler consumes their intersection with new work.
+    eic_recompute_span: tuple[int, int] | None = field(default=None, init=False)
+    # In-flight transfers retain this context until actual completion.
+    request_finished: bool = field(default=False, init=False)
     # Per-request scratch space keyed by value type, so a tier can parse
     # kv_transfer_params and kv_hints once (in on_new_request) and read the
     # result back on later calls for the same request.

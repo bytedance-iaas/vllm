@@ -184,3 +184,23 @@ def transfer_run_periodically(
                 consumed_event.wait(stream=stream)
                 assert model_state.pending_result is None
                 layer_idx += 1
+
+            if (
+                layer_idx == num_layers
+                and ep_rank == 0
+                and not is_profile
+                and state.parallel_config.eplb_config.log_balancedness
+            ):
+                # The last dependency is on the worker stream. Wait for it there
+                # so the receipt covers the last layer's weight and map copies.
+                stream.synchronize()
+                changed_slots = (
+                    (new_physical_to_logical_map != physical_to_logical_map_cpu)
+                    .count_nonzero()
+                    .item()
+                )
+                logger.info(
+                    "EPLB async committed %d changed expert slots for model %s",
+                    changed_slots,
+                    model_state.model_name,
+                )

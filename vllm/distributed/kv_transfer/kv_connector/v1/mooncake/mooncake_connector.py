@@ -4,15 +4,19 @@ import asyncio
 import itertools
 import json
 import logging
+import os
 import queue
+import secrets
+import sqlite3
 import threading
 import time
 from collections import Counter, defaultdict, deque
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
+from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Final
 
@@ -40,7 +44,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
     SupportsHMA,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+    KVConnectorPromMetrics,
+    KVConnectorStats,
+    PromMetric,
+    PromMetricT,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import (
     MooncakeBootstrapServer,
     RegisterWorkerPayload,
@@ -52,8 +61,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pcp_sender import (
     WriterUnsettledError,
     resolve_sender_devices,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pd_terminal import (
+    PDTerminalJournal,
+    make_pd_terminal_journal,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.readback_audit import (
+    MooncakeReadbackAudit,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.stats import (
     MooncakeKVConnectorStats,
+    MooncakePromMetrics,
 )
 from vllm.distributed.parallel_state import (
     get_pcp_group,
@@ -82,9 +99,20 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+from vllm.v1.observability.level import (
+    ENGINE_LEVEL,
+    ObsLevel,
+    detailed_transfers,
+    edge_counters,
+    legacy_trace_enabled,
+    runtime_details,
+)
+from vllm.v1.observability.transfer_ring import MooncakeSendStageRing
 from vllm.v1.request import RequestStatus
 
 logger = init_logger(__name__)
+_EDGE_PINS = edge_counters()
+_TIME_TRANSFERS = detailed_transfers()
 
 _BOOTSTRAP_MAX_ATTEMPTS: Final[int] = 3
 
@@ -734,6 +762,8 @@ class MooncakeXferMetadata(
         default_factory=dict
     )
 
+    terminal_tokens: dict[ReqId, str] = msgspec.field(default_factory=dict)
+
 
 class MooncakeXferResponseStatus(IntEnum):
     # Transfer finished
@@ -768,10 +798,53 @@ class PullReqMeta:
     expire_time: float = float("inf")
     # Designed for one D pairing to multiple P
     pull_tasks_count: int = 0
+    completed_writers: set[str] = field(default_factory=set)
+    terminal_tokens: dict[str, str] = field(default_factory=dict)
     # Set once any worker reports a failure, so a success from another worker
     # for the same request is not counted afterwards.
     failed: bool = False
     block_ranges: _GroupBlockRanges | None = None
+
+
+async def recv_or_cancel(
+    journal: PDTerminalJournal | None,
+    finish: Callable[[ReqId], None],
+    sock: zmq.asyncio.Socket,
+    worker_addr: str,
+    pull_metas: dict[ReqId, PullReqMeta],
+) -> bytes | None:
+    """Retire fenced pulls without treating a native receipt as KV readiness."""
+    if journal is None:
+        return await sock.recv()
+    # Keep the same recv and its original transport timeout. Only stalled
+    # control replies need a cross-process cancellation check.
+    pending = asyncio.ensure_future(sock.recv())
+    try:
+        while not pending.done():
+            done, _ = await asyncio.wait((pending,), timeout=1.0)
+            if done:
+                break
+            waiting = False
+            for meta in pull_metas.values():
+                if meta.failed or worker_addr in meta.completed_writers:
+                    continue
+                token = meta.terminal_tokens.get(worker_addr)
+                if token and journal.cancelled_and_complete(
+                    meta.transfer_id, meta.remote_engine_id, meta.d_req_id, token
+                ):
+                    # The scheduler already aborted this request. Its regular
+                    # finished-recv path owns the final local block fence.
+                    # Suppress any late control reply on another writer.
+                    meta.failed = True
+                    finish(meta.d_req_id)
+                else:
+                    waiting = True
+            if not waiting:
+                return None
+        return pending.result()
+    finally:
+        if not pending.done():
+            pending.cancel()
 
 
 @dataclass
@@ -786,6 +859,9 @@ class SendBlockMeta:
     sending: int = 0
     notify_scheduler: bool = True
     awaiting_gpu_writes: bool = False
+    pinned_at: float | None = None
+    ready_ns: int = 0
+    verify_after_forward: Future[torch.cuda.Event] | None = None
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -858,6 +934,24 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         parallel = vllm_config.parallel_config
         self._fence_pcp_saves = vllm_config.is_dsv41_full_prefill_pcp_mooncake
         self._fenced_saves: deque[Future[None]] = deque()
+        self._publish_with_previous_fence = (
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "early_pcp_terminal_publish", False
+            )
+        )
+        if type(self._publish_with_previous_fence) is not bool or (
+            self._publish_with_previous_fence
+            and (
+                not self._fence_pcp_saves
+                or vllm_config.scheduler_config.async_scheduling
+            )
+        ):
+            raise ValueError(
+                "Early terminal publication requires synchronous Full-Prefill PCP"
+            )
+        self._previous_writer_fence: torch.cuda.Event | None = None
+        self._published_before_forward = False
+        self._verify_after_forward: Future[torch.cuda.Event] | None = None
         if parallel.prefill_context_parallel_size > 1 and not (
             self._fence_pcp_saves or self._supports_encoder_only_pcp(vllm_config)
         ):
@@ -1029,9 +1123,42 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         """MooncakeConnector does not save explicitly."""
         pass
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        if not self._publish_with_previous_fence:
+            return
+        self._published_before_forward = False
+        if self._previous_writer_fence is not None:
+            if (
+                ENGINE_LEVEL == ObsLevel.L3_CANARY
+                and self.connector_worker is not None
+                and self.connector_worker.is_sender_worker
+            ):
+                self._verify_after_forward = Future()
+            self._publish_saves(self._previous_writer_fence)
+            self._published_before_forward = True
+
     def wait_for_save(self):
         if not self._fence_pcp_saves:
             return
+        worker = self.connector_worker
+        assert worker is not None
+        if not worker.is_sender_worker:
+            return
+        if self._publish_with_previous_fence:
+            # The MRV2 finalize hook follows all joined attention/cache writers
+            # and the DSpark context update. Keep that exact event for the next
+            # step's terminal metadata, which already owns pinned source pages.
+            self._previous_writer_fence = torch.cuda.Event()
+            self._previous_writer_fence.record()
+            if self._verify_after_forward is not None:
+                self._verify_after_forward.set_result(self._previous_writer_fence)
+                self._verify_after_forward = None
+            if self._published_before_forward:
+                return
+        self._publish_saves(self._previous_writer_fence)
+
+    def _publish_saves(self, writer_fence: torch.cuda.Event | None) -> None:
         worker = self.connector_worker
         assert worker is not None
         if not worker.is_sender_worker:
@@ -1051,13 +1178,16 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
             and worker.owns_pcp_transfer(metadata, transfer_id)
             for req_id, (transfer_id, block_ids) in metadata.reqs_to_send.items()
         ):
-            # MRV2 reaches this hook after DSpark's context writer is enqueued.
-            # This also orders a metadata-only step after the preceding writes.
-            kv_ready = torch.cuda.Event()
-            kv_ready.record()
+            kv_ready = writer_fence
+            if kv_ready is None:
+                kv_ready = torch.cuda.Event()
+                kv_ready.record()
         self._fenced_saves.append(
             asyncio.run_coroutine_threadsafe(
-                worker.record_send_reqs(metadata, kv_ready), worker.sender_loop
+                worker.record_send_reqs(
+                    metadata, kv_ready, self._verify_after_forward
+                ),
+                worker.sender_loop,
             )
         )
 
@@ -1079,6 +1209,18 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         cls, data: dict[str, Any] | None = None
     ) -> KVConnectorStats | None:
         return MooncakeKVConnectorStats(data=data or {})
+
+    @classmethod
+    def build_prom_metrics(
+        cls,
+        vllm_config: VllmConfig,
+        metric_types: dict[type[PromMetric], type[PromMetricT]],
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+    ) -> KVConnectorPromMetrics:
+        return MooncakePromMetrics(
+            vllm_config, metric_types, labelnames, per_engine_labelvalues
+        )
 
 
 class MooncakeConnectorScheduler:
@@ -1471,6 +1613,8 @@ class MooncakeConnectorScheduler:
 
 
 class MooncakeConnectorWorker:
+    _send_stage_ring: MooncakeSendStageRing | None = None
+    _send_audit: MooncakeReadbackAudit | None = None
     """Implementation of Worker side methods."""
 
     def __init__(
@@ -1494,6 +1638,7 @@ class MooncakeConnectorWorker:
         self.hostname = get_ip()
 
         assert (kv_transfer_config := vllm_config.kv_transfer_config)
+        self._pd_terminal_journal = make_pd_terminal_journal(vllm_config)
         parallel_config = vllm_config.parallel_config
         self.pcp_rank = (
             get_pcp_group().rank_in_group
@@ -1504,16 +1649,22 @@ class MooncakeConnectorWorker:
         self._collect_pcp_send = kv_transfer_config.get_from_extra_config(
             "observe_pcp_sender", False
         )
+        if ENGINE_LEVEL is not None and ENGINE_LEVEL < ObsLevel.L3_CANARY:
+            self._collect_pcp_send = False
         if type(self._collect_pcp_send) is not bool or (
             self._collect_pcp_send
-            and not vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            and not vllm_config.is_dsv41_full_prefill_mooncake
         ):
             raise ValueError(
-                "Sender telemetry is only supported for the Full-Prefill PCP8 arm"
+                "Sender telemetry requires Full-Prefill DeepSeek V4.1 Mooncake"
             )
         self._sender_slot_waiters = 0
         self.is_kv_producer: bool = kv_transfer_config.kv_role == "kv_producer"
         self.is_kv_consumer: bool = kv_transfer_config.kv_role == "kv_consumer"
+        self._observe_d_ready = (
+            self.is_kv_consumer
+            and legacy_trace_enabled(os.getenv("DSV41_OBSERVE_D_READY") == "1")
+        )
         self.num_sender_workers = kv_transfer_config.kv_connector_extra_config.get(
             "num_workers", 10
         )
@@ -1565,6 +1716,15 @@ class MooncakeConnectorWorker:
         self.is_sender_worker = not self.is_kv_consumer and (
             self.pcp_rank == 0 or self._pcp_devices is not None
         )
+        if (
+            ENGINE_LEVEL == ObsLevel.L3_CANARY
+            and self.is_sender_worker
+            and kv_transfer_config.get_from_extra_config(
+                "early_pcp_terminal_publish", False
+            )
+        ):
+            self._send_audit = MooncakeReadbackAudit(self.engine, self.device_id)
+            self._audits_remaining = 16
         self._pcp_directory = (
             PCPSenderDirectory(
                 engine_id,
@@ -1639,6 +1799,12 @@ class MooncakeConnectorWorker:
                 target=_async_loop, args=(self.receiver_loop,), daemon=True
             )
             self._mooncake_receiver_t.start()
+            if self._pd_terminal_journal is not None and hasattr(
+                self.engine, "get_notifies"
+            ):
+                self.receiver_loop.call_soon_threadsafe(
+                    self._poll_native_terminal_receipts
+                )
             logger.debug("Mooncake Decoder: start receiver thread")
 
         self.finished_sending_reqs: set[ReqId] = set()
@@ -1651,6 +1817,9 @@ class MooncakeConnectorWorker:
         self._failed_recv_reqs: queue.Queue[ReqId] = queue.Queue()
 
         self.xfer_stats = MooncakeKVConnectorStats()
+        if _EDGE_PINS and self.is_sender_worker:
+            self._pin_rank = parallel_config.rank
+            self._next_pin_sample = 0.0
 
         self.block_size = vllm_config.cache_config.block_size
         self.model_config = vllm_config.model_config
@@ -1690,6 +1859,16 @@ class MooncakeConnectorWorker:
         self._encoder = msgspec.msgpack.Encoder()
         self._xfer_meta_decoder = msgspec.msgpack.Decoder(MooncakeXferMetadata)
         self._xfer_resp_decoder = msgspec.msgpack.Decoder(MooncakeXferResponse)
+        if (
+            ENGINE_LEVEL is not None
+            and ENGINE_LEVEL >= ObsLevel.L1_STEP
+            and self.is_sender_worker
+            and vllm_config.is_dsv41_full_prefill_mooncake
+        ):
+            try:
+                self._send_stage_ring = MooncakeSendStageRing(parallel_config.rank)
+            except OSError:
+                logger.exception("Unable to initialize the Mooncake send ring")
 
     def _sync_block_size_with_kernel(self) -> None:
         # When speculative decoding (e.g. Eagle) is enabled, the main model
@@ -1734,6 +1913,9 @@ class MooncakeConnectorWorker:
         if not self.is_kv_producer and self.receiver_loop.is_running():
             self.receiver_loop.call_soon_threadsafe(self.receiver_loop.stop)
             self._mooncake_receiver_t.join()
+        if self._send_stage_ring is not None:
+            self._send_stage_ring.close()
+            self._send_stage_ring = None
 
     async def register_worker_with_bootstrap(self):
         if not self.is_sender_worker or self.pcp_rank != 0:
@@ -1931,7 +2113,15 @@ class MooncakeConnectorWorker:
                 for req_id, owner in owners.items()
                 if owner == rank
             }
-            subset = msgspec.structs.replace(meta, req_blocks=req_blocks)
+            subset = msgspec.structs.replace(
+                meta,
+                req_blocks=req_blocks,
+                terminal_tokens={
+                    req_id: token
+                    for req_id, token in meta.terminal_tokens.items()
+                    if req_id in req_blocks
+                },
+            )
             settled: set[ReqId] = set()
             with make_zmq_socket(
                 self.async_zmq_ctx,
@@ -2308,10 +2498,42 @@ class MooncakeConnectorWorker:
 
             if src_ptrs:
                 remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
-                submitted_ns = time.monotonic_ns() if slot_sample is not None else 0
+                send_blocks = self._send_blocks
+                audit = self._send_audit
+                if (
+                    audit is not None
+                    and self._audits_remaining
+                    and len(ok_ready_reqs) == 1
+                ):
+                    _, send = ok_ready_reqs[0]
+                    if send.verify_after_forward is not None:
+                        self._audits_remaining -= 1
+                        send_blocks = partial(
+                            self._send_blocks_with_audit,
+                            audit,
+                            send,
+                            send.verify_after_forward,
+                        )
+                terminal_tokens = [
+                    meta.terminal_tokens[req_id]
+                    for req_id, _ in ok_ready_reqs
+                    if req_id in meta.terminal_tokens
+                ]
+                if terminal_tokens:
+                    send_blocks = partial(
+                        send_blocks, terminal_tokens=terminal_tokens
+                    )
+                send_stages = self._send_stage_ring
+                if send_stages is not None and not runtime_details():
+                    send_stages = None
+                submitted_ns = (
+                    time.monotonic_ns()
+                    if slot_sample is not None or send_stages is not None
+                    else 0
+                )
                 transfer = self.sender_loop.run_in_executor(
                     self._sender_executor,
-                    self._send_blocks,
+                    send_blocks,
                     remote_session,
                     src_ptrs,
                     dst_ptrs,
@@ -2332,6 +2554,14 @@ class MooncakeConnectorWorker:
                             raise
                 if cancelled:
                     raise asyncio.CancelledError
+
+                if ret_value == 0 and send_stages is not None:
+                    done_ns = time.monotonic_ns()
+                    for _, send in ok_ready_reqs:
+                        if send.ready_ns:
+                            send_stages.record(
+                                send.transfer_id, send.ready_ns, submitted_ns, done_ns
+                            )
 
                 if ret_value == 0 and slot_sample is not None:
                     logger.info(
@@ -2703,25 +2933,79 @@ class MooncakeConnectorWorker:
         without this, NVLink transfers fail for TP ranks > 0."""
         current_platform.set_device(self.device_id)
 
+    def _send_blocks_with_audit(
+        self,
+        audit: MooncakeReadbackAudit,
+        send: SendBlockMeta,
+        current_writer: Future[torch.cuda.Event],
+        remote_session: str,
+        src_ptrs: list[int],
+        dst_ptrs: list[int],
+        lengths: list[int],
+        *,
+        terminal_tokens: list[str] | None = None,
+    ) -> int:
+        try:
+            status, evidence = audit.run(
+                remote_session,
+                src_ptrs,
+                dst_ptrs,
+                lengths,
+                current_writer,
+                partial(self._send_blocks, terminal_tokens=terminal_tokens),
+            )
+        except (OSError, RuntimeError, TimeoutError):
+            logger.exception("Mooncake canary readback failed for %s", send.transfer_id)
+            status, evidence = -1, {}
+        logger.info(
+            "MOONCAKE_READBACK %s",
+            json.dumps(
+                {
+                    "transfer_id": send.transfer_id,
+                    "pcp_rank": self.pcp_rank,
+                    "peer": remote_session,
+                    "success": status == 0,
+                    **evidence,
+                },
+                separators=(",", ":"),
+            ),
+        )
+        return status
+
     def _send_blocks(
         self,
         remote_session: str,
         src_ptrs: list[int],
         dst_ptrs: list[int],
         lengths: list[int],
+        *,
+        terminal_tokens: list[str] | None = None,
     ) -> int:
-        start_time = time.perf_counter()
-        ret_value = self.engine.batch_transfer_sync_write(
-            remote_session, src_ptrs, dst_ptrs, lengths
-        )
-        duration = time.perf_counter() - start_time
-        if ret_value == 0:
-            self.xfer_stats.record_transfer(
-                duration_s=duration,
-                total_bytes=sum(lengths),
-                num_descs=len(src_ptrs),
+        start_time = time.perf_counter() if _TIME_TRANSFERS and runtime_details() else None
+        if terminal_tokens:
+            from mooncake.engine import TransferNotify
+
+            ret_value = self.engine.batch_transfer_sync(
+                remote_session,
+                src_ptrs,
+                dst_ptrs,
+                lengths,
+                self.engine.TransferOpcode.Write,
+                TransferNotify("vllm-pd-terminal-v1", json.dumps(terminal_tokens)),
             )
-            logger.debug("Sending to %s done, took %s", remote_session, duration)
+        else:
+            ret_value = self.engine.batch_transfer_sync_write(
+                remote_session, src_ptrs, dst_ptrs, lengths
+            )
+        duration = None if start_time is None else time.perf_counter() - start_time
+        if ret_value == 0:
+            if duration is not None:
+                self.xfer_stats.record_transfer(
+                    duration_s=duration,
+                    total_bytes=sum(lengths),
+                    num_descs=len(src_ptrs),
+                )
+                logger.debug("Sending to %s done, took %s", remote_session, duration)
         else:
             self.xfer_stats.record_failed_transfer()
             logger.warning(
@@ -2974,6 +3258,24 @@ class MooncakeConnectorWorker:
                     f"{ready_timeout:.0f}s."
                 )
 
+    def _poll_native_terminal_receipts(self) -> None:
+        # The request may have been aborted before the transport completed.
+        # Keep the receiver alive independently of model steps for late receipts.
+        try:
+            for notification in self.engine.get_notifies():
+                if notification.name != "vllm-pd-terminal-v1":
+                    continue
+                try:
+                    tokens = json.loads(notification.msg)
+                    if isinstance(tokens, list):
+                        for token in tokens:
+                            if isinstance(token, str) and len(token) == 32:
+                                self._pd_terminal_journal.record_writer_success(token)
+                except (ValueError, sqlite3.Error):
+                    logger.exception("Failed to persist a native PD terminal receipt")
+        finally:
+            self.receiver_loop.call_later(0.1, self._poll_native_terminal_receipts)
+
     async def fetch_finished_recving_reqs(self) -> set[ReqId]:
         finished_recving_reqs = self.finished_recving_reqs
         self.finished_recving_reqs = set()
@@ -3012,6 +3314,19 @@ class MooncakeConnectorWorker:
         for transfer_id in expired_transfer_id:
             del self.reqs_need_send[transfer_id]
 
+        if _EDGE_PINS and now >= self._next_pin_sample:
+            self._next_pin_sample = now + 10
+            active = aged = 0
+            for meta in self.reqs_need_send.values():
+                if meta.pinned_at is not None and meta.notify_scheduler:
+                    active += 1
+                    if (
+                        meta.ready.is_set()
+                        and not meta.sending
+                        and now - meta.pinned_at >= 30
+                    ):
+                        aged += 1
+            self.xfer_stats.record_pin_snapshot(self._pin_rank, active, aged)
         return finished_sending_reqs
 
     def get_finished(self) -> tuple[set[str] | None, set[str] | None]:
@@ -3086,6 +3401,11 @@ class MooncakeConnectorWorker:
             remote_tp_size=self.tp_size,
             remote_tp_rank=self.tp_rank,
             remote_pp_size=self.pp_size,
+            terminal_tokens={
+                req_id: pull_meta.terminal_tokens[worker_addr]
+                for req_id, pull_meta in pull_metas.items()
+                if worker_addr in pull_meta.terminal_tokens
+            },
             req_blocks={
                 req_id: (pull_meta.transfer_id, pull_meta.local_block_ids)
                 for req_id, pull_meta in pull_metas.items()
@@ -3126,7 +3446,15 @@ class MooncakeConnectorWorker:
                 )
                 await sock.send(encoded_data)
                 while True:
-                    ret_msg = await sock.recv()
+                    ret_msg = await recv_or_cancel(
+                        self._pd_terminal_journal,
+                        lambda rid: self.finished_recving_reqs.add(rid),
+                        sock,
+                        worker_addr,
+                        pull_metas,
+                    )
+                    if ret_msg is None:
+                        return
                     response = self._xfer_resp_decoder.decode(ret_msg)
                     if response.status == MooncakeXferResponseStatus.ERROR:
                         self._handle_failed_recv(
@@ -3135,7 +3463,7 @@ class MooncakeConnectorWorker:
                             response.err_msg or "transfer error",
                         )
                         return
-                    self.process_pulling_result(response, pull_metas)
+                    self.process_pulling_result(response, pull_metas, worker_addr)
                     if response.status == MooncakeXferResponseStatus.FINISH:
                         break
         except zmq.ContextTerminated:
@@ -3192,12 +3520,18 @@ class MooncakeConnectorWorker:
         self,
         response: MooncakeXferResponse,
         pull_metas: dict[ReqId, PullReqMeta],
+        worker_addr: str,
     ):
         ok_reqs: list[ReqId] = response.ok_reqs or []
+        failed_reqs = set(response.err_reqs or ())
 
         for req_id in ok_reqs:
             pull_meta = pull_metas[req_id]
-            if pull_meta.failed:
+            if (
+                pull_meta.failed
+                or req_id in failed_reqs
+                or worker_addr in pull_meta.completed_writers
+            ):
                 continue
             if pull_meta.block_ranges is not None and not response.block_ranges_applied:
                 self._handle_failed_recv(
@@ -3207,9 +3541,30 @@ class MooncakeConnectorWorker:
                 )
                 continue
             # No race because we are in async loop.
+            if token := pull_meta.terminal_tokens.get(worker_addr):
+                assert self._pd_terminal_journal is not None
+                try:
+                    self._pd_terminal_journal.record_writer_success(token)
+                except sqlite3.Error:
+                    # The native notification can still provide a receipt.
+                    logger.exception("Failed to persist the PD writer control receipt")
+            pull_meta.completed_writers.add(worker_addr)
             pull_meta.pull_tasks_count -= 1
             if pull_meta.pull_tasks_count == 0 and pull_meta.awaiting_kvs:
+                if self._pd_terminal_journal is not None:
+                    self._pd_terminal_journal.record_success(
+                        pull_meta.transfer_id,
+                        pull_meta.remote_engine_id,
+                        pull_meta.d_req_id,
+                    )
                 self.finished_recving_reqs.add(pull_meta.d_req_id)
+                if self._observe_d_ready:
+                    logger.info(
+                        "DSV41_D_READY transfer_id=%s engine_id=%s ready_ns=%s",
+                        pull_meta.transfer_id,
+                        self.engine_id,
+                        time.monotonic_ns(),
+                    )
 
         if ok_reqs:
             logger.debug("pulling kv_caches for %s finished", ok_reqs)
@@ -3296,12 +3651,35 @@ class MooncakeConnectorWorker:
             remote_tp_ranks,
             selected_remote_pp,
         )
-        for pull_meta in pull_metas.values():
+        granted = {}
+        for req_id, pull_meta in pull_metas.items():
             pull_meta.pull_tasks_count = count
-        for worker_addr in worker_addrs:
-            asyncio.create_task(
-                self.receive_kv_from_single_worker(worker_addr, pull_metas)
-            )
+            if self._pd_terminal_journal is not None and pull_meta.awaiting_kvs:
+                try:
+                    if not worker_addrs or len(set(worker_addrs)) != count:
+                        raise ValueError("Invalid PD writer set")
+                    tokens = {writer: secrets.token_hex(16) for writer in worker_addrs}
+                    destination = self._encoder.encode((
+                        self.hostname, self.rpc_port, self.kv_caches_base_addr,
+                        pull_meta.local_block_ids, pull_meta.block_ranges,
+                    ))
+                    self._pd_terminal_journal.grant_writers(
+                        pull_meta.transfer_id, pull_meta.remote_engine_id,
+                        pull_meta.d_req_id, secrets.token_hex(16),
+                        sha256(destination).hexdigest(), tokens,
+                    )
+                    pull_meta.terminal_tokens = tokens
+                except (ValueError, sqlite3.Error) as error:
+                    self._handle_failed_recv(
+                        pull_metas, {req_id}, f"Could not grant PD writers: {error}"
+                    )
+                    continue
+            granted[req_id] = pull_meta
+        if granted:
+            for worker_addr in worker_addrs:
+                asyncio.create_task(
+                    self.receive_kv_from_single_worker(worker_addr, granted)
+                )
 
     async def handle_new_engine_id(
         self,
@@ -3349,6 +3727,7 @@ class MooncakeConnectorWorker:
         self,
         metadata: MooncakeConnectorMetadata,
         kv_ready: torch.cuda.Event | None = None,
+        verify_after_forward: Future[torch.cuda.Event] | None = None,
     ) -> None:
         if not self.is_sender_worker:
             return
@@ -3387,6 +3766,12 @@ class MooncakeConnectorWorker:
                     ]
                 else:
                     send_meta.local_block_ids = block_ids
+                if (
+                    _EDGE_PINS
+                    and send_meta.notify_scheduler
+                    and send_meta.pinned_at is None
+                ):
+                    send_meta.pinned_at = time.perf_counter()
                 if kv_ready is not None and send_meta.notify_scheduler:
                     group_ids = self.kv_cache_config.transfer_group_ids
                     if metadata.scheduler_transfer_group_ids != group_ids or len(
@@ -3394,12 +3779,19 @@ class MooncakeConnectorWorker:
                     ) != len(group_ids):
                         raise ValueError("Mooncake PCP transfer-group layout mismatch")
                     send_meta.awaiting_gpu_writes = True
+                    send_meta.verify_after_forward = verify_after_forward
                     send_meta.expire_time = float("inf")
                     fenced.append(send_meta)
                 else:
                     send_meta.expire_time = (
                         time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
                     )
+                    if (
+                        self._send_stage_ring is not None
+                        and send_meta.notify_scheduler
+                        and runtime_details()
+                    ):
+                        send_meta.ready_ns = time.monotonic_ns()
                     send_meta.ready.set()
             else:
                 # From update_state_after_alloc(),
@@ -3433,6 +3825,8 @@ class MooncakeConnectorWorker:
                 send_meta.expire_time = (
                     time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
                 )
+                if self._send_stage_ring is not None and runtime_details():
+                    send_meta.ready_ns = time.monotonic_ns()
                 send_meta.ready.set()
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
@@ -3747,9 +4141,12 @@ def should_launch_bootstrap_server(vllm_config: VllmConfig) -> bool:
     if parallel_config.local_engines_only:
         return parallel_config.data_parallel_rank_local == 0
 
-    # In internal LB mode,
-    # only the first data-parallel engine should launch the bootstrap server.
-    return parallel_config.data_parallel_index == 0
+    # In internal LB mode, only the first data-parallel engine should launch
+    # the bootstrap server. EngineCore sets data_parallel_rank before it
+    # creates the per-engine worker processes. Do not use data_parallel_index
+    # here: a spawned worker config can still carry the driver's initial index
+    # and make multiple DP engines race for the same bootstrap port.
+    return parallel_config.data_parallel_rank == 0
 
 
 def get_mooncake_bootstrap_addr(vllm_config: VllmConfig) -> tuple[str, int]:

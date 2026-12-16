@@ -10,6 +10,41 @@ import zmq
 from vllm.distributed.ec_transfer.ec_connector.cpu.control.base import (
     ControlConnection,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.control import (
+    ConsumerControlServer,
+    ControlClient,
+)
+from vllm.utils.network_utils import get_open_port
+
+
+def test_mooncake_discovers_replaced_consumer_on_the_same_port():
+    """A live producer must observe shard growth and shrink after a replacement."""
+    host = "127.0.0.1"
+    base = get_open_port()
+    address = f"tcp://{host}:{base}"
+    client = ControlClient(timeout_ms=3000)
+    try:
+        for count in (1, 8, 1):
+            peers = list(range(base, base + count))
+            server = ConsumerControlServer(
+                host,
+                base,
+                reserve=lambda item: {},
+                status=lambda transfer_id: None,
+                complete=lambda *args: (False, False),
+                cancel=lambda *args: False,
+                reap=lambda: 0,
+                peer_ports=peers,
+            )
+            try:
+                server.start()
+                assert client.discover_shards(address) == [
+                    f"tcp://{host}:{port}" for port in peers
+                ]
+            finally:
+                server.close()
+    finally:
+        client.close()
 
 
 class _ConcreteConn(ControlConnection):

@@ -39,7 +39,6 @@ class ControlClient:
         self._context = zmq.Context()
         self._timeout_ms = timeout_ms
         self._local = threading.local()
-        self._topologies: dict[str, list[str]] = {}
         self._closed = False
 
     def _sockets(self) -> dict[str, zmq.Socket]:
@@ -81,8 +80,9 @@ class ControlClient:
         return response.get("result")
 
     def discover_shards(self, base_addr: str) -> list[str] | None:
-        if base_addr in self._topologies:
-            return self._topologies[base_addr]
+        # A consumer can reuse its control port with a different shard layout.
+        # Probe once per reservation batch, including when the former shards
+        # are still reachable as members of a larger layout.
         try:
             reply = self.request(base_addr, {"op": "peers"})
             ports = reply.get("ports") if isinstance(reply, dict) else None
@@ -97,7 +97,6 @@ class ControlClient:
                 exc_info=True,
             )
             return None
-        self._topologies[base_addr] = shards
         return shards
 
     def close(self) -> None:

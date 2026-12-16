@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from vllm.config import (
     CompilationConfig,
     CUDAGraphMode,
+    DeviceConfig,
     ProfilerConfig,
     VllmConfig,
 )
@@ -27,7 +28,7 @@ from vllm.profiler.wrapper import (
     create_worker_profiler,
     validate_worker_profiler_config,
 )
-from vllm.v1.core.sched.output import CachedRequestData
+from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 from vllm.v1.worker.gpu_worker import Worker
@@ -550,6 +551,107 @@ def test_delayed_start_and_max_iters(default_profiler_config):
     assert profiler.stop_call_count == 1
 
 
+def test_profiler_ignores_empty_steps_during_delay(default_profiler_config):
+    default_profiler_config.skip_empty_steps = True
+    default_profiler_config.delay_iterations = 2
+    profiler = ConcreteWorkerProfiler(default_profiler_config)
+    profiler.start()
+
+    assert not profiler.step(has_scheduled_tokens=False)
+    assert not profiler.step()
+    assert not profiler.step(has_scheduled_tokens=False)
+    assert profiler.start_call_count == 0
+    assert profiler.step()
+    assert profiler.start_call_count == 1
+    profiler.stop()
+
+
+def test_profiler_skips_empty_steps_after_start(default_profiler_config):
+    default_profiler_config.skip_empty_steps = True
+    default_profiler_config.max_iterations = 2
+    profiler = ConcreteWorkerProfiler(default_profiler_config)
+    profiler.start()
+
+    assert not profiler.is_running
+    assert profiler.step()
+    for _ in range(8):
+        assert not profiler.step(has_scheduled_tokens=False)
+    assert profiler.step()
+    assert not profiler.step()
+    assert profiler.stop_call_count == 1
+
+
+@pytest.fixture
+def nonempty_profile_worker(tmp_path):
+    return Worker(
+        VllmConfig(
+            device_config=DeviceConfig(device="cpu"),
+            profiler_config=ProfilerConfig(
+                profiler="torch",
+                torch_profiler_dir=str(tmp_path),
+                torch_profiler_activities=["CPU"],
+                torch_profiler_use_gzip=False,
+                torch_profiler_with_stack=False,
+                torch_profiler_dump_cuda_time_total=False,
+                skip_empty_steps=True,
+            ),
+        ),
+        local_rank=0,
+        rank=0,
+        distributed_init_method="",
+    )
+
+
+def test_worker_profiler_records_forward_after_empty_steps(
+    nonempty_profile_worker, tmp_path
+):
+    worker = nonempty_profile_worker
+    empty = SchedulerOutput.make_empty()
+    forward = SchedulerOutput.make_empty()
+    forward.num_scheduled_tokens = {"req": 1}
+    forward.total_num_scheduled_tokens = 1
+
+    worker.profile(profile_prefix="nonempty", max_iterations=1)
+    try:
+        for _ in range(8):
+            with worker.annotate_profile(empty), torch.profiler.record_function(
+                "waiting_for_tokens"
+            ):
+                pass
+        with worker.annotate_profile(forward), torch.profiler.record_function(
+            "forward_with_tokens"
+        ):
+            pass
+    finally:
+        worker.profile(is_start=False)
+
+    (trace,) = tmp_path.glob("nonempty*.pt.trace.json")
+    names = {event.get("name") for event in json.loads(trace.read_text())["traceEvents"]}
+    assert "forward_with_tokens" in names
+    assert "waiting_for_tokens" not in names
+
+
+def test_worker_profiler_can_stop_before_first_nonempty_step(
+    nonempty_profile_worker, tmp_path
+):
+    worker = nonempty_profile_worker
+    empty = SchedulerOutput.make_empty()
+    worker.profile(profile_prefix="no_tokens")
+    try:
+        with worker.annotate_profile(empty):
+            pass
+    finally:
+        worker.profile(is_start=False)
+    assert not list(tmp_path.glob("no_tokens*.pt.trace.json"))
+
+    worker.profile(profile_prefix="next_session")
+    try:
+        assert worker.profiler.step()
+    finally:
+        worker.profile(is_start=False)
+    assert len(list(tmp_path.glob("next_session*.pt.trace.json"))) == 1
+
+
 def test_duplicate_start_is_ignored(default_profiler_config):
     profiler = ConcreteWorkerProfiler(default_profiler_config)
 
@@ -684,6 +786,7 @@ class TestAnnotateProfile:
         worker = MagicMock()
         worker.vllm_config.profiler_config.detailed_trace_annotation = detailed
         worker.profiler = MagicMock()
+        worker.profiler.step.return_value = True
 
         ctx_req = MagicMock(req_id="ctx1", num_computed_tokens=0)
         cached = CachedRequestData(
@@ -699,6 +802,7 @@ class TestAnnotateProfile:
             scheduled_new_reqs=[ctx_req],
             scheduled_cached_reqs=cached,
             num_scheduled_tokens={"ctx1": 4, "gen1": 1},
+            total_num_scheduled_tokens=5,
         )
 
         Worker.annotate_profile(worker, sched)
@@ -717,14 +821,14 @@ class TestAnnotateProfile:
 
     def test_skips_annotation_work_when_profiler_does_not_annotate(self):
         worker = MagicMock()
-        worker.profiler.should_annotate = False
+        worker.profiler.step.return_value = False
 
         with patch(
             "vllm.v1.worker.gpu_worker.compute_iteration_details"
         ) as compute_iteration_details:
-            context = Worker.annotate_profile(worker, scheduler_output=None)
+            context = Worker.annotate_profile(worker, SchedulerOutput.make_empty())
 
-        worker.profiler.step.assert_called_once_with()
+        worker.profiler.step.assert_called_once_with(has_scheduled_tokens=False)
         compute_iteration_details.assert_not_called()
         worker.profiler.annotate_context_manager.assert_not_called()
         assert isinstance(context, nullcontext)

@@ -22,12 +22,15 @@ from vllm.v1.engine import (
 )
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.metrics.stats import PrefillStats, RequestSpecDecodeMetrics
+from vllm.v1.observability.level import runtime_details
+from vllm.v1.observability.request_stages import RECORD_REQUEST_STAGES, RequestStageSpan
 from vllm.v1.structured_output.request import StructuredOutputRequest
 from vllm.v1.utils import ConstantList
 
 if TYPE_CHECKING:
     from vllm.lora.request import LoRARequest
     from vllm.v1.core.kv_cache_utils import BlockHash
+    from vllm.v1.kv_offload.tiering.eic_prefetch import EicPrefetchTicket
 
 
 @dataclass
@@ -99,10 +102,14 @@ class Request:
 
         self.status = RequestStatus.WAITING
         self.events: list[EngineCoreEvent] = []
+        self.stage_span = (
+            RequestStageSpan() if RECORD_REQUEST_STAGES and runtime_details() else None
+        )
         self.stop_reason: int | str | None = None
 
         # P/D: Connector-specific KV transfer parameters.
         self.kv_transfer_params: dict[str, Any] | None = None
+        self.eic_prefetch_ticket: EicPrefetchTicket | None = None
         # E/P/D: Connector-specific encoder-cache transfer parameters.
         self.ec_transfer_params: dict[str, Any] | None = None
 

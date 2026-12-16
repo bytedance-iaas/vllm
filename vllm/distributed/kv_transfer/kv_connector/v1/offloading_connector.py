@@ -13,7 +13,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorRole,
     SupportsHMA,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorMetadata,
+    KVRequestPrefetcher,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
     KVConnectorStats,
@@ -40,11 +43,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 )
 from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_offload.base import LookupResult
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+from vllm.v1.kv_offload.tiering.eic import EicTierManager
+from vllm.v1.kv_offload.tiering.eic_prefetch import EicPrefetchIntake
+from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
@@ -81,15 +89,23 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         vllm_config: VllmConfig,
         role: KVConnectorRole,
         kv_cache_config: KVCacheConfig,
+        *,
+        dsv41_full_prefill_pcp: bool = False,
     ):
         super().__init__(vllm_config, role, kv_cache_config)
 
-        offloading_config = build_offloading_config(vllm_config, kv_cache_config)
+        offloading_config = build_offloading_config(
+            vllm_config,
+            kv_cache_config,
+            dsv41_full_prefill_pcp=dsv41_full_prefill_pcp,
+        )
         self._canonical_layout = offloading_config.canonical_layout
         spec = OffloadingSpecFactory.create_spec(offloading_config)
 
         self.connector_scheduler: OffloadingConnectorScheduler | None = None
         self.connector_worker: OffloadingConnectorWorker | None = None
+        self._request_prefetcher: KVRequestPrefetcher | None = None
+        self._admission_prefix_tier: EicTierManager | None = None
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = OffloadingConnectorScheduler(
                 spec, vllm_config, kv_cache_config
@@ -98,6 +114,44 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_worker = OffloadingConnectorWorker(
                 spec, vllm_config, kv_cache_config
             )
+
+    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
+        scheduler = self.connector_scheduler
+        if scheduler is None:
+            return
+        manager = scheduler.manager
+        if (
+            not isinstance(manager, TieringOffloadingManager)
+            or len(manager.secondary_tiers) != 1
+            or len(scheduler.config.kv_group_configs) != 1
+        ):
+            return
+        tier = manager.secondary_tiers[0]
+        group = scheduler.config.kv_group_configs[0]
+        if (
+            not isinstance(tier, EicTierManager)
+            or group.tokens_per_chunk != 128
+            or group.sliding_window_size_in_chunks is not None
+            or not tier.accepts_prefix_advisory(group.group_idx)
+        ):
+            return
+
+        if tier.admission_promotion_enabled:
+            self._admission_prefix_tier = tier
+        elif manager.primary_tier.transfer_only:
+
+            def eligible(request: Request) -> bool:
+                params = request.kv_transfer_params
+                return not params or (
+                    "kv_load_tiers" not in params and "max_load_tokens" not in params
+                )
+
+            self._request_prefetcher = EicPrefetchIntake(
+                tier, gpu_block_pool, group.group_idx, group.hashes_per_chunk, eligible
+            )
+
+    def get_request_prefetcher(self) -> KVRequestPrefetcher | None:
+        return self._request_prefetcher
 
     def shutdown(self) -> None:
         if self.connector_worker is not None:
@@ -149,7 +203,48 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
-        self.connector_scheduler.on_new_request(request)
+        state = self.connector_scheduler.on_new_request(request)
+        tier = self._admission_prefix_tier
+        if tier is None:
+            return
+        params = request.kv_transfer_params or {}
+        if (
+            request.resumable
+            or request.skip_reading_prefix_cache
+            or not tier.accepts_admission_prompt(request.num_prompt_tokens)
+            or "kv_load_tiers" in params
+            or "max_load_tokens" in params
+        ):
+            return
+        (group,) = self.connector_scheduler.config.kv_group_configs
+        first_idx = group.hashes_per_chunk - 1
+        assert self._kv_cache_manager is not None
+        pool = self._kv_cache_manager.block_pool
+        if len(request.block_hashes) <= first_idx or pool.get_cached_block(
+            request.block_hashes[first_idx], [group.group_idx]
+        ) is not None:
+            return
+        state.update_offload_keys()
+        pages = (request.num_prompt_tokens - 1) // group.tokens_per_chunk
+        keys = state.group_states[0].offload_keys[:pages]
+        manager = self.connector_scheduler.manager
+        assert isinstance(manager, TieringOffloadingManager)
+        with manager.lock:
+            if (
+                keys
+                and manager.primary_tier.lookup(keys[0], state.req_context)
+                is LookupResult.MISS
+            ):
+                tier.submit_admission_promotion(state.req_context, keys)
+
+    def has_ready_serial_eic_load(self, request: "Request") -> bool:
+        tier = self._admission_prefix_tier
+        scheduler = self.connector_scheduler
+        return (
+            tier is not None
+            and scheduler is not None
+            and scheduler.has_ready_serial_eic_load(request, tier)
+        )
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int

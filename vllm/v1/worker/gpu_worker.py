@@ -981,6 +981,20 @@ class Worker(WorkerBase):
         # cuda graph capture.
         kernel_warmup(self)
 
+        # Autotuners can leave large, now-unused segments in PyTorch's caching
+        # allocator.  Runtime workspaces remain live through their tensor
+        # references, so returning only the unused cache is safe before graph
+        # capture and leaves room for later processes to create a CUDA context.
+        gc.collect()
+        torch.accelerator.synchronize()
+        free_memory_before = torch.accelerator.get_memory_info()[0]
+        torch.accelerator.empty_cache()
+        free_memory_after = torch.accelerator.get_memory_info()[0]
+        logger.info(
+            "Kernel warmup cache release returned %s GiB to the device.",
+            format_gib(max(free_memory_after - free_memory_before, 0)),
+        )
+
         if self.use_v2_model_runner:  # noqa: SIM102
             if self.vllm_config.kernel_config.enable_jit_warmup:
                 # A workspace resize after capture frees what the graphs point at.
@@ -1216,8 +1230,9 @@ class Worker(WorkerBase):
         if not self.profiler:
             return nullcontext()
 
-        self.profiler.step()
-        if not self.profiler.should_annotate:
+        if not self.profiler.step(
+            has_scheduled_tokens=scheduler_output.total_num_scheduled_tokens > 0
+        ):
             return nullcontext()
 
         iteration_details = compute_iteration_details(scheduler_output)
@@ -1465,10 +1480,16 @@ class Worker(WorkerBase):
 
     def execute_dummy_batch(self) -> None:
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
+        kwargs = (
+            {"idle_dp_rank": True}
+            if self.use_v2_model_runner and self.parallel_config.data_parallel_size > 1
+            else {}
+        )
         self.model_runner._dummy_run(
             num_tokens,
             uniform_decode=True,
             randomize_inputs=self.randomize_dummy_inputs,
+            **kwargs,
         )
 
     def add_lora(self, lora_request: LoRARequest) -> bool:

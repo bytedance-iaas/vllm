@@ -30,6 +30,9 @@ from vllm.distributed import (
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pd_terminal import (
+    make_pd_terminal_journal,
+)
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -136,6 +139,7 @@ class EngineCore:
         load_general_plugins()
 
         self.vllm_config = vllm_config
+        self._pd_terminal_journal = make_pd_terminal_journal(vllm_config)
         if not vllm_config.parallel_config.data_parallel_rank_local:
             logger.info(
                 "Initializing a V1 LLM engine (v%s) with config: %s",
@@ -496,6 +500,134 @@ class EngineCore:
             supported_pooling_tasks,
         )
 
+    def pd_lease_state(
+        self,
+        transfer_id: str | None,
+        cancel_epoch: str | None,
+        producer_epoch: str | None = None,
+    ) -> dict[str, Any]:
+        """Snapshot one physical rank, optionally fencing a transfer before abort."""
+        transfer_config = self.vllm_config.kv_transfer_config
+        if transfer_config is None:
+            raise ValueError("A KV connector is required for PD lease tracking")
+        epoch = transfer_config.engine_id
+        sched = self.scheduler
+        matched = {
+            req_id
+            for req_id, request in sched.requests.items()
+            if transfer_id is not None
+            and (request.kv_transfer_params or {}).get("transfer_id") == transfer_id
+        }
+        cancel_fenced = (
+            transfer_id is not None
+            and cancel_epoch is not None
+            and cancel_epoch == epoch
+            and sched.kv_cache_manager.matches_pd_producer(
+                transfer_id, producer_epoch
+            )
+        )
+        if cancel_fenced:
+            assert transfer_id is not None
+            fences = getattr(self, "_pd_abort_fences", None)
+            if fences is None:
+                fences = self._pd_abort_fences = {}
+            now = time.monotonic()
+            while fences:
+                earliest = next(iter(fences))
+                if fences[earliest] > now:
+                    break
+                del fences[earliest]
+            fence_key = (transfer_id, producer_epoch)
+            if fence_key not in fences:
+                if len(fences) >= 65536:
+                    raise RuntimeError("PD abort fence table is full")
+                # Scope is longer than the scale-out HTTP request deadline.
+                fences[fence_key] = now + 14400
+            self.abort_requests(list(matched))
+        held = any(req_id in sched.requests for req_id in matched)
+        terminal_producer_epoch = None
+        if transfer_id is not None:
+            held |= transfer_id in sched.pd_transfer_free_fences
+            if self._pd_terminal_journal is not None and producer_epoch is not None:
+                bound = sched.kv_cache_manager.pd_bound_request(
+                    transfer_id, producer_epoch
+                )
+                if bound and self._pd_terminal_journal.has_success(
+                    transfer_id, producer_epoch, bound
+                ):
+                    terminal_producer_epoch = producer_epoch
+                    if cancel_fenced and bound in matched:
+                        self._pd_terminal_journal.record_cancel(
+                            transfer_id, producer_epoch, bound
+                        )
+        return {
+            "epoch": epoch,
+            "rank": self.vllm_config.parallel_config.data_parallel_index,
+            "free_pages": sched.kv_cache_manager.block_pool.get_num_free_blocks(),
+            "active_requests": len(sched.requests),
+            "pending_page_fences": len(sched.pd_transfer_free_fences),
+            "held": held,
+            "cancel_fenced": cancel_fenced,
+            "terminal_producer_epoch": terminal_producer_epoch,
+            "block_groups": self.get_kv_cache_group_metadata(),
+            "page_group_limits": sched.kv_cache_manager.get_pd_page_group_limits(
+                tuple(matched) if transfer_id is not None else ()
+            ),
+            "page_max_model_len": sched.kv_cache_manager.max_model_len,
+            "owner_page_holds": transfer_config.is_kv_consumer,
+            "transport_pinned_pages": sched.kv_cache_manager.get_pd_transport_pin_count(
+                transfer_id
+            ),
+            "in_flight_tokens": sum(
+                sched.requests[req_id].num_in_flight_tokens
+                for req_id in matched
+                if req_id in sched.requests
+            ),
+            "spec_tokens": sched.num_spec_tokens + sched.num_lookahead_tokens,
+        }
+
+    def pd_page_hold(
+        self,
+        transfer_id: str,
+        epoch: str,
+        token_horizon: int | None,
+        producer_epoch: str | None = None,
+    ) -> dict[str, Any]:
+        """Reserve or settle pages on the scheduler thread that owns the pool."""
+        config = self.vllm_config.kv_transfer_config
+        result: dict[str, Any] = {"epoch": config.engine_id if config else None}
+        if config is None or not config.is_kv_consumer or config.engine_id != epoch:
+            return result
+        scheduler = self.scheduler
+        manager = scheduler.kv_cache_manager
+        if token_horizon is not None:
+            result["pages"] = manager.reserve_pd_pages(
+                transfer_id,
+                token_horizon,
+                scheduler.num_spec_tokens + scheduler.num_lookahead_tokens,
+                producer_epoch,
+            )
+        else:
+            bound = (
+                manager.pd_bound_request(transfer_id, producer_epoch)
+                if producer_epoch is not None and self._pd_terminal_journal is not None
+                else None
+            )
+            held_by_request = any(
+                (request.kv_transfer_params or {}).get("transfer_id") == transfer_id
+                for request in scheduler.requests.values()
+            )
+            result["released"] = (
+                not held_by_request
+                and transfer_id not in scheduler.pd_transfer_free_fences
+                and manager.release_pd_pages(transfer_id, producer_epoch)
+            )
+            if result["released"] and bound:
+                assert producer_epoch is not None
+                assert self._pd_terminal_journal is not None
+                self._pd_terminal_journal.discard(transfer_id, producer_epoch, bound)
+        return result
+
     def get_kv_cache_group_metadata(self) -> list[dict[str, int | str | None]]:
         """Return serializable KV cache metadata for external event consumers
         (e.g., Dynamo). This function has no call sites within vLLM but needs to
@@ -562,8 +694,42 @@ class EngineCore:
                 "Disabling ECTransfer for this request."
             )
 
+        kv_params = request.kv_transfer_params or {}
+        transfer_id = kv_params.get("transfer_id")
+        hold_epoch = kv_params.get("pd_page_hold_epoch")
+        remote_epoch = kv_params.get("remote_engine_id")
+        if not isinstance(remote_epoch, str):
+            remote_epoch = None
+        hold_matches = True
+        if hold_epoch is not None:
+            config = self.vllm_config.kv_transfer_config
+            hold_matches = (
+                not request.abort_immediately
+                and config is not None
+                and config.is_kv_consumer
+                and hold_epoch == config.engine_id
+                and isinstance(transfer_id, str)
+                and self.scheduler.kv_cache_manager.bind_pd_pages(
+                    transfer_id,
+                    request.request_id,
+                    request.num_prompt_tokens + request.max_tokens,
+                    remote_epoch,
+                )
+            )
         self.scheduler.add_request(request)
-        if request.abort_immediately:
+        abort_fences = getattr(self, "_pd_abort_fences", {})
+        now = time.monotonic()
+        if (
+            not hold_matches
+            or request.abort_immediately
+            or (
+                transfer_id is not None
+                and (
+                    abort_fences.get((transfer_id, None), 0) > now
+                    or abort_fences.get((transfer_id, remote_epoch), 0) > now
+                )
+            )
+        ):
             # Immediately abort so the connector's request_finished hook runs
             # to free any pre-admission KV-transfer resources.
             self.abort_requests([request.request_id])
@@ -1265,6 +1431,10 @@ class EngineCoreProc(EngineCore):
             # and to overlap some serialization/deserialization with the
             # model forward pass.
             # Threads handle Socket <-> Queues and core_busy_loop uses Queue.
+            connector = self.scheduler.get_kv_connector()
+            self._kv_request_prefetcher = (
+                connector.get_request_prefetcher() if connector is not None else None
+            )
             ready_event = threading.Event()
             input_thread = threading.Thread(
                 target=self.process_input_sockets,
@@ -2012,6 +2182,7 @@ class EngineCoreProc(EngineCore):
 
                     # Deserialize the request data.
                     request: Any
+                    prefetch = self._kv_request_prefetcher
                     if request_type == EngineCoreRequestType.ADD:
                         req: EngineCoreRequest = add_request_decoder.decode(data_frames)
                         try:
@@ -2031,6 +2202,8 @@ class EngineCoreProc(EngineCore):
                         except Exception:
                             self._handle_request_preproc_error(req)
                             continue
+                        if prefetch is not None:
+                            prefetch.submit(request[0])
                     elif request_type == EngineCoreRequestType.UTILITY:
                         request = generic_decoder.decode(data_frames)
                         client_idx, call_id, method, args = request
@@ -2048,6 +2221,8 @@ class EngineCoreProc(EngineCore):
                             # queue to avoid leaking requests. This is ok because
                             # aborting in the scheduler is idempotent.
                             self.aborts_queue.put_nowait(request)
+                            if prefetch is not None:
+                                prefetch.cancel(request)
 
                     # Push to input queue for core busy loop.
                     self.input_queue.put_nowait((request_type, request))

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -72,6 +73,14 @@ from vllm.v1.metrics.stats import (
     RequestSpecDecodeMetrics,
     SchedulerStats,
 )
+from vllm.v1.observability.level import (
+    ENGINE_LEVEL,
+    ObsLevel,
+    legacy_trace_enabled,
+    runtime_allows,
+)
+from vllm.v1.observability.request_stages import RECORD_REQUEST_STAGES, RequestStage
+from vllm.v1.observability.transfer_ring import RequestStageRing
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
@@ -81,9 +90,12 @@ from vllm.v1.structured_output.utils import strip_speculative_padding
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+_LOAD_STAGE_CAPABLE = ENGINE_LEVEL == ObsLevel.L2_STAGE
 
 
 class Scheduler(SchedulerInterface):
+    request_stage_ring: RequestStageRing | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -103,6 +115,17 @@ class Scheduler(SchedulerInterface):
         self.kv_cache_config = kv_cache_config
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
+        kv_transfer = vllm_config.kv_transfer_config
+        if RECORD_REQUEST_STAGES and (
+            vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            or (kv_transfer is not None and kv_transfer.is_kv_consumer)
+        ):
+            try:
+                self.request_stage_ring = RequestStageRing(
+                    self.parallel_config.data_parallel_index
+                )
+            except OSError:
+                logger.exception("Unable to initialize the request stage ring")
         self.log_stats = log_stats
         self.observability_config = vllm_config.observability_config
         self.spec_decode_metrics_level = (
@@ -168,10 +191,22 @@ class Scheduler(SchedulerInterface):
         self.recompute_kv_load_failures = True
         self.defer_block_free = False
         self.defer_async_loads = False
+        self.eic_serial_load_when_full = (
+            os.getenv("VLLM_DSV41_EIC_SERIAL_LOAD_WHEN_FULL") == "1"
+            and vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            and vllm_config.max_concurrent_batches == 1
+            and self.lora_config is None
+        )
         # Whether a preempted request's in-flight output must be dropped; see
         # KVConnectorBase_V1.requires_kv_delivery.
         self.requires_kv_delivery = False
         kv_transfer_config = self.vllm_config.kv_transfer_config
+        self.pd_timing_epoch = (
+            kv_transfer_config.engine_id
+            if kv_transfer_config is not None
+            and legacy_trace_enabled(os.getenv("DSV41_PD_STAGE_TIMING") == "1")
+            else None
+        )
         if kv_transfer_config is not None:
             assert not self.is_encoder_decoder, (
                 "Encoder-decoder models are not currently supported with KV connectors"
@@ -470,6 +505,9 @@ class Scheduler(SchedulerInterface):
         # FIFO of (fence_seq, blocks): blocks become safe to free once
         # processed_step_seq >= fence_seq.
         self.deferred_frees: deque[tuple[int, list[KVCacheBlock]]] = deque()
+        # A PD lease stays visible until staged GPU writes pass their fence,
+        # even when the finished request is no longer in self.requests.
+        self.pd_transfer_free_fences: dict[str, int] = {}
         # Request id -> (fence_seq, num_external_tokens, connector prefix cache
         # queries, hits): async KV loads started once processed_step_seq >=
         # fence_seq.
@@ -1059,13 +1097,21 @@ class Scheduler(SchedulerInterface):
                 else:
                     step_skipped_waiting.appendleft(request_to_skip)
 
-            while token_budget > 0:
+            try_full_step_load = (
+                self.eic_serial_load_when_full
+                and self._pause_state == PauseState.UNPAUSED
+                and self.connector is not None
+            )
+            while token_budget > 0 or try_full_step_load:
                 # Requests holding KV blocks are always drained first, and are
                 # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
                 request_queue = self.kv_holding_waiting
                 if not request_queue and self._pause_state == PauseState.UNPAUSED:
                     request_queue = self.waiting
-                if not request_queue or input_budget <= draft_slots:
+                if not request_queue:
+                    break
+                load_only = token_budget == 0 or input_budget <= draft_slots
+                if load_only and not try_full_step_load:
                     break
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1075,6 +1121,34 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+
+                if load_only:
+                    try_full_step_load = False
+                    assert self.connector is not None
+                    blocked = (
+                        request.status != RequestStatus.WAITING
+                        or request.num_computed_tokens
+                        or request.num_stale_output_tokens
+                        or request.has_encoder_inputs
+                    )
+                    ready = not blocked and self.connector.has_ready_serial_eic_load(
+                        request
+                    )
+                    if _LOAD_STAGE_CAPABLE and runtime_allows(ObsLevel.L2_STAGE):
+                        outcome = "not_pristine" if blocked else (
+                            "host_ready" if ready else "host_not_ready"
+                        )
+                        logger.info(
+                            "KV full-step load request=%s step=%d at_ns=%d "
+                            "outcome=%s holders=%d waiting=%d token_budget=%d "
+                            "input_budget=%d draft_slots=%d gpu_free_blocks=%d",
+                            request_id, self.current_step, time.monotonic_ns(), outcome,
+                            len(self.kv_holding_waiting), len(self.waiting),
+                            token_budget, input_budget, draft_slots,
+                            self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                        )
+                    if not ready:
+                        break
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
@@ -1237,6 +1311,16 @@ class Scheduler(SchedulerInterface):
                         connector_prefix_cache_hits = 0
                         num_computed_tokens = 0
                         load_kv_async = False
+
+                    if load_only and not load_kv_async:
+                        if _LOAD_STAGE_CAPABLE and runtime_allows(ObsLevel.L2_STAGE):
+                            logger.info(
+                                "KV full-step load request=%s step=%d at_ns=%d "
+                                "outcome=no_async_match hit_tokens=%d",
+                                request_id, self.current_step, time.monotonic_ns(),
+                                num_external_computed_tokens,
+                            )
+                        break
 
                     # Include encoder inputs needed to replay the prefix tail.
                     ec_computed_tokens = num_computed_tokens
@@ -1452,6 +1536,19 @@ class Scheduler(SchedulerInterface):
                 )
 
                 if new_blocks is None:
+                    if (
+                        _LOAD_STAGE_CAPABLE and load_only
+                        and runtime_allows(ObsLevel.L2_STAGE)
+                    ):
+                        logger.info(
+                            "KV full-step load request=%s step=%d at_ns=%d "
+                            "outcome=allocation_failed hit_tokens=%d "
+                            "gpu_free_blocks=%d reserved_blocks=%d",
+                            request_id, self.current_step, time.monotonic_ns(),
+                            num_external_computed_tokens,
+                            self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                            reserved_blocks,
+                        )
                     # The request cannot be scheduled.
 
                     # NOTE: we need to untouch the request from the encode cache
@@ -1542,6 +1639,10 @@ class Scheduler(SchedulerInterface):
                     self._inflight_prefills.add(request)
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
                     skip_request(request_queue)
+                    if load_only:
+                        if request.stage_span is not None:
+                            request.stage_span.mark_first(RequestStage.FULL_STEP_ASYNC_LOAD)
+                        break
                     continue
 
                 request = request_queue.pop_request()
@@ -1556,6 +1657,10 @@ class Scheduler(SchedulerInterface):
                     )
                 if request.status == RequestStatus.WAITING:
                     scheduled_new_reqs.append(request)
+                    if request.stage_span is not None:
+                        request.stage_span.mark_first(RequestStage.FIRST_SCHEDULED)
+                    if self.pd_timing_epoch:
+                        self._record_pd_stage(request, "first_scheduled")
                 elif request.status == RequestStatus.PREEMPTED:
                     scheduled_resumed_reqs.append(request)
                 else:
@@ -1648,6 +1753,7 @@ class Scheduler(SchedulerInterface):
                     req_to_new_blocks[req.request_id].get_block_ids(),
                     req._all_token_ids,
                     uses_mrope=self.model_uses_mrope,
+                    pack_block_ids=self.pcp_world_size > 1,
                 )
                 for req in scheduled_new_reqs
             ]
@@ -1781,6 +1887,23 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        if (
+            _LOAD_STAGE_CAPABLE
+            and runtime_allows(ObsLevel.L2_STAGE)
+            and (num_scheduled_tokens or self.running or self.kv_holding_waiting)
+        ):
+            ready_ns = time.monotonic_ns()
+            logger.info(
+                "KV scheduler boundary step=%d ready_ns=%d scheduled_tokens=%d "
+                "running=%d waiting=%d holding=%d live_pages=%s",
+                self.current_step,
+                ready_ns,
+                total_num_scheduled_tokens,
+                len(self.running),
+                len(self.waiting),
+                len(self.kv_holding_waiting),
+                self.kv_cache_manager.count_live_pages_by_group(),
+            )
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -2412,6 +2535,11 @@ class Scheduler(SchedulerInterface):
                     request.status = RequestStatus.FINISHED_STOPPED
                     stopped = True
             elif new_token_ids:
+                if not output_is_stale and request.num_output_tokens == 0:
+                    if request.stage_span is not None:
+                        request.stage_span.mark_first(RequestStage.FIRST_TOKEN)
+                    if self.pd_timing_epoch:
+                        self._record_pd_stage(request, "first_token")
                 has_output_placeholders = request.num_output_placeholders > 0
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
@@ -2519,6 +2647,16 @@ class Scheduler(SchedulerInterface):
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
             prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
             if should_emit_output:
+                request_stages = None
+                if request.stage_span is not None and finish_reason is not None:
+                    request_stages = request.stage_span.snapshot()
+                    if (
+                        self.request_stage_ring is not None
+                        and request.kv_transfer_params
+                    ):
+                        transfer_id = request.kv_transfer_params.get("transfer_id")
+                        if isinstance(transfer_id, str):
+                            self.request_stage_ring.record(transfer_id, request_stages)
                 # Add EngineCoreOutput for this Request.
                 outputs[request.client_index].append(
                     EngineCoreOutput(
@@ -2543,6 +2681,7 @@ class Scheduler(SchedulerInterface):
                         trace_headers=request.trace_headers,
                         routed_experts=routed_experts,
                         num_nans_in_logits=request.num_nans_in_logits,
+                        request_stage_ns=request_stages,
                     )
                 )
             else:
@@ -2678,11 +2817,16 @@ class Scheduler(SchedulerInterface):
                 ec_connector_stats=ec_connector_stats,
             )
         ) is not None:
-            # Return stats to only one of the front-ends.
-            if (eco := next(iter(engine_core_outputs.values()), None)) is None:
-                # We must return the stats even if there are no request
-                # outputs this step.
-                engine_core_outputs[0] = eco = EngineCoreOutputs()
+            # Keep KV connector snapshots on one FIFO frontend channel. A
+            # request frontend can otherwise publish an older active-job gauge
+            # after frontend 0 has published its idle-step value.
+            if stats.kv_connector_stats is not None:
+                stats_client = 0
+            else:
+                stats_client = next(iter(engine_core_outputs), 0)
+            eco = engine_core_outputs.get(stats_client)
+            if eco is None:
+                engine_core_outputs[stats_client] = eco = EngineCoreOutputs()
             eco.scheduler_stats = stats
 
         return engine_core_outputs
@@ -2940,6 +3084,22 @@ class Scheduler(SchedulerInterface):
     def has_request(self, request_id: str) -> bool:
         return request_id in self.requests
 
+    def _record_pd_stage(self, request: Request, event: str) -> None:
+        params = request.kv_transfer_params or {}
+        transfer_id = params.get("transfer_id")
+        if not transfer_id:
+            return
+        logger.info(
+            "TK300_PD_ENGINE_TIMING event=%s engine=%s rank=%d transfer=%s "
+            "request=%s monotonic_ns=%d",
+            event,
+            self.pd_timing_epoch,
+            self.parallel_config.data_parallel_index,
+            transfer_id,
+            request.request_id,
+            time.monotonic_ns(),
+        )
+
     def add_request(self, request: Request) -> None:
         existing = self.requests.get(request.request_id)
         if existing is not None:
@@ -2959,6 +3119,10 @@ class Scheduler(SchedulerInterface):
                 request.streaming_queue = deque()
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            if request.stage_span is not None:
+                request.stage_span.mark_first(RequestStage.ADMITTED)
+            if self.pd_timing_epoch:
+                self._record_pd_stage(request, "admitted_to_scheduler")
             if self.spec_decode_metrics_level != "none":
                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
                     self.num_spec_tokens
@@ -3103,6 +3267,9 @@ class Scheduler(SchedulerInterface):
         blocks = self.kv_cache_manager.pop_blocks_for_free(request)
         if blocks:
             self.deferred_frees.append((self.sched_step_seq, blocks))
+            params = request.kv_transfer_params or {}
+            if transfer_id := params.get("transfer_id"):
+                self.pd_transfer_free_fences[transfer_id] = self.sched_step_seq
 
     def _free_cow_retained_blocks(
         self, blocks: list[KVCacheBlock], fence_seq: int
@@ -3129,6 +3296,9 @@ class Scheduler(SchedulerInterface):
             _, blocks = self.deferred_frees.popleft()
             # Free in reverse order so that the tail blocks are evicted first.
             self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
+        for transfer_id, fence in list(self.pd_transfer_free_fences.items()):
+            if fence <= self.processed_step_seq:
+                del self.pd_transfer_free_fences[transfer_id]
 
     def _drain_deferred_loads(self) -> None:
         """Start deferred async loads whose fence step has completed."""
@@ -3335,6 +3505,9 @@ class Scheduler(SchedulerInterface):
 
     def shutdown(self) -> None:
         logger.debug_once("[shutdown] Scheduler: start")
+        if self.request_stage_ring is not None:
+            self.request_stage_ring.close()
+            self.request_stage_ring = None
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.connector is not None:
@@ -3585,6 +3758,11 @@ class Scheduler(SchedulerInterface):
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
+                if req_id not in (kv_connector_output.failed_recving or ()):
+                    if req.stage_span is not None:
+                        req.stage_span.mark_first(RequestStage.RDMA_READY)
+                    if self.pd_timing_epoch:
+                        self._record_pd_stage(req, "rdma_ready_at_scheduler")
             else:
                 assert RequestStatus.is_finished(req.status)
                 self._free_blocks(self.requests[req_id])

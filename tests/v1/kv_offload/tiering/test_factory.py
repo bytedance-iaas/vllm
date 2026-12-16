@@ -46,6 +46,7 @@ def test_pre_registered_tiers_can_be_imported():
     """CI sentinel: registered tiers import and yield SecondaryTierManager."""
     # Derived from each tier's ``medium``; P2P has none and sets its own.
     expected_sources = {
+        "eic": CacheHitSource.DISK,
         "example": CacheHitSource.HOST,
         "fs": CacheHitSource.DISK,
         "obj": CacheHitSource.DISK,

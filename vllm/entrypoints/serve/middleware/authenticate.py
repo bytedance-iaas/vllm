@@ -27,14 +27,14 @@ class AuthenticationMiddleware:
         self.app = app
         self.api_tokens = [hashlib.sha256(t.encode("utf-8")).digest() for t in tokens]
 
-    def verify_token(self, headers: Headers) -> bool:
+    def authenticated_token(self, headers: Headers) -> bytes | None:
         authorization_header_value = headers.get("Authorization")
         if not authorization_header_value:
-            return False
+            return None
 
         scheme, _, param = authorization_header_value.partition(" ")
         if scheme.lower() != "bearer":
-            return False
+            return None
 
         param_hash = hashlib.sha256(param.encode("utf-8")).digest()
 
@@ -42,7 +42,7 @@ class AuthenticationMiddleware:
         for token_hash in self.api_tokens:
             token_match |= secrets.compare_digest(param_hash, token_hash)
 
-        return token_match
+        return param_hash if token_match else None
 
     def __call__(self, scope: Scope, receive: Receive, send: Send) -> Awaitable[None]:
         if (
@@ -55,8 +55,12 @@ class AuthenticationMiddleware:
         root_path = scope.get("root_path", "")
         url_path = scope["path"].removeprefix(root_path)
         headers = Headers(scope=scope)
-        # Type narrow to satisfy mypy.
-        if url_path.startswith(GUARDED_PREFIX) and not self.verify_token(headers):
-            response = JSONResponse(content={"error": "Unauthorized"}, status_code=401)
-            return response(scope, receive, send)
+        if url_path.startswith(GUARDED_PREFIX):
+            principal = self.authenticated_token(headers)
+            if principal is None:
+                response = JSONResponse(
+                    content={"error": "Unauthorized"}, status_code=401
+                )
+                return response(scope, receive, send)
+            scope.setdefault("state", {})["vllm_authenticated_api_key"] = principal
         return self.app(scope, receive, send)

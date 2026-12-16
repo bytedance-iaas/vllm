@@ -3,7 +3,13 @@
 
 import torch.nn as nn
 
-from vllm.config import ModelConfig, ParallelConfig, VllmConfig, replace
+from vllm.config import (
+    ModelConfig,
+    ParallelConfig,
+    VllmConfig,
+    replace,
+    set_current_vllm_config,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.models.deepseek_v4.common.eplb_util import dspark_draft_supports_eplb
@@ -90,13 +96,29 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         vllm_config.attention_config.backend,
     )
 
+    draft_parallel_config = _get_dspark_parallel_config(
+        vllm_config.parallel_config,
+        speculative_config.draft_parallel_config.tensor_parallel_size,
+        draft_model_config,
+    )
+    # DFlash builds a replicated draft (PCP=1 in its private config).
+    # The draft MoE still uses the initialized target EP communication group.
+    target_parallel = speculative_config.target_parallel_config
+    use_agrs_draft = (
+        target_parallel is not None
+        and target_parallel.prefill_context_parallel_size == 8
+        and target_parallel.data_parallel_size == 1
+        and draft_model_config.hf_config.model_type in ("deepseek_v4", "deepseek_v41")
+        and draft_parallel_config.all2all_backend == "deepep_v2"
+    )
+    if use_agrs_draft:
+        draft_parallel_config = replace(
+            draft_parallel_config, all2all_backend="allgather_reducescatter"
+        )
+        logger.info_once("DSpark PCP8 draft uses AgRs on the target EP group.")
     draft_vllm_config = replace(
         vllm_config,
-        parallel_config=_get_dspark_parallel_config(
-            vllm_config.parallel_config,
-            speculative_config.draft_parallel_config.tensor_parallel_size,
-            draft_model_config,
-        ),
+        parallel_config=draft_parallel_config,
         attention_config=replace(
             vllm_config.attention_config,
             use_non_causal=dflash_has_any_non_causal(draft_model_config.hf_config),
@@ -117,9 +139,16 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     draft_vllm_config.quant_config = get_draft_quant_config(vllm_config)
 
     with set_model_tag("dspark_head"):
-        draft_model = get_model(
-            vllm_config=draft_vllm_config, model_config=draft_model_config
-        )
+        if use_agrs_draft:
+            # Quant methods also read the current config during post-load hooks.
+            with set_current_vllm_config(draft_vllm_config):
+                draft_model = get_model(
+                    vllm_config=draft_vllm_config, model_config=draft_model_config
+                )
+        else:
+            draft_model = get_model(
+                vllm_config=draft_vllm_config, model_config=draft_model_config
+            )
 
     target_language_model = (
         target_model.get_language_model()

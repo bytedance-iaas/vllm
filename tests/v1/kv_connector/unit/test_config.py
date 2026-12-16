@@ -12,8 +12,66 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+    MultiKVConnectorWorkerMetadata,
+    PrefillTransfer,
+    _apply_prefill_owners,
+)
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.parametrize("mooncake_count", [0, 1, 2])
+def test_resolve_unique_mooncake_producer_in_multi_connector(mooncake_count):
+    mooncake = {
+        "kv_connector": "MooncakeConnector",
+        "kv_role": "kv_producer",
+        "kv_buffer_device": "cuda",
+        "kv_connector_extra_config": {"mooncake_protocol": "rdma"},
+    }
+    config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        engine_id="producer-epoch",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+                *[mooncake] * mooncake_count,
+            ]
+        },
+    )
+
+    selected = config.get_unique_connector_config("MooncakeConnector")
+    if mooncake_count == 1:
+        assert selected == KVTransferConfig(engine_id="producer-epoch", **mooncake)
+    else:
+        assert selected is None
+
+
+def test_pcp_completions_keep_send_and_offload_jobs_independent():
+    ranks = set(range(8))
+    send = PrefillTransfer("req", "now", 0, "send", "req")
+    load = PrefillTransfer("req", "now", 1, "load", 31)
+    store = PrefillTransfer("req", "now", 1, "store", 32)
+    stale = PrefillTransfer("req", "old", 1, "load", 31)
+    pending = {send: {0}, load: ranks.copy(), store: ranks.copy()}
+    worker0 = MultiKVConnectorWorkerMetadata((None, None), {send: {0}, load: {0}})
+    partial = MultiKVConnectorWorkerMetadata(
+        (None, None), {load: set(range(7)), store: {0}, stale: ranks}
+    )
+    observed = worker0.aggregate(worker0).aggregate(partial)
+
+    assert _apply_prefill_owners(pending, observed.prefill_owners, ranks) == (
+        {"req"}, set(), {31: 7, 32: 1}
+    )
+    assert pending == {load: {7}, store: ranks - {0}}
+    assert _apply_prefill_owners(pending, observed.prefill_owners, ranks) == (
+        set(), set(), {}
+    )
+    assert _apply_prefill_owners(pending, {load: {7}, store: ranks}, ranks) == (
+        set(), {"req"}, {31: 1, 32: 7}
+    )
+    assert not pending
 
 
 class _StubLMCacheMPConnector:

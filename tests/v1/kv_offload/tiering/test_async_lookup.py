@@ -33,8 +33,8 @@ class _SignalingQueue(queue.SimpleQueue):
 class InMemoryLookupManager(AsyncLookupManager):
     """Test subclass backed by an in-memory set."""
 
-    def __init__(self, existing_keys: set[OffloadKey] | None = None):
-        super().__init__(tier_type="test")
+    def __init__(self, existing_keys: set[OffloadKey] | None = None, **kwargs):
+        super().__init__(tier_type="test", **kwargs)
         self._existing = existing_keys or set()
         self._results_ready = threading.Event()
         self._pending_results = _SignalingQueue()
@@ -49,6 +49,70 @@ class InMemoryLookupManager(AsyncLookupManager):
 
 
 class TestAsyncLookupManager:
+    @pytest.mark.parametrize("cut", [1, 920])
+    def test_prefix_scan_does_not_publish_only_a_suffix(self, cut):
+        # Release the complete probe just before the last page or just
+        # after the first. A standalone page can fail read admission.
+        keys = [_key(i) for i in range(921)]
+        ctx = _ctx()
+        release = threading.Event()
+
+        class DelayedLookupManager(InMemoryLookupManager):
+            def batch_lookup(self, keys, req_context):
+                assert release.wait(timeout=5)
+                return super().batch_lookup(keys, req_context)
+
+        mgr = DelayedLookupManager(set(keys), step_consistent=True)
+        try:
+            assert [mgr.lookup(key, ctx) for key in keys] == [None] * len(keys)
+            mgr.flush()
+            prefix = [mgr.lookup(key, ctx) for key in keys[:cut]]
+            release.set()
+            assert mgr._results_ready.wait(timeout=5)
+            suffix = [mgr.lookup(key, ctx) for key in keys[cut:]]
+            assert prefix == [None] * cut
+            assert suffix.count(True) == 0
+            assert all(hit is None for hit in suffix)
+            mgr.flush()
+            assert all(mgr.lookup(key, ctx) is True for key in keys)
+            assert mgr.batch_lookup_calls == 1
+        finally:
+            release.set()
+            mgr.shutdown()
+
+    def test_foreground_precedes_bounded_prefetch_queue(self):
+        events: list[str] = []
+        started = threading.Event()
+        unblock = threading.Event()
+        key = _key(1)
+
+        class OrderedLookupManager(InMemoryLookupManager):
+            def batch_lookup(self, keys, req_context):
+                events.append("foreground")
+                return super().batch_lookup(keys, req_context)
+
+        def active_prefetch():
+            events.append("active prefetch")
+            started.set()
+            assert unblock.wait(timeout=5)
+
+        manager = OrderedLookupManager({key}, max_prefetch_probes=2)
+        try:
+            assert manager.submit_prefetch(active_prefetch)
+            assert started.wait(timeout=5)
+            assert manager.submit_prefetch(lambda: events.append("queued prefetch"))
+            assert not manager.submit_prefetch(
+                lambda: events.append("rejected prefetch")
+            )
+            assert manager.lookup(key, _ctx()) is None
+            manager.flush()
+        finally:
+            unblock.set()
+            manager.shutdown()
+
+        assert events == ["active prefetch", "foreground", "queued prefetch"]
+        assert manager.lookup(key, _ctx()) is True
+
     @pytest.mark.parametrize("fail_after", [0, 1])
     def test_iterator_failure_returns_misses_and_preserves_progress(self, fail_after):
         class FailingIteratorLookupManager(AsyncLookupManager):
@@ -106,6 +170,85 @@ class TestAsyncLookupManager:
         mgr._results_ready.clear()
         assert mgr.lookup(_key(1), _ctx()) is False
         mgr.shutdown()
+
+    def test_outstanding_limit_retains_an_orphan_until_probe_retires(self):
+        key_a, key_b = _key(1), _key(2)
+        release_probe = threading.Event()
+
+        class BlockingLookupManager(InMemoryLookupManager):
+            def batch_lookup(self, keys, req_context):
+                assert release_probe.wait(timeout=5)
+                return super().batch_lookup(keys, req_context)
+
+        mgr = BlockingLookupManager({key_a, key_b}, max_outstanding_keys=1)
+        ctx_a, ctx_b = _ctx("a"), _ctx("b")
+        try:
+            assert mgr.lookup(key_a, ctx_a) is None
+            assert mgr.lookup(key_b, ctx_b) is False
+            mgr.cleanup("a")
+            assert mgr.lookup(key_b, ctx_b) is None
+            mgr.flush()
+            mgr.cleanup("b")
+            assert mgr.lookup(key_a, ctx_a) is False
+            release_probe.set()
+            assert mgr._results_ready.wait(timeout=5)
+            mgr.flush()
+            assert mgr.lookup(key_a, ctx_a) is None
+        finally:
+            release_probe.set()
+            mgr.shutdown()
+
+    def test_completed_batch_returns_credit_while_next_request_is_still_in_io(self):
+        first, slow, later = (_key(i) for i in range(1, 4))
+        slow_started = threading.Event()
+        release_slow = threading.Event()
+
+        class BlockingLookupManager(InMemoryLookupManager):
+            def batch_lookup(self, keys, req_context):
+                if req_context.req_id == "slow":
+                    slow_started.set()
+                    assert release_slow.wait(timeout=5)
+                return super().batch_lookup(keys, req_context)
+
+            def on_capacity_rejected(self, req_context=None):
+                return None
+
+        mgr = BlockingLookupManager({first, slow, later}, max_outstanding_keys=2)
+        first_ctx, slow_ctx, later_ctx = _ctx("first"), _ctx("slow"), _ctx("later")
+        try:
+            assert mgr.lookup(first, first_ctx) is None
+            assert mgr.lookup(slow, slow_ctx) is None
+            # This request is deferred, with no negative verdict or queued work.
+            assert mgr.lookup(later, later_ctx) is None
+            assert later not in mgr._lookup_state
+            mgr.flush()
+            assert slow_started.wait(timeout=5)
+            mgr._need_to_drain = False
+            assert mgr.lookup(later, later_ctx) is None
+            assert mgr._lookup_state[later].phase is LookupPhase.PENDING
+            assert mgr._lookup_state[first].phase is LookupPhase.IN_FLIGHT
+            assert mgr.lookup(first, first_ctx) is True
+            mgr.flush()
+        finally:
+            release_slow.set()
+            mgr.shutdown()
+        assert mgr.lookup(slow, slow_ctx) is True
+        assert mgr.lookup(later, later_ctx) is True
+
+    def test_context_independent_tier_merges_distinct_requests(self):
+        key_a, key_b = _key(1), _key(2)
+        mgr = InMemoryLookupManager({key_a}, context_independent=True)
+        ctx_a, ctx_b = _ctx("a"), _ctx("b")
+        try:
+            assert mgr.lookup(key_a, ctx_a) is None
+            assert mgr.lookup(key_b, ctx_b) is None
+            mgr.flush()
+            assert mgr._results_ready.wait(timeout=5)
+            assert mgr.lookup(key_a, ctx_a) is True
+            assert mgr.lookup(key_b, ctx_b) is False
+            assert mgr.batch_lookup_calls == 1
+        finally:
+            mgr.shutdown()
 
     def test_multiple_keys_single_step(self):
         existing = {_key(1), _key(3)}
