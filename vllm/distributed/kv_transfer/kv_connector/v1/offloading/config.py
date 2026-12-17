@@ -113,8 +113,6 @@ def _mixed_indexer_plan(
         for selector in (1, 2) if name == half else (0,):
             plan.append((selector, start, offset, size))
             offset += size
-    if offset > stride:
-        raise ValueError(f"Host slot {stride} too small for {offset} bytes")
     return tuple(plan)
 
 
@@ -457,6 +455,9 @@ def build_offloading_config(
                 kv_cache_config, main, indexer, worker_kv_bytes_per_block
             )
             payload = sum(span[3] for span in mixed_page_plan)
+            # The host stores a full logical page, even when the overlaid
+            # physical GPU row accommodates only one of its source groups.
+            worker_kv_bytes_per_block = payload
             packed_ranges = ((main_id, ((0, payload),)),)
             packed_pcp_replicated_groups = (main_id,)
         elif (

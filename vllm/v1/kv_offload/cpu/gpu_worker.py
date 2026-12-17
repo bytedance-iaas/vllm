@@ -305,6 +305,7 @@ class SingleDirectionOffloadingHandler:
         canonical_layout: bool = False,
         host_memory_is_pinned: bool = True,
         skip_store_copies: bool = False,
+        mixed_page_plan: tuple[tuple[int, int, int, int], ...] = (),
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -344,6 +345,19 @@ class SingleDirectionOffloadingHandler:
             assert cpu_tensor.device.type == "cpu"
             _, gpu_page_size = gpu_tensor.shape
             _, cpu_page_size = cpu_tensor.shape
+            if mixed_page_plan:
+                if (
+                    canonical_layout
+                    or blocks_per_chunk != 1
+                    or len(gpu_tensors) != 1
+                    or sum(p[3] for p in mixed_page_plan) != cpu_page_size
+                    or any(
+                        p[1] + p[3] > gpu_page_size or p[2] + p[3] > cpu_page_size
+                        for p in mixed_page_plan
+                    )
+                ):
+                    raise ValueError("Incompatible mixed page dimensions")
+                continue
             if canonical_bytes_per_block is not None:
                 assert (
                     cpu_page_size == canonical_bytes_per_block[t_idx] * blocks_per_chunk
@@ -351,6 +365,7 @@ class SingleDirectionOffloadingHandler:
             else:
                 assert cpu_page_size == gpu_page_size * blocks_per_chunk
 
+        self._mixed_page_plan = mixed_page_plan
         self.src_tensors: list[torch.Tensor] = (
             gpu_tensors if gpu_to_cpu else cpu_tensors
         )
@@ -598,7 +613,7 @@ class SingleDirectionOffloadingHandler:
         host_ptrs = host.data_ptr() + host_ids.astype(np.int64) * host.stride(0)
         gpu_ptrs = [gpu.data_ptr() + ids * gpu.stride(0) for ids in rows]
         pos = total = 0
-        for which, device_offset, host_offset, length in spec.mixed_page_plan:
+        for which, device_offset, host_offset, length in self._mixed_page_plan:
             src[pos : pos + n] = gpu_ptrs[which] + device_offset
             dst[pos : pos + n] = host_ptrs + host_offset
             sizes[pos : pos + n] = length
@@ -649,7 +664,7 @@ class SingleDirectionOffloadingHandler:
         block_indices = gpu_spec.block_indices
         assert len(block_indices) == len(self.layer_refs_per_group)
 
-        plan = gpu_spec.mixed_page_plan
+        plan = self._mixed_page_plan
         if plan:
             if (
                 len(group_sizes) != 1
@@ -752,14 +767,8 @@ class SingleDirectionOffloadingHandler:
         if time_transfer:
             if self._timed_event_pool is not None:
                 events = self._timed_event_pool
-            start_event = (
-                events.pop()
-                if events
-                else torch.Event(enable_timing=True)
-            )
-        end_event = (
-            events.pop() if events else torch.Event(enable_timing=time_transfer)
-        )
+            start_event = events.pop() if events else torch.Event(enable_timing=True)
+        end_event = events.pop() if events else torch.Event(enable_timing=time_transfer)
 
         # Stores must wait for the model to finish writing the KV they read.
         # Loads must wait for pending writes (including zeroing) to their
@@ -891,6 +900,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         mmap_region: SharedOffloadRegion | None = None,
         canonical_layout: bool = False,
         skip_store_copies: bool = False,
+        mixed_page_plan: tuple[tuple[int, int, int, int], ...] = (),
     ):
         assert not canonical_layout or mmap_region is not None
         # The caller owns mmap_region until this constructor returns. After a
@@ -919,6 +929,8 @@ class CPUOffloadingWorker(OffloadingWorker):
                 (-1, gpu_page_size_bytes)
             )
             cpu_page_size_bytes = gpu_page_size_bytes * blocks_per_chunk
+            if mixed_page_plan:
+                cpu_page_size_bytes = sum(p[3] for p in mixed_page_plan)
 
             if canonical_bytes_per_block is not None:
                 assert mmap_region is not None
@@ -955,6 +967,7 @@ class CPUOffloadingWorker(OffloadingWorker):
             canonical_layout=canonical_layout,
             host_memory_is_pinned=host_memory_is_pinned,
             skip_store_copies=skip_store_copies,
+            mixed_page_plan=mixed_page_plan,
         )
         self._store_handler = make_handler(gpu_to_cpu=True)
         self._load_handler = make_handler(gpu_to_cpu=False)

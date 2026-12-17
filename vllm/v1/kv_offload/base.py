@@ -568,7 +568,6 @@ class GPULoadStoreSpec(BlockIDsLoadStoreSpec):
         assert sum(group_sizes) == len(block_ids)
         assert len(block_indices) == len(group_sizes)
         self.indexer_ids: list[int] = []
-        self.mixed_page_plan: tuple[tuple[int, int, int, int], ...] = ()
         self.group_sizes: Sequence[int] = group_sizes
         self.block_indices: Sequence[int] = block_indices
 

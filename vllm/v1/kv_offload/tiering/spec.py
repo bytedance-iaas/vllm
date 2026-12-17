@@ -575,6 +575,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 blocks_per_chunk=self.blocks_per_chunk,
                 num_cpu_chunks=self.num_chunks,
                 mmap_region=worker_mmap,
+                mixed_page_plan=self.config.mixed_page_plan,
                 canonical_layout=self.config.canonical_layout,
                 skip_store_copies=(
                     self.config.packed_pcp_single_copy_host
