@@ -1,0 +1,77 @@
+{
+  "model_path": "/models/DeepSeek-V4.1-Flash-1017",
+  "served_model_name": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "max_model_len": 1048576,
+  "prefill_lib_dir": "/opt/prefill-lsa",
+  "nodes": {
+    "prefill": {
+      "ip": "192.0.2.10",
+      "interface": "eth0",
+      "hcas": ["mlx5_5", "mlx5_6", "mlx5_7", "mlx5_8"],
+      "gpus": [8, 9, 10, 11, 12, 13, 14, 15],
+      "numa_node": 1
+    },
+    "decode-head": {
+      "ip": "192.0.2.20",
+      "interface": "eth0",
+      "hcas": ["mlx5_1", "mlx5_2", "mlx5_3", "mlx5_4", "mlx5_5", "mlx5_6", "mlx5_7", "mlx5_8"],
+      "gpus": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    },
+    "decode-worker": {
+      "ip": "192.0.2.21",
+      "interface": "eth0",
+      "hcas": ["mlx5_1", "mlx5_2", "mlx5_3", "mlx5_4", "mlx5_5", "mlx5_6", "mlx5_7", "mlx5_8"],
+      "gpus": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    }
+  },
+  "router": {
+    "host": "127.0.0.1",
+    "port": 30020,
+    "upstream_timeout_seconds": 7200
+  },
+  "prefill": {
+    "port": 31021,
+    "bootstrap_port": 31298,
+    "dp_rpc_port": 35261,
+    "gpu_memory_utilization": 0.88,
+    "max_num_batched_tokens": 4096,
+    "max_num_seqs": 128,
+    "eplb_config": {
+      "num_redundant_experts": 8,
+      "window_size": 100,
+      "step_interval": 400,
+      "log_balancedness": true,
+      "log_balancedness_interval": 10
+    }
+  },
+  "decode": {
+    "port": 31012,
+    "bootstrap_port": 31198,
+    "dp_rpc_port": 29643,
+    "gpu_memory_utilization": 0.90,
+    "max_num_batched_tokens": 1024,
+    "max_num_seqs": 45,
+    "eplb_config": {
+      "num_redundant_experts": 128,
+      "window_size": 384,
+      "step_interval": 3072,
+      "log_balancedness": true,
+      "log_balancedness_interval": 128,
+      "communicator": "pynccl",
+      "use_async": false
+    },
+    "compilation_config": {
+      "mode": 0,
+      "cudagraph_mode": "FULL_DECODE_ONLY",
+      "max_cudagraph_capture_size": 192,
+      "decoder_replay_cudagraph_capture_sizes": [144, 192, 256, 384, 512]
+    }
+  },
+  "speculative_config": {
+    "method": "dspark",
+    "num_speculative_tokens": 5,
+    "draft_sample_method": "probabilistic",
+    "enable_adaptive_verification": false,
+    "rejection_sample_method": "block"
+  }
+}
