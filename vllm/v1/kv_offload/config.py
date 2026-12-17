@@ -99,3 +99,7 @@ class OffloadingConfig:
     # also permits a shared Host L2 slot when every retained group is certified.
     packed_pcp_replicated_groups: tuple[int, ...] = ()
     packed_pcp_single_copy_host: bool = False
+    # One logical host page may gather 1 main block and 2 indexer blocks.
+    mixed_indexer_group_id: int | None = None
+    # (block selector, device offset, host offset, length) in bytes.
+    mixed_page_plan: tuple[tuple[int, int, int, int], ...] = ()

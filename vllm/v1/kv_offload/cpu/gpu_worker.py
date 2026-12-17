@@ -576,6 +576,36 @@ class SingleDirectionOffloadingHandler:
         writer_mask = cpu_page_ids % mapping.num_writers == mapping.writer_index
         return block_bases_src[writer_mask], block_bases_dst[writer_mask]
 
+    def _fill_mixed_ops(
+        self,
+        spec: GPULoadStoreSpec,
+        host_ids: np.ndarray,
+        src: np.ndarray,
+        dst: np.ndarray,
+        sizes: np.ndarray,
+    ) -> tuple[int, int]:
+        """Gather/scatter the same 128 tokens using independent block tables."""
+        gpu, host = self.src_tensors[0], self.dst_tensors[0]
+        if not self.gpu_to_cpu:
+            gpu, host, src, dst = host, gpu, dst, src
+        n = len(host_ids)
+        halves = np.asarray(spec.indexer_ids, dtype=np.int64)
+        rows = (spec.block_ids.astype(np.int64), halves[::2], halves[1::2])
+        if any(np.any((ids <= 0) | (ids >= gpu.shape[0])) for ids in rows) or np.any(
+            (host_ids < 0) | (host_ids >= host.shape[0])
+        ):
+            raise ValueError("Out of range MXFP4 block")
+        host_ptrs = host.data_ptr() + host_ids.astype(np.int64) * host.stride(0)
+        gpu_ptrs = [gpu.data_ptr() + ids * gpu.stride(0) for ids in rows]
+        pos = total = 0
+        for which, device_offset, host_offset, length in spec.mixed_page_plan:
+            src[pos : pos + n] = gpu_ptrs[which] + device_offset
+            dst[pos : pos + n] = host_ptrs + host_offset
+            sizes[pos : pos + n] = length
+            pos += n
+            total += n * length
+        return pos, total
+
     def transfer_async(
         self, job_id: int, src_spec: LoadStoreSpec, dst_spec: LoadStoreSpec
     ) -> bool:
@@ -619,7 +649,19 @@ class SingleDirectionOffloadingHandler:
         block_indices = gpu_spec.block_indices
         assert len(block_indices) == len(self.layer_refs_per_group)
 
-        num_copy_ops = self._estimate_max_copy_ops(group_sizes)
+        plan = gpu_spec.mixed_page_plan
+        if plan:
+            if (
+                len(group_sizes) != 1
+                or self.src_blocks_per_chunk != 1
+                or self.dst_blocks_per_chunk != 1
+                or num_src_blocks != num_dst_blocks
+                or len(gpu_spec.indexer_ids) != 2 * num_src_blocks
+            ):
+                raise ValueError("Incomplete MXFP4 transfer")
+            num_copy_ops = len(plan) * num_src_blocks
+        else:
+            num_copy_ops = self._estimate_max_copy_ops(group_sizes)
 
         # reuse a pooled buffer set, growing it if this transfer needs more room
         batch_src, batch_dst, batch_sizes = (
@@ -660,6 +702,20 @@ class SingleDirectionOffloadingHandler:
             src_blocks_count = cdiv(src_logical_blocks_count, self.src_blocks_per_chunk)
             src_end_offset = src_offset + src_blocks_count
             assert src_end_offset <= num_src_blocks
+
+            if plan:
+                if not self._skip_store_copies:
+                    op_idx, group_bytes = self._fill_mixed_ops(
+                        gpu_spec,
+                        dst_blocks if self.gpu_to_cpu else src_blocks,
+                        all_src,
+                        all_dst,
+                        all_sizes,
+                    )
+                    num_transfer_bytes += group_bytes
+                src_offset = src_end_offset
+                dst_offset = dst_end_offset
+                continue
 
             op_idx, group_bytes = self._fill_group_ops(
                 g_idx,

@@ -184,6 +184,7 @@ class SchedulerOffloadConfig(NamedTuple):
     sync_load_budget_bytes: int = 0
     # KV bytes per token on one worker, summed over the offloaded groups.
     kv_bytes_per_token: int = 0
+    mixed_indexer_group_id: int | None = None
 
     @classmethod
     def from_spec(
@@ -339,10 +340,17 @@ class SchedulerOffloadConfig(NamedTuple):
             sync_load_budget_bytes=int(
                 spec.extra_config.get("sync_load_budget_bytes", 0)
             ),
-            kv_bytes_per_token=sum(
-                _group_kv_bytes_per_block(kv_cache_config.kv_cache_groups[g.group_id])
-                // g.tokens_per_block
-                for g in spec.config.groups
+            mixed_indexer_group_id=spec.config.mixed_indexer_group_id,
+            kv_bytes_per_token=(
+                sum(p[3] for p in spec.config.mixed_page_plan) // 128
+                if spec.config.mixed_page_plan
+                else sum(
+                    _group_kv_bytes_per_block(
+                        kv_cache_config.kv_cache_groups[g.group_id]
+                    )
+                    // g.tokens_per_block
+                    for g in spec.config.groups
+                )
             ),
         )
 
@@ -351,6 +359,16 @@ class SchedulerOffloadConfig(NamedTuple):
 class RequestGroupState:
     offload_keys: list[OffloadKey] = field(default_factory=list)
     block_ids: list[int] = field(default_factory=list)
+    indexer_ids: list[int] = field(default_factory=list)
+
+    def indexer_pair(self, index: int) -> list[int]:
+        pair = self.indexer_ids[2 * index : 2 * index + 2]
+        return pair if len(pair) == 2 and all(pair) else []
+
+    def clear_blocks(self) -> None:
+        self.block_ids.clear()
+        self.indexer_ids.clear()
+
     # Index of the next chunk to offload.
     next_stored_chunk_idx: int = 0
     # Number of offloaded chunks hit (including GPU prefix cache)
@@ -454,6 +472,8 @@ class RequestOffloadState:
             self.config.kv_group_configs, self.group_states
         ):
             group_state.block_ids.extend(new_block_id_groups[group_config.group_idx])
+            if (idx := self.config.mixed_indexer_group_id) is not None:
+                group_state.indexer_ids.extend(new_block_id_groups[idx])
 
     def storable_chunks(
         self,
@@ -1281,7 +1301,7 @@ class OffloadingConnectorScheduler:
 
         req_status = self._req_status[request.request_id]
         for group_state in req_status.group_states:
-            group_state.block_ids.clear()
+            group_state.clear_blocks()
             # Restarting at token 0: offer every chunk again.
             group_state.next_stored_chunk_idx = 0
 
@@ -1431,6 +1451,7 @@ class OffloadingConnectorScheduler:
         keys_to_load: list[OffloadKey] = []
         req_status.load_key_ranges.clear()
         dst_block_ids: list[int] = []
+        dst_indexer_ids: list[int] = []
         # per group
         group_sizes: list[int] = []
         block_indices: list[int] = []
@@ -1510,6 +1531,16 @@ class OffloadingConnectorScheduler:
                         )
                         req_status.load_key_ranges.append((range_start, range_end, key))
 
+            if (idx := self.config.mixed_indexer_group_id) is not None:
+                halves = blocks.blocks[idx][
+                    2 * load_start_gpu_block_idx : 2 * num_gpu_blocks
+                ]
+                if len(halves) != 2 * num_pending_gpu_blocks or any(
+                    b.is_null or (not sync_load and b.block_hash is not None)
+                    for b in halves
+                ):
+                    raise ValueError("Missing or non-fresh MXFP4 destination block")
+                dst_indexer_ids.extend(b.block_id for b in halves)
             dst_block_ids.extend(
                 block.block_id
                 for block in group_blocks[load_start_gpu_block_idx:num_gpu_blocks]
@@ -1527,6 +1558,7 @@ class OffloadingConnectorScheduler:
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )
+        dst_spec.indexer_ids = dst_indexer_ids
 
         load_job_id = self._generate_job_id()
         self._current_batch_load_jobs[load_job_id] = TransferJob(
@@ -1591,7 +1623,7 @@ class OffloadingConnectorScheduler:
 
             if is_full_table:
                 for group_state in req_status.group_states:
-                    group_state.block_ids.clear()
+                    group_state.clear_blocks()
 
             if block_id_groups:
                 if self._sliding_window_groups:
@@ -1600,6 +1632,10 @@ class OffloadingConnectorScheduler:
                         for grp_idx in self._sliding_window_groups
                     )
                 req_status.update_block_id_groups(block_id_groups)
+                if (idx := self.config.mixed_indexer_group_id) is not None:
+                    self._current_batch_allocated_block_ids.update(
+                        bid for bid in block_id_groups[idx] if bid
+                    )
                 for group_config in self.config.kv_group_configs:
                     new_blocks = block_id_groups[group_config.group_idx]
                     for bid in new_blocks:
@@ -2049,6 +2085,11 @@ class OffloadingConnectorScheduler:
                         continue
                     # A reachable null block would leave part of the chunk unwritten.
                     chunk_start = abs_chunk_idx * blocks_per_chunk
+                    if (
+                        self.config.mixed_indexer_group_id is not None
+                        and not group_state.indexer_pair(chunk_start)
+                    ):
+                        continue
                     if any(
                         group_state.block_ids[chunk_start + b] == 0
                         and (
@@ -2083,6 +2124,7 @@ class OffloadingConnectorScheduler:
             group_sizes: list[int] = []
             block_indices: list[int] = []
             src_block_ids: list[int] = []
+            src_indexer_ids: list[int] = []
             fenced_block_ids: list[int] = []
             deferred_fence_block_ids: list[int] = []
             for group_config, group_state, store_range in zip(
@@ -2117,6 +2159,11 @@ class OffloadingConnectorScheduler:
                         if start_gpu_block_idx is None:
                             start_gpu_block_idx = gpu_block_idx + i
                         src_block_ids.append(block_id)
+                        if self.config.mixed_indexer_group_id is not None:
+                            pair = group_state.indexer_pair(gpu_block_idx + i)
+                            assert len(pair) == 2
+                            src_indexer_ids.extend(pair)
+                            deferred_fence_block_ids.extend(pair)
                         num_group_blocks += 1
                         if is_sliding_window:
                             fenced_block_ids.append(block_id)
@@ -2132,6 +2179,7 @@ class OffloadingConnectorScheduler:
             src_spec = GPULoadStoreSpec(
                 src_block_ids, group_sizes=group_sizes, block_indices=block_indices
             )
+            src_spec.indexer_ids = src_indexer_ids
             dst_spec = store_output.store_spec
 
             job_id = self._generate_job_id()

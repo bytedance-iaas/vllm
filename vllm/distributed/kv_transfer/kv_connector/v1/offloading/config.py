@@ -69,6 +69,55 @@ _DSV41_PCP_INLINE_NVFP4_MXFP4_PAYLOAD_RANGES = (
 )
 
 
+def _mixed_indexer_plan(
+    kv_cache_config: "KVCacheConfig",
+    main: "KVCacheGroupSpec",
+    indexer: "KVCacheGroupSpec",
+    stride: int,
+) -> tuple[tuple[int, int, int, int], ...]:
+    """Pack only source layers. Never copy a whole row shared with SWA."""
+    half = "language_model.model.layers.20.attn.indexer.k_cache"
+    if set(indexer.layer_names) != {half} or set(main.layer_names) != (
+        _DSV41_PCP_SOURCE_LAYERS - {half}
+    ):
+        raise ValueError(
+            f"Unexpected MXFP4 layers: {main.layer_names}, {indexer.layer_names}"
+        )
+    pages = {}
+    for tensor in kv_cache_config.kv_cache_tensors:
+        for i, name in enumerate(tensor.layers):
+            if name not in _DSV41_PCP_SOURCE_LAYERS:
+                continue
+            start = tensor.offset + i * tensor.layer_stride
+            size = tensor.packed_page_payload_bytes
+            expected = (
+                4352
+                if name.endswith("k_cache")
+                else (36864 if name.endswith(".20.attn") else 18432)
+            )
+            if (
+                name in pages
+                or tensor.block_stride != stride
+                or size != expected
+                or start < 0
+                or start + size > stride
+            ):
+                raise ValueError(
+                    f"Invalid MXFP4 payload {name}: {start=} {size=} {stride=}"
+                )
+            pages[name] = (start, size)
+    plan = []
+    offset = 0
+    for name in sorted(_DSV41_PCP_SOURCE_LAYERS):
+        start, size = pages[name]
+        for selector in (1, 2) if name == half else (0,):
+            plan.append((selector, start, offset, size))
+            offset += size
+    if offset > stride:
+        raise ValueError(f"Host slot {stride} too small for {offset} bytes")
+    return tuple(plan)
+
+
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:
     if kv_cache_config.hisparse_host_num_blocks is None:
         return kv_cache_config.prefix_cacheable_group_ids
@@ -179,6 +228,25 @@ def build_offloading_config(
             f"Hybrid models (e.g. Mamba+Attention) need "
             f"--enable-prefix-caching to align block sizes."
         )
+
+    mixed_indexer_group_id = None
+    mixed_page_plan = ()
+    if (
+        dsv41_full_prefill_pcp
+        and extra_config.get("packed_pcp_single_copy_host") is True
+        and extra_config.get("dsv41_sm120_inline_nvfp4_layout") is True
+        and vllm_config.cache_config.cache_dtype == "nvfp4_ds_mla"
+        and vllm_config.attention_config.indexer_kv_dtype == "mxfp4"
+        and sorted(group_tokens_per_block) == [64, 128]
+    ):
+        # Keep both physical tables in the scheduler. Expose just one
+        # atomic 128-token key and slot to the offload manager.
+        mixed_indexer_group_id, indexer = selected_groups[
+            group_tokens_per_block.index(64)
+        ]
+        primary = selected_groups[group_tokens_per_block.index(128)]
+        selected_groups = (primary,)
+        group_tokens_per_block = (128,)
 
     blocks_per_chunk = 1
     blocks_per_chunk_config = extra_config.get("blocks_per_chunk")
@@ -374,7 +442,24 @@ def build_offloading_config(
             if eic_tiers:
                 raise ValueError("Missing effective packed KV range for EIC") from error
             raise ValueError("Missing effective packed KV range for Host L2") from error
-        if (
+        if mixed_indexer_group_id is not None:
+            if (
+                blocks_per_chunk != 1
+                or len(eic_tiers) != 1
+                or (
+                    eic_tiers[0].get("protocol_version") != "v5"
+                    or not eic_tiers[0].get("atomic_page_publish")
+                )
+            ):
+                raise ValueError("Mixed MXFP4 requires atomic EIC v5 pages")
+            main_id, main = selected_groups[0]
+            mixed_page_plan = _mixed_indexer_plan(
+                kv_cache_config, main, indexer, worker_kv_bytes_per_block
+            )
+            payload = sum(span[3] for span in mixed_page_plan)
+            packed_ranges = ((main_id, ((0, payload),)),)
+            packed_pcp_replicated_groups = (main_id,)
+        elif (
             (
                 dsv41_full_prefill_pcp
                 or (
@@ -428,6 +513,8 @@ def build_offloading_config(
 
     return OffloadingConfig(
         groups=groups,
+        mixed_indexer_group_id=mixed_indexer_group_id,
+        mixed_page_plan=mixed_page_plan,
         worker_kv_bytes_per_block=worker_kv_bytes_per_block,
         enable_kv_cache_events=(
             kv_events_config is not None and kv_events_config.enable_kv_cache_events

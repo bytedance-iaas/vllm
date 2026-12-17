@@ -564,7 +564,14 @@ class EicTierManager(SecondaryTierManager):
         if atomic_page_publish:
             if (
                 self._deduplicate
-                or config.cache.tokens_per_hash != 128
+                or (
+                    config.cache.tokens_per_hash != 128
+                    and not (
+                        self._direct_pages
+                        and config.mixed_page_plan
+                        and config.cache.tokens_per_hash == 64
+                    )
+                )
                 or any(group.tokens_per_block != 128 for group in config.groups)
             ):
                 raise ValueError("Atomic EIC pages require full-rank 128-token groups")
@@ -638,6 +645,14 @@ class EicTierManager(SecondaryTierManager):
                     for group in config.groups
                 ),
             )
+            if config.mixed_page_plan:
+                direct_format += ("dsv41-mxfp4-128x64-v1",)
+                logger.info(
+                    "EIC MXFP4 mixed page: hash=%d payload=%d plan=%s",
+                    config.cache.tokens_per_hash,
+                    self._page_layout.payload_bytes,
+                    config.mixed_page_plan,
+                )
             digest = hashlib.sha256(json.dumps(direct_format).encode()).hexdigest()
             self._prefix = f"v5:{domain}:{digest}:"
         self._host_budget: HostByteBudget | RankByteBudget | None = None
