@@ -125,7 +125,13 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             and cfg.model_config.enforce_eager
             and cfg.lora_config is None
             and not cfg.parallel_config.enable_dbo
-            and not cfg.parallel_config.enable_eplb
+            # The finalize-only receiver joins the combine stream before
+            # forward returns. Synchronous EPLB moves weights after that
+            # join. Keep concurrent weight migration on the original path.
+            and not (
+                cfg.parallel_config.enable_eplb
+                and cfg.parallel_config.eplb_config.use_async
+            )
             and cfg.parallel_config.all2all_backend == "allgather_reducescatter"
             and current_platform.is_cuda()
         )
