@@ -45,6 +45,8 @@ def _select_swap_blocks_fn(
     layer_refs_per_group: list[list[CanonicalKVCacheRef]],
     gpu_to_cpu: bool,
     host_memory_is_pinned: bool = True,
+    *,
+    mixed_page_plan: tuple[tuple[int, int, int, int], ...] = (),
 ):
     """Resolve the swap_blocks function for a handler at init time."""
     # GPU->CPU is bandwidth-bound; the dedicated copy engine beats Triton.
@@ -58,6 +60,21 @@ def _select_swap_blocks_fn(
     # so the Triton kernel's tl.load(cpu_ptr) is invalid on XPU).
     if not HAS_TRITON or current_platform.is_xpu() or current_platform.is_rocm():
         return ops.swap_blocks_batch
+    if mixed_page_plan:
+        # A logical page scatters to multiple physical rows. A long hit
+        # produces thousands of heterogeneous descriptors in a single load.
+        # Avoid submitting that scatter to cuMemcpyBatchAsync. The kernel
+        # uses 64-bit accesses and loops over fragments larger than a tile.
+        if not current_platform.is_cuda() or any(
+            (gpu_offset | host_offset | size) % 8
+            for _, gpu_offset, host_offset, size in mixed_page_plan
+        ):
+            return ops.swap_blocks_batch
+        programs = current_platform.num_compute_units(torch.cuda.current_device())
+        logger.info_once("Using Triton for mixed-page KV loads (%d programs)", programs)
+        return functools.partial(
+            swap_blocks_batch, bytes_per_chunk=8192, num_programs=programs
+        )
     page_sizes = [r.page_size_bytes for g in layer_refs_per_group for r in g]
     # Triton wins only on small, 8-byte-aligned payloads.
     if (
@@ -377,8 +394,21 @@ class SingleDirectionOffloadingHandler:
         self.gpu_to_cpu: bool = gpu_to_cpu
         self._skip_store_copies = gpu_to_cpu and skip_store_copies
         self.layer_refs_per_group = layer_refs_per_group
+        if mixed_page_plan and not gpu_to_cpu:
+            # Offsets are relative to the strided views, not their storages.
+            host_memory_is_pinned = (
+                host_memory_is_pinned
+                and cpu_tensors[0].is_pinned()
+                and all(
+                    (t.data_ptr() | t.stride(0)) % 8 == 0
+                    for t in (gpu_tensors[0], cpu_tensors[0])
+                )
+            )
         self._swap_blocks_batch = _select_swap_blocks_fn(
-            layer_refs_per_group, gpu_to_cpu, host_memory_is_pinned
+            layer_refs_per_group,
+            gpu_to_cpu,
+            host_memory_is_pinned,
+            mixed_page_plan=mixed_page_plan,
         )
 
         # GPU blocks may be smaller

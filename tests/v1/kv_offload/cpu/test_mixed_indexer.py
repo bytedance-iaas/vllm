@@ -40,3 +40,47 @@ def test_mixed_indexer_round_trip():
             expected[dst[which], start : start + size] = x
     assert torch.equal(host, cpu)
     assert torch.equal(gpu.cpu(), expected)
+
+
+def test_mixed_indexer_large_load():
+    """Check a 90K hit including strided host slots and reused descriptors."""
+    pages = 703
+    stride = 107712
+    # Seven fragments of the 128-token row, then two independent 64-token rows.
+    plan = []
+    offset = 0
+    for size in (18432, 4352, 18432, 4352, 18432, 4352, 36864):
+        plan.append((0, offset, offset, size))
+        offset += size
+    plan.extend(((1, 0, offset, 4352), (2, 0, offset + 4352, 4352)))
+    host = torch.empty((pages, 114688), dtype=torch.int8, pin_memory=True)
+    gpu = torch.full((3 * pages + 1, stride), -1, device="cuda", dtype=torch.int8)
+    torch.cuda.current_stream().synchronize()  # loads use their own stream
+    # No writer may touch the sentinel row, unrelated layers or host padding.
+    expected = torch.full_like(gpu, -1, device="cpu")
+    chunks = CPULoadStoreSpec(list(reversed(range(pages))))
+    target = GPULoadStoreSpec(list(range(1, pages + 1)), [pages], [0])
+    target.indexer_ids = list(reversed(range(pages + 1, 3 * pages + 1)))
+    handler = SingleDirectionOffloadingHandler(
+        [gpu],
+        [host[:, :113920]],
+        1,
+        [[CanonicalKVCacheRef(0, stride)]],
+        gpu_to_cpu=False,
+        mixed_page_plan=tuple(plan),
+    )
+    try:
+        for job in range(2):
+            host.random_(-127, 127)
+            assert handler.transfer_async(job, chunks, target)
+            handler.wait({job})
+            (result,) = handler.get_finished()
+            assert result.success and result.transfer_size == pages * 113920
+            src = host.flip(0)
+            expected[1 : pages + 1, :offset] = src[:, :offset]
+            expected[pages + 1 :, :4352] = (
+                src[:, offset:113920].reshape(-1, 4352).flip(0)
+            )
+            assert torch.equal(gpu.cpu(), expected)
+    finally:
+        handler.shutdown()

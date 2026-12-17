@@ -53,6 +53,7 @@ def swap_blocks_batch(
     is_src_access_order_any: bool = False,
     *,
     bytes_per_chunk: int,
+    num_programs: int = NUM_SMS,
 ) -> None:
     """Triton implementation of ``swap_blocks_batch`` for small CPU->GPU batches."""
     n = src_addrs.numel()
@@ -65,7 +66,7 @@ def swap_blocks_batch(
             is_src_access_order_any=is_src_access_order_any,
         )
         return
-    _swap_blocks_kernel[(min(NUM_SMS, n),)](
+    _swap_blocks_kernel[(min(num_programs, n),)](
         src_addrs.to("cuda", non_blocking=True),
         dst_addrs.to("cuda", non_blocking=True),
         sizes.to("cuda", non_blocking=True),
