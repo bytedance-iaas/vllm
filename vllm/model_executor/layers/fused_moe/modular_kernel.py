@@ -1110,8 +1110,22 @@ class FusedMoEKernelModularImpl:
         # Experts that globalize recv_topk_idx themselves let a capable prepare
         # stage skip its standalone launch.
         from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+            HummingGroupedExperts,
             HummingIndexedExperts,
         )
+
+        self._pipeline_agrs = False
+        if (
+            getattr(prepare_finalize, "pcp_pipeline", False)
+            and isinstance(fused_experts, HummingGroupedExperts)
+            and fused_experts.quant_config.pre_dispatch_mx
+        ):
+            from vllm.distributed.device_communicators.all_reduce_utils import (
+                should_nccl_symm_mem_ag_rs,
+            )
+
+            # Both gathers and both combine inputs have overlapping lifetimes.
+            self._pipeline_agrs = not should_nccl_symm_mem_ag_rs()
 
         if (
             current_platform.is_cuda()
@@ -1243,6 +1257,97 @@ class FusedMoEKernelModularImpl:
             fused_out = fused_out_alias
 
         return workspace13, workspace2, fused_out, fused_out_alias is not None
+
+    def _apply_pcp_pipeline(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        shared_experts: SharedExperts | None,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Overlap the second gather and the first reduce with routed GEMMs.
+
+        PCP gives all ranks equal input lengths. Split already-routed rows so
+        EPLB accounting runs once. Keep the expert workspace on the compute
+        stream and give the two reduces independent input storage.
+        """
+        from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
+            _pcp_combine_stream,
+        )
+        from vllm.utils.torch_utils import current_stream
+
+        logger.info_once("Using pipelined PCP AllGather/ReduceScatter")
+        compute = current_stream()
+        comm = _pcp_combine_stream(output.device)
+        cut = (hidden_states.size(0) + 1) // 2
+        parts = (slice(None, cut), slice(cut, None))
+        prepared = []
+        comm.wait_stream(compute)
+        try:
+            with torch.cuda.stream(comm):
+                for part in parts:
+                    inputs = self._prepare(
+                        hidden_states[part],
+                        topk_weights[part],
+                        topk_ids[part],
+                        global_num_experts,
+                        expert_map,
+                        False,
+                    )
+                    prepared.append((inputs, comm.record_event()))
+            # Keep both outputs alive until the join below. record_stream()
+            # here can otherwise defer frees by many layers in eager mode.
+            combines = [
+                output.new_empty((inputs[3].size(0), output.size(-1)))
+                for inputs, _ in prepared
+            ]
+            for part, (inputs, ready), combine in zip(parts, prepared, combines):
+                a1q, scales, meta, ids, weights = inputs
+                compute.wait_event(ready)
+                routed = self._fused_experts(
+                    in_dtype=hidden_states.dtype,
+                    a1q=a1q,
+                    a1q_scale=scales,
+                    w1=w1,
+                    w2=w2,
+                    topk_weights=weights,
+                    topk_ids=ids,
+                    activation=activation,
+                    global_num_experts=global_num_experts,
+                    local_num_experts=w1.shape[0],
+                    expert_map=expert_map,
+                    apply_router_weight_on_input=False,
+                    expert_tokens_meta=meta,
+                    output_alias=combine,
+                )
+                assert isinstance(routed, torch.Tensor)
+                comm.wait_stream(compute)
+                with torch.cuda.stream(comm):
+                    self.prepare_finalize.finalize(
+                        output[part],
+                        routed,
+                        weights,
+                        ids,
+                        False,
+                        self.fused_experts.finalize_weight_and_reduce_impl(),
+                    )
+                if routed is not combine:
+                    # A backend-owned alias can share the GEMM workspace.
+                    compute.wait_stream(comm)
+            self._maybe_apply_shared_experts(shared_experts, shared_experts_input)
+        finally:
+            # Even on error, join users of buffers from the opposite stream
+            # before returning them to their owning allocators.
+            comm.wait_stream(compute)
+            compute.wait_stream(comm)
+        return output
 
     def _maybe_apply_shared_experts(
         self,
@@ -1606,6 +1711,26 @@ class FusedMoEKernelModularImpl:
             )
         ):
             return output
+
+        if (
+            self._pipeline_agrs
+            and hidden_states.size(0) >= 1024
+            and not apply_router_weight_on_input
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            return self._apply_pcp_pipeline(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                activation,
+                global_num_experts,
+                expert_map,
+                shared_experts,
+                shared_experts_input,
+            )
 
         a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
             hidden_states,

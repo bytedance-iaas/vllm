@@ -135,6 +135,15 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             and cfg.parallel_config.all2all_backend == "allgather_reducescatter"
             and current_platform.is_cuda()
         )
+        # A smaller profile can lock a workspace that does not cover the
+        # largest unsplit forward. All ranks must make the same split.
+        self.pcp_pipeline = (
+            self._pcp_overlap_finalize
+            and os.getenv("VLLM_DSV41_PCP_AGRS_PIPELINE") == "1"
+            and cfg is not None
+            and cfg.scheduler_config.max_num_batched_tokens
+            >= 2 * 1024 * cfg.parallel_config.prefill_context_parallel_size
+        )
 
     def set_lora_context(self, ctx) -> None:
         self._lora_context = ctx

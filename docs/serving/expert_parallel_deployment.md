@@ -144,6 +144,22 @@ Enable EPLB with the `--enable-eplb` flag.
 
 When enabled, vLLM collects load statistics with every forward pass and periodically rebalances expert distribution.
 
+### Overlap for a TK300 PCP producer
+
+The DeepSeek V4.1 full-prefill Mooncake path can overlap the shared expert
+with ReduceScatter using `VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE=1`.
+This requires eager PCP8 with DP1 and the `allgather_reducescatter`
+backend. When using EPLB, set `use_async` to `false` so expert movement
+starts only after the communication stream has joined. LoRA and dual batch
+overlap are excluded.
+
+For grouped Humming experts with MX prequantization, also set
+`VLLM_DSV41_PCP_AGRS_PIPELINE=1` to split the routed rows into two parts.
+This overlaps part of AllGather and ReduceScatter with the expert GEMMs.
+Use at least 16,384 batched tokens and disable NCCL symmetric memory.
+Small steps with fewer than 1,024 rows per rank stay on the single-pass path.
+The two-part schedule can change floating-point reduction order.
+
 ### EPLB Parameters
 
 Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. The available keys and their descriptions are:
