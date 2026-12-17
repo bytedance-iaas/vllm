@@ -276,6 +276,39 @@ def test_partition_padding_is_derived_from_batch_descriptor(
     assert local_batch.num_reqs_after_padding == expected_reqs
 
 
+@pytest.mark.parametrize(
+    "tokens,owner", [(16384, 0), (4096, 0), (4097, None), (3771, None)]
+)
+def test_replay_owner_agrees_across_partitions(monkeypatch, tokens, owner):
+    """One split suffix, or any additional untrimmed rows, prevents broadcast."""
+    monkeypatch.setenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE", "1")
+    device = torch.device("cuda")
+    batch = InputBatch.make_dummy(2, tokens, InputBuffers(2, tokens, device))
+    batch = replace(
+        batch,
+        is_prefilling_np=np.ones(2, dtype=np.bool_),
+        has_prefill=True,
+        prefill_len_np=batch.num_scheduled_tokens,
+    )
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.NONE, num_tokens=tokens, num_reqs=2
+    )
+    for rank in range(8):
+        manager = PCPManager(
+            pcp_world_size=8,
+            pcp_rank=rank,
+            device=device,
+            shard_decode_requests=True,
+            max_num_reqs=2,
+            max_num_tokens=tokens,
+        )
+        meta = manager.partition_batch(batch, desc).pcp
+        assert meta is not None
+        assert meta.single_suffix_owner(128, 256) == owner
+        assert meta.single_suffix_owner(128, 257) is None
+        assert meta.single_suffix_owner(128, 0) is None
+
+
 def test_dummy_draft_does_not_reuse_previous_graph_batch():
     manager, _ = _make_capture_manager(torch.ones((4, 2), dtype=torch.int32))
     dummy_batch = InputBatch.make_dummy(1, 4, manager.input_buffers)

@@ -285,6 +285,39 @@ def _get_peer(capacity: int, device: torch.device):
     return peer, comm
 
 
+def broadcast_replay(
+    x: torch.Tensor,
+    scales: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    owner: int,
+    comm,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Broadcast the only non-padding batch. Preserve physical EPLB routes."""
+    fields = (x, scales, ids, weights)
+    sizes = [t.nbytes for t in fields]
+    assert not comm.disabled and 0 <= owner < comm.world_size
+    if comm.rank == owner:
+        data = torch.cat([t.contiguous().view(torch.uint8).reshape(-1) for t in fields])
+    else:
+        data = x.new_empty((sum(sizes),), dtype=torch.uint8)
+    comm.broadcast(data, src=owner)
+    logger.info_once("Using single-owner PCP replay MoE broadcast.")
+    a, s, i, w = (
+        part.view(t.dtype).view_as(t) for part, t in zip(data.split(sizes), fields)
+    )
+    return a, s, i, w
+
+
+def reduce_replay(src: torch.Tensor, out: torch.Tensor, owner: int, comm) -> None:
+    """Only the original owner consumes retained rows. Discard no real row."""
+    assert not comm.disabled and src.shape == out.shape and src.dtype == out.dtype
+    assert src.is_contiguous() and out.is_contiguous()
+    comm.reduce(out, src, root=owner)
+    if comm.rank != owner:
+        out.zero_()
+
+
 def dispatch_mxfp4(
     x: torch.Tensor,
     scales: torch.Tensor,

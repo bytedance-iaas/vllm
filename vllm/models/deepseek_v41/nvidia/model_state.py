@@ -903,6 +903,18 @@ class DeepseekV41ModelState(DefaultModelState):
                 kv_cache_config,
                 model_specific_attn_metadata=ReplayAttnMetadata(replay_start),
             )[first_swa]
+        owner = None
+        if (
+            pcp is not None
+            and self.pcp_size == 8
+            and run_graph is None
+            and self.vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            and self.vllm_config.model_config.enforce_eager
+        ):
+            owner = pcp.single_suffix_owner(layers.window, num_padded)
+            if owner is not None:
+                expected = num_padded if get_pcp_group().rank_in_group == owner else 0
+                assert num_tokens == expected
         layers.replay_batch = ReplayBatch(
             self._kept_rows[:num_tokens],
             create_forward_context(
@@ -917,6 +929,9 @@ class DeepseekV41ModelState(DefaultModelState):
                 is_padding=kept_batch.is_padding
                 if self.pcp_size > 1
                 else replay_is_padding,
+                additional_kwargs={"pcp_replay_owner": owner}
+                if owner is not None
+                else None,
             ),
             run_graph,
             num_padded if self.pcp_size > 1 else None,

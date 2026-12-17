@@ -145,6 +145,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             >= 2 * 1024 * cfg.parallel_config.prefill_context_parallel_size
         )
         self.pcp_peer_capacity = 0
+        self._pcp_owner_moe = os.getenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE") == "1"
         self._pcp_sparse_dispatch = (
             os.getenv("VLLM_DSV41_PCP_AGRS_SPARSE_DISPATCH") == "1"
         )
@@ -158,6 +159,13 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             and current_platform.is_device_capability(120)
         ):
             self.pcp_peer_capacity = cfg.scheduler_config.max_num_batched_tokens // 8
+
+    def _replay_owner(self) -> int | None:
+        if not self.pcp_peer_capacity or not self._pcp_owner_moe:
+            return None
+        from vllm.forward_context import get_forward_context
+
+        return get_forward_context().additional_kwargs.get("pcp_replay_owner")
 
     def set_lora_context(self, ctx) -> None:
         self._lora_context = ctx
@@ -306,6 +314,18 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 extra_tensors = []
             extra_tensors.append(local_token_lora_mapping)
 
+        owner = self._replay_owner()
+        if owner is not None:
+            from .pcp_peer_combine import _get_peer, broadcast_replay
+
+            assert scales is not None and len(scales) == 1
+            assert local_token_lora_mapping is None
+            _, comm = _get_peer(self.pcp_peer_capacity, a1q.device)
+            a1q, a1q_scale, topk_ids, topk_weights = broadcast_replay(
+                a1q, scales[0], topk_ids, topk_weights, owner, comm
+            )
+            return a1q, a1q_scale, None, topk_ids, topk_weights
+
         if (
             self._pcp_sparse_dispatch
             and 256 <= a1q.shape[0] <= self.pcp_peer_capacity
@@ -361,6 +381,15 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         apply_router_weight_on_input: bool,
         weight_and_reduce_impl: mk.TopKWeightAndReduce,
     ) -> None:
+        owner = self._replay_owner()
+        if owner is not None:
+            from .pcp_peer_combine import _get_peer, reduce_replay
+
+            assert isinstance(weight_and_reduce_impl, TopKWeightAndReduceNoOP)
+            _, comm = _get_peer(self.pcp_peer_capacity, output.device)
+            reduce_replay(fused_expert_output, output, owner, comm)
+            return
+
         if (
             self.pcp_peer_capacity
             and 256 <= output.shape[0] <= self.pcp_peer_capacity

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -60,6 +61,23 @@ class PCPBatchMetadata:
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
     # Common PCP row count before adding any graph dispatch padding.
     num_tokens_before_graph: int | None = None
+    # Final segment (rank, length) of each global query, including replicas.
+    # Identical on every rank, unlike the rank-local request list.
+    suffix_segments: tuple[tuple[int, int], ...] = ()
+
+    def single_suffix_owner(self, window: int, kept: int) -> int | None:
+        """Prove that one rank holds all retained rows, without a collective."""
+        if not self.suffix_segments or kept <= 0:
+            return None
+        owner = self.suffix_segments[0][0]
+        covered = 0
+        for rank, length in self.suffix_segments:
+            if rank != owner:
+                return None
+            # At least these last rows survive trimming. Split windows and
+            # requests retaining extra rows (e.g. logprobs) fail equality.
+            covered += min(length, window)
+        return owner if covered == kept else None
 
 
 @dataclass(frozen=True)
@@ -103,6 +121,11 @@ class PCPManager:
         self.dcp_rank = dcp_rank
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
+        self._record_suffix_segments = (
+            pcp_world_size == 8
+            and dcp_world_size == 1
+            and os.getenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE") == "1"
+        )
 
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
@@ -534,6 +557,15 @@ class PCPManager:
             padded_num_tokens=padded_num_tokens,
         )
 
+        suffix_segments: tuple[tuple[int, int], ...] = ()
+        if self._record_suffix_segments:
+            ends = global_batch.query_start_loc_np[1:]
+            suffix_segments = tuple(
+                (rank, seg.num_tokens)
+                for rank, segments in enumerate(segments_by_rank)
+                for seg in segments
+                if seg.global_batch_slice.stop == ends[seg.global_batch_req_idx]
+            )
         local_segments = segments_by_rank[self.pcp_rank]
         if not local_segments:
             local_segments = [
@@ -747,6 +779,7 @@ class PCPManager:
             dcp_local_seq_lens=None,
             pcp=PCPBatchMetadata(
                 global_num_tokens=global_batch.num_tokens,
+                suffix_segments=suffix_segments,
                 global_query_lens_np=num_scheduled_tokens[
                     local_to_global_batch_req_idx_np
                 ],
