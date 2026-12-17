@@ -324,6 +324,8 @@ class SingleDirectionOffloadingHandler:
                 kernels may dereference them directly.
             skip_store_copies: record the completion event without copying when
                 another rank owns the shared packed Host L2 slot.
+            mixed_page_plan: gather and scatter independent device rows for
+                one complete logical host page. Empty for equal-sized pages.
 
         """
         assert len(gpu_tensors) == len(cpu_tensors)
