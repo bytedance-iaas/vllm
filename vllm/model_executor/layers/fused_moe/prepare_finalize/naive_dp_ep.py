@@ -145,6 +145,9 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             >= 2 * 1024 * cfg.parallel_config.prefill_context_parallel_size
         )
         self.pcp_peer_capacity = 0
+        self._pcp_sparse_dispatch = (
+            os.getenv("VLLM_DSV41_PCP_AGRS_SPARSE_DISPATCH") == "1"
+        )
         if (
             self._pcp_overlap_finalize
             and not self.pcp_pipeline
@@ -302,6 +305,22 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             if extra_tensors is None:
                 extra_tensors = []
             extra_tensors.append(local_token_lora_mapping)
+
+        if (
+            self._pcp_sparse_dispatch
+            and 256 <= a1q.shape[0] <= self.pcp_peer_capacity
+            and a1q.dtype == torch.uint8
+            and a1q.shape[1] == 2560
+            and scales is not None
+            and getattr(quant_config, "pre_dispatch_mx", False)
+            and local_token_lora_mapping is None
+        ):
+            from .pcp_peer_combine import dispatch_mxfp4
+
+            a1q, a1q_scale, topk_weights, topk_ids = dispatch_mxfp4(
+                a1q, scales[0], topk_weights, topk_ids, self.pcp_peer_capacity
+            )
+            return a1q, a1q_scale, None, topk_ids, topk_weights
 
         with self._comm_region():
             res = get_ep_group().dispatch(
