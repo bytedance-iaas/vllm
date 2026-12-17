@@ -155,6 +155,38 @@ def test_v41_pcp_swa_records(dist_init, rows, page_size, padding):
 
 
 @pytest.mark.skipif(
+    not current_platform.is_device_capability(120), reason="SM120 Cake sources"
+)
+def test_v41_cake_source_guard(tmp_path):
+    """Do not link an unverified host binding or its out-of-line checks."""
+    from flashinfer.jit.cake_sparse_mla_sm120_dsv41_mixed import _source_dir
+
+    from vllm.models.deepseek_v41.nvidia.ops.sm120_cake import (
+        _HOST_CHECKS,
+        _read_sources,
+    )
+
+    source = _source_dir()
+    if source is None:
+        pytest.skip("Cake sources not installed")
+    files = _read_sources(source)
+    if files is None:
+        pytest.skip("Unknown FlashInfer source revision")
+    for name in files:
+        (tmp_path / name).write_bytes((source / name).read_bytes())
+    assert _read_sources(tmp_path) == files
+    if _HOST_CHECKS in files:
+        header = tmp_path / _HOST_CHECKS
+        header.unlink()
+        assert _read_sources(tmp_path) is None
+        header.write_text("// changed")
+        assert _read_sources(tmp_path) is None
+        header.write_text(files[_HOST_CHECKS])
+    (tmp_path / "cake_sparse_mla_dsv41_mixed_binding.cu").write_text("// changed")
+    assert _read_sources(tmp_path) is None
+
+
+@pytest.mark.skipif(
     not current_platform.is_device_capability(120) or torch.version.cuda != "13.0",
     reason="SM120 Cake CUDA 13.0 specialization",
 )

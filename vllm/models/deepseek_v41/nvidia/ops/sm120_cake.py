@@ -4,6 +4,7 @@
 
 import hashlib
 from functools import cache
+from pathlib import Path
 
 import torch
 from filelock import FileLock
@@ -24,6 +25,13 @@ _SOURCES = {
     "kernels.h": "9853b456ccbcb11fbd8690eca6a92a667c2bbfb64caa7620c88deb2cc9af16bb",
     "binding.cu": "6a6e922b4ba34ee95fce182fbf3310727ef341ba4787a3d0b109dbd687b1c26c",
 }
+# FlashInfer 0.7.6 moved the unchanged argument checks into a shared
+# header. Pin both files and include the header in the JIT cache key.
+_SPLIT_BINDING_SHA256 = (
+    "5047e951ecffc3ee959739bffc6a9fb79dad9e80f7ef547de75c8fd99828c047"
+)
+_HOST_CHECKS = "cake_sparse_mla_sm120_host_checks.h"
+_HOST_CHECKS_SHA256 = "9eaf43c4ed169f9d6b6d750eec70b1deba921c1f4f5ee7df724e670d92cba311"
 
 # The low/high byte tables produce the same prescaled BF16 as the CUDA
 # 13.0 F16 conversion, including signed zero. Both halves share selectors.
@@ -166,6 +174,33 @@ def _specialize_binding(src: str) -> str:
     return src[:start] + _BINDING + src[end:]
 
 
+def _read_sources(source: Path) -> dict[str, str] | None:
+    files = {}
+    for suffix, expected in _SOURCES.items():
+        name = "cake_sparse_mla_dsv41_mixed_" + suffix
+        path = source / name
+        data = path.read_bytes() if path.is_file() else b""
+        digest = hashlib.sha256(data).hexdigest()
+        if suffix == "binding.cu" and digest == _SPLIT_BINDING_SHA256:
+            header = source / _HOST_CHECKS
+            checks = header.read_bytes() if header.is_file() else b""
+            if hashlib.sha256(checks).hexdigest() != _HOST_CHECKS_SHA256:
+                logger.warning_once(
+                    "Unsupported Cake source %s, using FlashInfer.", _HOST_CHECKS
+                )
+                return None
+            files[_HOST_CHECKS] = checks.decode()
+        elif digest != expected:
+            logger.warning_once("Unsupported Cake source %s, using FlashInfer.", name)
+            return None
+        files[name] = data.decode()
+        if suffix == _DECODE_SRC:
+            files[name] = _specialize_decode(files[name])
+        elif suffix == "binding.cu":
+            files[name] = _specialize_binding(files[name])
+    return files
+
+
 @cache
 def _load_kernel():
     from flashinfer.jit import env as jit_env
@@ -178,19 +213,9 @@ def _load_kernel():
     if (version.major, version.minor) != (13, 0) or source is None:
         logger.warning_once("SM120 Cake tuning requires CUDA 13.0 and Cake sources.")
         return None
-    files = {}
-    for suffix, expected in _SOURCES.items():
-        name = "cake_sparse_mla_dsv41_mixed_" + suffix
-        path = source / name
-        data = path.read_bytes() if path.is_file() else b""
-        if hashlib.sha256(data).hexdigest() != expected:
-            logger.warning_once("Unsupported Cake source %s, using FlashInfer.", name)
-            return None
-        files[name] = data.decode()
-        if suffix == _DECODE_SRC:
-            files[name] = _specialize_decode(files[name])
-        elif suffix == "binding.cu":
-            files[name] = _specialize_binding(files[name])
+    files = _read_sources(source)
+    if files is None:
+        return None
     identity = hashlib.sha256("".join(files.values()).encode()).hexdigest()[:20]
     name = f"vllm_cake_dsv41_sm120_{identity}"
     root = jit_env.FLASHINFER_GEN_SRC_DIR / name
