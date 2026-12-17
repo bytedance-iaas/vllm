@@ -35,6 +35,7 @@ def _replay_scheduler(
     *,
     long_prefill_token_threshold: int = 0,
     use_kv_connector: MockKVConfig | str | None = None,
+    kv_role: str = "kv_both",
 ) -> Scheduler:
     """A hybrid layout: one prefix-cacheable full-attention group and one
     replayed sliding-window group."""
@@ -43,6 +44,7 @@ def _replay_scheduler(
         enable_prefix_caching=True,
         long_prefill_token_threshold=long_prefill_token_threshold,
         use_kv_connector=use_kv_connector,
+        kv_role=kv_role,
     )
     vllm_config = base.vllm_config
     kv_cache_config = KVCacheConfig(
@@ -282,6 +284,42 @@ def test_decode_bench_fill_does_not_replay():
         num_requests=1, num_tokens=NUM_PROMPT_TOKENS, block_size=BLOCK_SIZE
     )[0]
     scheduler.add_request(request)
+    out = scheduler.schedule()
+    assert _new_req_data(out, request).replay_start == 0
+    assert out.num_scheduled_tokens[request.request_id] == 1
+
+
+@pytest.mark.parametrize("tail_tokens", [1, 2])
+def test_mooncake_load_restores_window_with_hot_local_prefix(tail_tokens):
+    scheduler = _replay_scheduler(
+        use_kv_connector="MooncakeConnector", kv_role="kv_consumer"
+    )
+    num_tokens = HIT_TOKENS + tail_tokens
+    seed, request = create_requests(
+        num_requests=2,
+        num_tokens=num_tokens,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+        max_tokens=1,
+    )
+    _prefill(scheduler, seed)
+    request.kv_transfer_params = {
+        "do_remote_prefill": True,
+        "remote_engine_id": "prefill",
+        "remote_bootstrap_addr": "http://localhost:8998",
+        "transfer_id": "swa-tail",
+    }
+    scheduler.add_request(request)
+
+    out = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert request.num_computed_tokens == num_tokens - 1
+    assert request.replay_start == 0
+    assert not out.num_scheduled_tokens
+
+    scheduler.update_from_output(
+        out, create_model_runner_output([], finished_recving={request.request_id})
+    )
     out = scheduler.schedule()
     assert _new_req_data(out, request).replay_start == 0
     assert out.num_scheduled_tokens[request.request_id] == 1

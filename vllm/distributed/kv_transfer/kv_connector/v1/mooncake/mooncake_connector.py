@@ -1018,6 +1018,27 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         return self._kv_cache_config.transfer_group_ids
 
+    def get_local_cache_hit_limit_for_replay(self, request: "Request") -> int | None:
+        params = request.kv_transfer_params
+        num_prompt_tokens = len(request.prompt_token_ids or ())
+        if (
+            not self._kv_transfer_config.is_kv_consumer
+            or self._vllm_config.uses_dsv41_encoder_only_handoff
+            or num_prompt_tokens < 2
+            or request.num_output_tokens
+            or request.skip_reading_prefix_cache
+            or not params
+            or not params.get("do_remote_prefill")
+            or not all(
+                params.get(key)
+                for key in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
+            )
+        ):
+            return None
+        # The producer stops at N - 1. Leave part of that prefix to load so
+        # Mooncake imports the sliding-window KV along with the missing blocks.
+        return num_prompt_tokens - 2
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
