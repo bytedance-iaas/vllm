@@ -144,6 +144,17 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             and cfg.scheduler_config.max_num_batched_tokens
             >= 2 * 1024 * cfg.parallel_config.prefill_context_parallel_size
         )
+        self.pcp_peer_capacity = 0
+        if (
+            self._pcp_overlap_finalize
+            and not self.pcp_pipeline
+            and cfg is not None
+            and os.getenv("VLLM_DSV41_PCP_AGRS_INT8_COMBINE") == "1"
+            and cfg.parallel_config.expert_placement_strategy == "linear"
+            and cfg.parallel_config.tensor_parallel_size == 1
+            and current_platform.is_device_capability(120)
+        ):
+            self.pcp_peer_capacity = cfg.scheduler_config.max_num_batched_tokens // 8
 
     def set_lora_context(self, ctx) -> None:
         self._lora_context = ctx
@@ -331,6 +342,19 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         apply_router_weight_on_input: bool,
         weight_and_reduce_impl: mk.TopKWeightAndReduce,
     ) -> None:
+        if (
+            self.pcp_peer_capacity
+            and 256 <= output.shape[0] <= self.pcp_peer_capacity
+            and isinstance(weight_and_reduce_impl, TopKWeightAndReduceNoOP)
+        ):
+            from .pcp_peer_combine import combine_routed
+
+            # The router already converted logical to physical ids. Only
+            # the layout of those physical slots is fixed across EPLB moves.
+            combine_routed(
+                fused_expert_output, topk_ids, output, self.pcp_peer_capacity
+            )
+            return
         if isinstance(weight_and_reduce_impl, TopKWeightAndReduceDelegate):
             weight_and_reduce_impl = TopKWeightAndReduceContiguous()
 

@@ -158,6 +158,21 @@ For grouped Humming experts with MX prequantization, also set
 This overlaps part of AllGather and ReduceScatter with the expert GEMMs.
 Use at least 16,384 batched tokens and disable NCCL symmetric memory.
 Small steps with fewer than 1,024 rows per rank stay on the single-pass path.
+
+For an eight-GPU SM120 PCIe node, the eager full-prefill configuration
+above can use `VLLM_DSV41_PCP_AGRS_INT8_COMBINE=1` with the single-pass
+path. Leave `VLLM_DSV41_PCP_AGRS_PIPELINE` off. This experimental exchange
+changes numerical results. It requires pairwise CUDA peer access, PyNCCL,
+grouped Humming with MX input packing, linear placement of 384 experts
+(48 per rank), top-6 routing and hidden size 5120. It follows the physical
+expert IDs selected by EPLB. It does not change the weights or KV format.
+
+Each GPU sends only active contributions to the token owner, with one
+FP32 scale per 128 INT8 values. The owner adds its BF16 contribution and
+the remote terms in FP32. Two IPC buffers cost about 144 MiB per GPU at
+16,384 batched tokens. Steps below 256 local rows and steps beyond the
+buffer capacity retain the original ReduceScatter. Check memory headroom
+and generation quality before using this option.
 The two-part schedule can change floating-point reduction order.
 
 ### EPLB Parameters

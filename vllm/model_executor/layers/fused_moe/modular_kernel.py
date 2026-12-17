@@ -1115,6 +1115,25 @@ class FusedMoEKernelModularImpl:
         )
 
         self._pipeline_agrs = False
+        if getattr(prepare_finalize, "pcp_peer_capacity", 0):
+            from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+                naive_dp_ep,
+            )
+
+            assert isinstance(
+                prepare_finalize, naive_dp_ep.MoEPrepareAndFinalizeNaiveDPEPModular
+            )
+            # The exchange indexes contiguous groups of 48 physical slots.
+            # Leave every other expert layout on its usual collective.
+            if not (
+                isinstance(fused_experts, HummingGroupedExperts)
+                and fused_experts.quant_config.pre_dispatch_mx
+                and fused_experts.moe_config.num_experts == 384
+                and fused_experts.moe_config.num_local_experts == 48
+                and fused_experts.moe_config.experts_per_token == 6
+                and fused_experts.moe_config.hidden_dim == 5120
+            ):
+                prepare_finalize.pcp_peer_capacity = 0
         if (
             getattr(prepare_finalize, "pcp_pipeline", False)
             and isinstance(fused_experts, HummingGroupedExperts)
