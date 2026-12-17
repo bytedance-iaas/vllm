@@ -23,40 +23,6 @@ def _has_slot(ids, row, sender, slots: tl.constexpr, k: tl.constexpr):
 
 
 @triton.jit
-def _push_mx(x, scales, ids, addresses, rank, rows, bank):
-    # One 2720-byte record per input row and participating expert rank.
-    # Multiple local experts share the same packed MXFP4 activation.
-    i = tl.program_id(0)
-    n = i // 8
-    dst = (rank + i % 8) % 8
-    if _has_slot(ids, n, dst, 48, 6):
-        row = rank * rows + n
-        addr = tl.load(addresses + dst) + bank + row * 2720
-        out = tl.multiple_of(addr.to(tl.pointer_type(tl.int32)), 16)
-        ix = tl.arange(0, 1024)
-        sc = tl.arange(0, 64)
-        v = tl.load(x + n * 640 + ix, ix < 640, 0)
-        s = tl.load(scales + n * 40 + sc, sc < 40, 0)
-        tl.store(out + ix, v, ix < 640)
-        tl.store(out + 640 + sc, s, sc < 40)
-
-
-@triton.jit
-def _unpack_mx(x, scales, ids, addresses, rank, bank):
-    # Never consume a stale record for a token without a local expert.
-    row = tl.program_id(0)
-    addr = tl.load(addresses + rank) + bank + row * 2720
-    src = tl.multiple_of(addr.to(tl.pointer_type(tl.int32)), 16)
-    ix = tl.arange(0, 1024)
-    sc = tl.arange(0, 64)
-    active = _has_slot(ids, row, rank, 48, 6)
-    v = tl.load(src + ix, (ix < 640) & active, 0)
-    s = tl.load(src + 640 + sc, (sc < 40) & active, 0)
-    tl.store(x + row * 640 + ix, v, ix < 640)
-    tl.store(scales + row * 40 + sc, s, sc < 40)
-
-
-@triton.jit
 def _send(
     values,
     ids,
@@ -150,50 +116,6 @@ class PeerCombine:
         )
         self.token = torch.zeros(1, dtype=torch.int32, device=device)
         self.offset = 0
-
-    def dispatch(
-        self,
-        x: torch.Tensor,
-        scales: torch.Tensor,
-        weights: torch.Tensor,
-        ids: torch.Tensor,
-        gather,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        m = x.shape[0]
-        assert 0 < m <= self.capacity
-        assert x.shape == (m, 2560) and x.dtype == torch.uint8
-        assert scales.shape == (m, 40) and scales.dtype == torch.int32
-        assert weights.shape == ids.shape == (m, 6)
-        assert ids.dtype in (torch.int32, torch.int64)
-        assert x.is_contiguous() and scales.is_contiguous()
-        ids = ids.contiguous()
-        # A full dispatch (8 * 2720 B) fits in one combine bank (7 * 5280 B).
-        # Keep all route metadata intact, including invalid padding IDs.
-        _push_mx[(8 * m,)](
-            x.view(torch.int32), scales, ids, self.pointers, self.rank, m, self.offset
-        )
-        id_words = ids.view(torch.int32)
-        meta = torch.cat((id_words, weights.contiguous().view(torch.int32)), dim=1)
-        routes = meta.new_empty((8 * m, meta.shape[1]))
-        # This collective is also the visibility fence for peer stores.
-        gather(routes, meta)
-        remote_ids, remote_weights = routes.split(
-            (id_words.shape[1], meta.shape[1] - id_words.shape[1]), dim=1
-        )
-        remote_ids = remote_ids.contiguous().view(ids.dtype)
-        remote_weights = remote_weights.contiguous().view(weights.dtype)
-        packed = x.new_empty((8 * m, 2560))
-        exponents = scales.new_empty((8 * m, 40))
-        _unpack_mx[(8 * m,)](
-            packed.view(torch.int32),
-            exponents,
-            remote_ids,
-            self.pointers,
-            self.rank,
-            self.offset,
-        )
-        self.offset = self.buffer_size(self.capacity) // 2 - self.offset
-        return packed, exponents, remote_weights, remote_ids
 
     def run(
         self, src: torch.Tensor, ids: torch.Tensor, out: torch.Tensor, fence
@@ -316,18 +238,6 @@ def reduce_replay(src: torch.Tensor, out: torch.Tensor, owner: int, comm) -> Non
     comm.reduce(out, src, root=owner)
     if comm.rank != owner:
         out.zero_()
-
-
-def dispatch_mxfp4(
-    x: torch.Tensor,
-    scales: torch.Tensor,
-    weights: torch.Tensor,
-    ids: torch.Tensor,
-    capacity: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    peer, comm = _get_peer(capacity, x.device)
-    logger.info_once("Using sparse PCP MXFP4 peer dispatch.")
-    return peer.dispatch(x, scales, weights, ids, comm.all_gather)
 
 
 def combine_routed(

@@ -146,9 +146,6 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         )
         self.pcp_peer_capacity = 0
         self._pcp_owner_moe = os.getenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE") == "1"
-        self._pcp_sparse_dispatch = (
-            os.getenv("VLLM_DSV41_PCP_AGRS_SPARSE_DISPATCH") == "1"
-        )
         if (
             self._pcp_overlap_finalize
             and not self.pcp_pipeline
@@ -323,22 +320,6 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             _, comm = _get_peer(self.pcp_peer_capacity, a1q.device)
             a1q, a1q_scale, topk_ids, topk_weights = broadcast_replay(
                 a1q, scales[0], topk_ids, topk_weights, owner, comm
-            )
-            return a1q, a1q_scale, None, topk_ids, topk_weights
-
-        if (
-            self._pcp_sparse_dispatch
-            and 256 <= a1q.shape[0] <= self.pcp_peer_capacity
-            and a1q.dtype == torch.uint8
-            and a1q.shape[1] == 2560
-            and scales is not None
-            and getattr(quant_config, "pre_dispatch_mx", False)
-            and local_token_lora_mapping is None
-        ):
-            from .pcp_peer_combine import dispatch_mxfp4
-
-            a1q, a1q_scale, topk_weights, topk_ids = dispatch_mxfp4(
-                a1q, scales[0], topk_weights, topk_ids, self.pcp_peer_capacity
             )
             return a1q, a1q_scale, None, topk_ids, topk_weights
 
