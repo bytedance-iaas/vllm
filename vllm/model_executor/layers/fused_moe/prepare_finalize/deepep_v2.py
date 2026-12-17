@@ -244,6 +244,10 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 num_max_tokens_per_rank = min(
                     self.buffer.chunk_capacity, num_max_tokens_per_rank
                 )
+                if self.buffer.stage_limits is not None and self.buffer.stage >= 0:
+                    num_max_tokens_per_rank = self.buffer.stage_limits[
+                        self.buffer.stage
+                    ]
                 if n > limit or tokens.size(0) > num_max_tokens_per_rank:
                     raise ValueError(
                         "DP8 Magic capacity exceeded or inconsistent DP metadata"

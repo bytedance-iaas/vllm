@@ -20,6 +20,7 @@ class PCIeDispatchHandle:
     num_source_tokens: int
     psum_num_recv_tokens_per_scaleup_rank: torch.Tensor
     num_recv_tokens_per_expert_list: list[int]
+    peer_packets: bool = False
 
 
 class DeepEPV2PCIeBuffer:
@@ -41,6 +42,14 @@ class DeepEPV2PCIeBuffer:
             os.getenv("DSV41_DP8_LSA") == "1"
             and os.getenv("DSV41_ENGINE_ROLE") == "prefill"
         )
+        self.combine_codecs = (5, 5)
+        if self.dp8_lsa and num_topk == 6:
+            mode = os.getenv("DSV41_COMBINE_CTAS", "base")
+            self.combine_codecs = {
+                "base": (5, 5),
+                "64": (8, 8),
+                "64,96": (8, 9),
+            }[mode]
         if self.dp8_lsa:
             if (
                 group.size() != 8
@@ -73,6 +82,14 @@ class DeepEPV2PCIeBuffer:
             (num_max_tokens_per_rank + 1) // 2 if split else num_max_tokens_per_rank
         )
         self.chunk_capacity = physical
+        self.stage = -1
+        self.stage_limits = (
+            (1280, 1792, 1024)
+            if split
+            and num_max_tokens_per_rank == 4096
+            and os.getenv("DSV41_TK300_PREFILL") == "1"
+            else None
+        )
         self.first_output: torch.Tensor | None = None
         self.overlap_callback: Callable[[], None] | None = None
         rank_slot_bytes = 128 + physical * aligned_row_bytes
@@ -192,7 +209,15 @@ class DeepEPV2PCIeBuffer:
         allocate_on_comm_stream: bool = False,
         output=None,
     ):
-        wire = 5 if self.dp8_lsa and self.num_topk == 6 else 0
+        wire = 0
+        if self.dp8_lsa and self.num_topk == 6:
+            if self.stage_limits is not None and self.stage < 0:
+                # A small request uses a single stream and the usual reduction.
+                wire = 16
+            elif self.stage_limits is not None:
+                wire = (13 if handle.peer_packets else 10) + self.stage
+            else:
+                wire = self.combine_codecs[int(self.runtime is self.side_runtime)]
         if output is None:
             output = x.new_empty((handle.num_source_tokens, self.hidden))
         assert (

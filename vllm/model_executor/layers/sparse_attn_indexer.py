@@ -974,8 +974,11 @@ def sparse_attn_indexer(
                         q_slice_cast, q_scale_slice, weights[row_start:row_end]
                     )
                     row_ends = cu_seqlen_ke - cu_seqlen_ks
+                    from vllm.model_executor.kernels import tk300_prefill
+
                     logits = as_fp32_logits(
-                        fp8_fp4_mqa_logits(
+                        tk300_prefill.index_logits(
+                            fp8_fp4_mqa_logits,
                             (q_slice_cast, q_scale_slice),
                             (k_quant_cast, k_scale_cast),
                             chunk_weights,

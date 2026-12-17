@@ -1180,6 +1180,27 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 and self.n_local_heads == self.padded_heads
                 else self.padded_heads
             )
+            # WQ-B owns this output. With 64 heads and no Q padding, keep the
+            # first 448 columns and rotate only the last 64 in place.
+            from vllm.model_executor.kernels import tk300_prefill
+
+            tail = (
+                tk300_prefill.ENABLED
+                and not self.use_pcp
+                and not self.accepts_unnormed_unroped_query
+                and self.n_local_heads == pad_to == 64
+                and tk300_prefill.can_rotate(
+                    q,
+                    kv,
+                    positions,
+                    cos_sin_cache,
+                    slot_mapping,
+                    swa_kv_cache_2d,
+                    swa_metadata.block_size,
+                )
+            )
+            if tail:
+                pad_to = 0
             q_padded = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
                 q,
                 kv,
@@ -1192,9 +1213,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 swa_metadata.block_size,
                 False,  # apply_q_norm: qr is normed before wq_b
                 self.kv_mxfp8,
-                not self.accepts_unnormed_unroped_query,  # apply_q_rope
+                not tail and not self.accepts_unnormed_unroped_query,  # apply_q_rope
                 self.accepts_unnormed_unroped_query,  # is_q_interleaved
             )
+            if tail:
+                tk300_prefill.rotate(q, positions, cos_sin_cache)
             return q if pad_to == 0 else q_padded
 
         assert not self.accepts_unnormed_unroped_query, (

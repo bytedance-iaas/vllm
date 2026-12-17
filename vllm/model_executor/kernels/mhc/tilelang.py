@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 
+from vllm.model_executor.kernels import tk300_prefill
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -384,7 +385,8 @@ def mhc_fused_post_pre_delayed_tilelang(
         )
     else:
         residual_cur = torch.empty_like(residual)
-        _MHC_POST_TILELANG_KERNEL(
+        tk300_prefill.post(
+            _MHC_POST_TILELANG_KERNEL,
             comb_res_mix,
             residual,
             post_layer_mix.view(num_tokens, hc_mult),
@@ -786,7 +788,8 @@ def mhc_post_tilelang(
     )
 
     out = torch.empty_like(residual)
-    _MHC_POST_TILELANG_KERNEL(
+    tk300_prefill.post(
+        _MHC_POST_TILELANG_KERNEL,
         comb_res_mix,
         residual,
         post_layer_mix.squeeze(-1),
@@ -928,7 +931,8 @@ def mhc_fused_post_pre_tilelang(
         )
     else:
         residual_cur = torch.empty_like(residual_flat)
-        _MHC_POST_TILELANG_KERNEL(
+        tk300_prefill.post(
+            _MHC_POST_TILELANG_KERNEL,
             comb_res_mix_flat,
             residual_flat,
             post_layer_mix_flat,

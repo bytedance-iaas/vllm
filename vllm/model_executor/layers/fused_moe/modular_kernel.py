@@ -107,6 +107,9 @@ class ExpertTokensMetadata:
     # local->global expert-id offset, set when globalization is deferred to the
     # experts' fused align kernel.
     rank_expert_offset: int | None = None
+    before_gather: Callable[[], None] | None = None
+    local_rows: tuple[int, int] | None = None
+    packed_peers: bool = False
 
     @staticmethod
     def make_from_list(

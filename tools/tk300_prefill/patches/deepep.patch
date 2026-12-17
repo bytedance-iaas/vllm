@@ -2,29 +2,41 @@ base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
 
 --- a/csrc/buffers/magic.hpp
 +++ b/csrc/buffers/magic.hpp
-@@ -108,9 +108,9 @@
-                                        bool async_with_compute_stream,
+@@ -52,4 +52,7 @@
+
+     void destroy() { runtime.destroy(); }
++    auto local_rows() const {
++        return pybind11::make_tuple(runtime.local_start(),runtime.local_size());
++    }
+
+     std::optional<EventHandle> dispatch(const torch::Tensor& x,
+@@ -109,7 +112,8 @@
                                         unsigned combine_num_sf_packs) {
          TORCH_CHECK(x.dim() == 2 && out.dim() == 2, "x and out must be 2D tensors");
 -        const bool is_quantized_combine = combine_num_sf_packs != 0;
 -        TORCH_CHECK(x.scalar_type() == (is_quantized_combine ? torch::kUInt8 : torch::kBFloat16),
 -                    "x must have dtype uint8 for quantized combine or bfloat16 otherwise");
-+        TORCH_CHECK((combine_num_sf_packs == 0 || combine_num_sf_packs == 5) && x.scalar_type()==torch::kBFloat16
++        TORCH_CHECK((combine_num_sf_packs == 0 || combine_num_sf_packs == 5 || combine_num_sf_packs == 16 ||
++                     (combine_num_sf_packs >= 7 && combine_num_sf_packs <= 15)) && x.scalar_type()==torch::kBFloat16
 +                    && x.size(1)==5120 && x.is_contiguous() && out.is_contiguous()
 +                    && out.size(1)==5120 && x.device()==out.device(), "Invalid DP8 combine geometry/codec");
          TORCH_CHECK(out.scalar_type() == torch::kBFloat16, "out must have dtype bfloat16");
          const auto recv_capacity = x.size(0);
-         const auto num_tokens = out.size(0);
+@@ -133,4 +137,5 @@
+     pybind11::class_<MagicBuffer>(m, "MagicBuffer")
+         .def(pybind11::init<unsigned, unsigned, int64_t, unsigned, size_t>(), pybind11::call_guard<pybind11::gil_scoped_release>())
++        .def("local_rows", &MagicBuffer::local_rows)
+         .def("destroy", &MagicBuffer::destroy, pybind11::call_guard<pybind11::gil_scoped_release>())
+         .def("dispatch", &MagicBuffer::dispatch, pybind11::call_guard<pybind11::gil_scoped_release>())
 --- a/csrc/kernels/magic/kernels.cuh
 +++ b/csrc/kernels/magic/kernels.cuh
-@@ -212,11 +212,84 @@
-     unsigned row_bytes;
+@@ -213,4 +213,5 @@
      unsigned max_tokens_per_rank;
 
 +    unsigned codec=0;
      __device__ __forceinline__ unsigned tma_row_bytes() const { return row_bytes; }
      __device__ __forceinline__ const uint4* x_row(unsigned peer, unsigned row_idx) const {
-         return reinterpret_cast<const uint4*>(x + static_cast<size_t>(recv_peer_row_start[peer] + row_idx) * row_bytes);
+@@ -218,4 +219,144 @@
      }
  };
 +
@@ -40,11 +52,45 @@ base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
 +        :"=r"(x):"f"(hi),"f"(lo));
 +    return x;
 +}
++namespace fastwire {
++__device__ __forceinline__ unsigned pair_half(float lo,float hi){
++    unsigned x;
++    asm("{ .reg .b8 t; .reg .b32 h; cvt.rn.f16x2.f32 h,%1,%2; cvt.rn.satfinite.e2m1x2.f16x2 t,h; cvt.u32.u8 %0,t; }" :"=r"(x):"f"(hi),"f"(lo));
++    return x;
++}
++__device__ __forceinline__ float inverse(float s){
++    float inv;
++    asm("rcp.approx.ftz.f32 %0, %1;":"=f"(inv):"f"(s));
++    return inv;
++}
++
++__device__ __forceinline__ unsigned mul2(unsigned x, unsigned s) {
++    unsigned y;
++    asm("mul.rn.bf16x2 %0,%1,%2;":"=r"(y):"r"(x),"r"(s));
++    return y;
++}
++// The BF16 bytes of positive E2M1 values are
++// 0000 3f00 3f80 3fc0 4000 4040 4080 40c0. Expand four nibbles per table operation.
++__device__ __forceinline__ uint2 quad(unsigned bits,unsigned scales){
++    unsigned mask=bits & 0x7777u;
++    unsigned sign=__byte_perm(bits<<4,bits,0x5140)&0x80808080u;
++    unsigned l=__byte_perm(0xc0800000u,0xc0804000u,mask);
++    unsigned h=__byte_perm(0x3f3f3f00u,0x40404040u,mask)|sign;
++    return make_uint2(mul2(__byte_perm(l,h,0x5140),scales),mul2(__byte_perm(l,h,0x7362),scales));
++}
++__device__ __forceinline__ uint4 expand(unsigned bits,unsigned scales){
++    auto a=quad(bits,scales),b=quad(bits>>16,scales);
++    return make_uint4(a.x,a.y,b.x,b.y);
++}
++}
++
++template<bool Fast>
 +__device__ __forceinline__ void fp4_send(const CombineOperationArgs& a,unsigned peer,
 +                                         unsigned first,unsigned count,uint4* dst) {
 +    const unsigned lane=threadIdx.x&31,warp=threadIdx.x/32;
 +    for(unsigned r=0;r<count;r++){
-+        auto* base=dst+r*(kWireBytes / 16);
++        auto* base=dst+r*(a.codec>=6?180:kWireBytes/16);
++        uint4 queued{};
 +        auto* in=a.x_row(peer,first+r);
 +        #pragma unroll 1
 +        for(unsigned b=warp;b<20;b+=2){
@@ -59,17 +105,51 @@ base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
 +            m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,1,4));
 +            m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,2,4));
 +            float s=__bfloat162float(__float2bfloat16_rn(fmaxf(m*(1.f/6.f),1.e-20f)));
++            const float inv = Fast ? fastwire::inverse(s) : 0.f;
 +            unsigned data=0,sw[4];
 +            #pragma unroll
 +            for(unsigned l=0;l<4;l++){
-+                data|=pack_e2m1(x[l*2]/s,x[l*2+1]/s)<<(8*l);
++                if constexpr (Fast) {
++                    data |= fastwire::pair_half(x[l*2]*inv,x[l*2+1]*inv) << (8*l);
++                } else {
++                    data |= pack_e2m1(x[l*2]/s,x[l*2+1]/s) << (8*l);
++                }
 +                sw[l]=(exchange(__float_as_uint(s),8*l)>>16)|exchange(__float_as_uint(s),8*l+4);
 +            }
 +            unsigned i=lane&7;
 +            uint4 out=make_uint4(exchange(data,i),exchange(data,i+8),exchange(data,i+16),exchange(data,i+24));
 +            if(lane<8)st_volatile_global(out,base+b*8+lane);
 +            const uint4 sf=make_uint4(sw[0],sw[1],sw[2],sw[3]);
-+            if (!lane) st_volatile_global(sf, base + 160 + b);
++            if(a.codec>=7){
++                if(lane==b/2)queued=sf;
++            }else if(!lane)st_volatile_global(sf,base+160+b);
++        }
++        if(a.codec>=7 && lane<10)st_volatile_global(queued,base+160+10*warp+lane);
++    }
++}
++// A warp reads all 32 packets from four groups, with a single read for each
++// scale vector. Keep the 16-byte sentinel protocol and staging order intact.
++__device__ __forceinline__ void compact_recv(uint4* src,uint4* dst,const uint64_t* done,uint64_t seq,bool gathered){
++    const unsigned lane=threadIdx.x&31,warp=threadIdx.x/32;
++    bool seen=false;
++    #pragma unroll 1
++    for(unsigned group=warp*4; group<20; group+=8){
++        uint4 v=recv_vector(src+group*8+lane,done,seq,seen);
++        uint4 sv{};
++        if(lane<4){
++            const unsigned b=group+lane;
++            const unsigned index=gathered ? (b%2)*10+b/2 : b;
++            sv=recv_vector(src+160+index,done,seq,seen);
++        }
++        const unsigned idx=lane>>3;
++        const unsigned sc[4]={exchange(sv.x,idx),exchange(sv.y,idx),exchange(sv.z,idx),exchange(sv.w,idx)};
++        const unsigned data[4]={v.x,v.y,v.z,v.w};
++        #pragma unroll
++        for(unsigned j=0;j<4;j++){
++            const unsigned short scale=sc[j]>>((lane&4)*4);
++            const unsigned scales=unsigned(scale)*0x10001u;
++            const uint4 result=fastwire::expand(data[j],scales);
++            dst[(group+idx)*32+(lane&7)+j*8]=result;
 +        }
 +    }
 +}
@@ -101,47 +181,137 @@ base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
 +}
 
  template <int kNumRanks>
- __device__ __forceinline__ void dispatch_prologue(const DispatchOperationArgs& args, unsigned* send_counts) {
-@@ -306,7 +379,8 @@
- template <int kNumRanks>
+@@ -307,5 +448,13 @@
  __device__ __forceinline__ void lsa_send_bulk(
      const CombineOperationArgs& args, unsigned peer, unsigned first_row, unsigned num_rows, uint4* dst) {
 -    st_volatile_vectors(args.x_row(peer, first_row), dst, num_rows * (args.row_bytes / sizeof(uint4)));
-+    if (args.codec == 5) fp4_send(args,peer,first_row,num_rows,dst);
++    if (args.codec >= 13 && args.codec <= 15) {
++        // The gather wrote each peer packet at the start of the ordinary
++        // BF16 output row. Only the first 180 vectors go over PCIe.
++        for (unsigned r=0; r<num_rows; r++)
++            st_volatile_vectors(args.x_row(peer,first_row+r),dst+180*r,180);
++    }
++    else if (args.codec >= 10) fp4_send<true>(args,peer,first_row,num_rows,dst);
++    else if (args.codec >= 5) fp4_send<false>(args,peer,first_row,num_rows,dst);
 +    else st_volatile_vectors(args.x_row(peer, first_row), dst, num_rows * (args.row_bytes / sizeof(uint4)));
  }
 
- template <int kNumRanks>
-@@ -335,7 +409,8 @@
-         return;
+@@ -321,4 +470,72 @@
+ }
+
++namespace tkfold {
++using Pair=__nv_bfloat162;
++constexpr unsigned full=640, peers=8, topk=6, packed=180;
++constexpr unsigned local=topk*packed, kinds=local+full, slot=1792;
++static_assert(kinds+2<=slot && slot<=peers*full);
++
++__device__ __forceinline__ void add(float* a,uint4 vec) {
++    #pragma unroll
++    for(unsigned i=0;i<4;i++){
++        auto v=__bfloat1622float2(reinterpret_cast<Pair*>(&vec)[i]);
++        a[2*i]+=v.x;
++        a[2*i+1]+=v.y;
++    }
++}
++__device__ __forceinline__ uint4 finish(const float* a) {
++    uint4 vec;
++    #pragma unroll
++    for(unsigned i=0;i<4;i++)
++        reinterpret_cast<Pair*>(&vec)[i]=__floats2bfloat162_rn(a[2*i],a[2*i+1]);
++    return vec;
++}
++
++template<int Parts,bool Shuffle,int Unroll>
++__global__ void compact(const uint4* __restrict__ src,const unsigned* __restrict__ counts,
++                        uint4* __restrict__ out) {
++    static_assert(Parts==1 || Parts==2 || Parts==4);
++    unsigned n=blockIdx.x,nr=counts[n];
++    src+=n*slot;
++    out+=n*full;
++    unsigned u=threadIdx.x%160, f=threadIdx.x/160;
++    unsigned group=u/8, lane=u&7;
++    unsigned s=160+(group&1)*10+(group>>1);
++    unsigned d=group*32+lane;
++    constexpr unsigned Steps=4/Parts;
++    float acc[Steps][8]={};
++    #pragma unroll Unroll
++    for(unsigned r=0;r<topk;r++) {
++        if (r>=nr)break;
++        if(reinterpret_cast<const unsigned*>(src+kinds)[r]){
++            #pragma unroll
++            for(unsigned j=0;j<Steps;j++)
++                add(acc[j],src[local+d+8*(f+j*Parts)]);
++        }else{
++            auto row=src+packed*r;
++            uint4 data=row[u],sf;
++            if constexpr(Shuffle){
++                uint4 x{};
++                if(!lane)x=row[s];
++                #pragma unroll
++                for(int k=0;k<4;k++)
++                   reinterpret_cast<unsigned*>(&sf)[k]=__shfl_sync(0xffffffff,reinterpret_cast<unsigned*>(&x)[k],0,8);
++            }else sf=row[s];
++            #pragma unroll
++            for(unsigned j=0;j<Steps;j++){
++                unsigned k=f+j*Parts;
++                unsigned b=reinterpret_cast<unsigned*>(&data)[k];
++                unsigned v=reinterpret_cast<unsigned*>(&sf)[k];
++                unsigned scale=((v>>((lane&4)*4))&65535u)*65537u;
++                add(acc[j],fastwire::expand(b,scale));
++            }
++        }
++    }
++    #pragma unroll
++    for(unsigned j=0;j<Steps;j++)
++        out[d+8*(f+j*Parts)]=finish(acc[j]);
++}
++}
++
+ __device__ __forceinline__ void combine_epilogue(const CombineOperationArgs& args,
+                                                  unsigned peer,
+@@ -329,4 +546,18 @@
+                                                  uint64_t seq_value) {
+     const unsigned staging_row_idx = combine_staging_row_idx(args.staging_row_indices, args.max_tokens_per_rank, peer, row_idx);
++    if(args.codec >= 10 && args.codec < 16){
++        // A six-way route has one slot per distinct destination and at most one
++        // local BF16 contribution. Do not change the slot order or wire format.
++        unsigned token=staging_row_idx/8, order=staging_row_idx%8;
++        auto* base=reinterpret_cast<uint4*>(args.staging)+token*tkfold::slot;
++        if(threadIdx.x==0)reinterpret_cast<unsigned*>(base+tkfold::kinds)[order]=!is_remote;
++        if(is_remote){
++            bool seen=false;
++            recv_vectors(src,base+order*tkfold::packed,tkfold::packed,completion_slot,seq_value,seen);
++        } else {
++            copy_vectors(args.x_row(peer,row_idx),base+tkfold::local,tkfold::full);
++        }
++        return;
++    }
+     auto* dst = reinterpret_cast<uint4*>(args.staging + static_cast<size_t>(staging_row_idx) * args.row_bytes);
+     const unsigned num_vectors = args.row_bytes / sizeof(uint4);
+@@ -336,5 +567,7 @@
      }
      bool completion_seen = false;
 -    recv_vectors(src, dst, num_vectors, completion_slot, seq_value, completion_seen);
-+    if (args.codec == 5) fp4_recv(src,dst,completion_slot,seq_value);
++    if (args.codec >= 7) compact_recv(src,dst,completion_slot,seq_value,true);
++    else if (args.codec == 5) fp4_recv(src,dst,completion_slot,seq_value);
 +    else recv_vectors(src, dst, num_vectors, completion_slot, seq_value, completion_seen);
  }
 
- struct GinSendBuffer {
-@@ -400,6 +475,8 @@
-     unsigned send_completed_tasks[kMaxWorldSize];
+@@ -401,4 +634,6 @@
      // High 32 bits count rows; low 32 bits count peers.
      unsigned long long recv_row_and_peer_counter;
 +    // A dispatch leader publishes exactly one allocation for each peer.
 +    unsigned long long ready[kMaxWorldSize];
  };
 
- template <int kNumRanks, typename OperationArgs>
-@@ -416,7 +493,7 @@
-     unsigned num_gin_send_ctas;
+@@ -417,5 +652,5 @@
  };
 
 -template <int kNumRanks, bool kUseGin, typename OperationArgs>
 +template <int kNumRanks, bool kUseGin, typename OperationArgs, unsigned kRx = 1>
  __global__ void magic_all_to_all_kernel(MagicAllToAllArgs<kNumRanks, OperationArgs> args) {
      constexpr bool kIsDispatch = std::is_same_v<OperationArgs, DispatchOperationArgs>;
-     extern __shared__ __align__(kHeaderBytes) uint8_t smem[];
-@@ -534,31 +611,50 @@
-         }
+@@ -535,23 +770,42 @@
      } else {
          __shared__ unsigned shared_num_recv_rows, shared_recv_row_start;
 -        const unsigned peer = blockIdx.x - num_send_ctas;
@@ -200,24 +370,21 @@ base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
 -            shared_recv_row_start = recv_row_start;
          }
          __syncthreads();
-         const unsigned num_recv_rows = shared_num_recv_rows;
+@@ -559,5 +813,5 @@
          const unsigned recv_row_start = shared_recv_row_start;
          const auto* completion_slot = static_cast<const uint64_t*>(args.comm_state.completion.base) + stage_slot_offset + peer;
 -        for (unsigned row_idx = 0; row_idx < num_recv_rows; ++row_idx) {
 +        for (unsigned row_idx = stripe; row_idx < num_recv_rows; row_idx += width) {
              auto* src = slot_row_ptr(args.lsa_peer_workspaces[rank], stage_slot_offset + peer, peer, row_idx);
              if constexpr (kIsDispatch)
-                 dispatch_epilogue<kNumRanks>(
 --- a/csrc/kernels/magic/runtime.cu
 +++ b/csrc/kernels/magic/runtime.cu
-@@ -1,3 +1,5 @@
+@@ -1,2 +1,4 @@
 +#include <mutex>
 +#include <memory>
  #include <algorithm>
  #include <utility>
- #include <vector>
-@@ -13,27 +15,44 @@
-
+@@ -14,18 +16,35 @@
  using namespace kernels;
 
 -static constexpr unsigned kMaxCombineRowBytes = 32 << 10;
@@ -266,17 +433,14 @@ base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
 +    unsigned last_topk=0;
      ncclComm_t host_comm = nullptr;
      int device = -1;
-     MagicCommState comm_state{};
-     MagicAllToAllState* all_to_all_state = nullptr;
+@@ -34,5 +53,5 @@
      void* lsa_peer_workspaces[kMaxWorldSize]{};
      uint64_t* lsa_peer_completion_ptrs[kMaxWorldSize]{};
 -    uint8_t* combine_staging = nullptr;
 +
      unsigned* send_counts = nullptr;
      unsigned* recv_counts = nullptr;
-     unsigned* recv_peer_row_start = nullptr;
-@@ -49,18 +68,19 @@
-     void destroy() {
+@@ -50,16 +69,17 @@
          const c10::cuda::CUDAGuard device_guard(device);
          CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
 -        magic_barrier_kernel<<<1, 1>>>(comm_state.dev_comm);
@@ -298,9 +462,7 @@ base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
 +        void* buffers[] = {token_row_counts, staging_row_indices, send_counts, all_to_all_state};
          for (void* buffer : buffers)
              CUDA_RUNTIME_CHECK(cudaFree(buffer));
-     }
-@@ -100,12 +120,18 @@
-         args.num_lsa_send_ctas = num_lsa_send_ctas;
+@@ -101,10 +121,52 @@
          args.num_gin_send_ctas = num_gin_send_ctas;
          void* kernel_args[] = {&args};
 -        const auto kernel = comm_state.dev_comm.lsaSize == kNumRanks ? magic_all_to_all_kernel<kNumRanks, false, OperationArgs>
@@ -310,22 +472,56 @@ base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
 -        const dim3 grid(num_lsa_send_ctas + num_gin_send_ctas + num_recv_ctas);
 -        CUDA_RUNTIME_CHECK(cudaLaunchCooperativeKernel(kernel, grid, dim3(kAllToAllThreads), kernel_args, smem_bytes, stream));
 +        constexpr bool dispatch = std::is_same_v<OperationArgs, DispatchOperationArgs>;
++        static const bool tuned = get_env<int>("DSV41_TK300_PREFILL", 0) == 1;
 +        unsigned rx = 4;
 +        if constexpr (dispatch) {
 +            if (!operation_args.topk_weights || operation_args.row.topk != 6) rx = 1;
-+        } else if (operation_args.codec == 5) {
-+            args.num_lsa_send_ctas = 32;
++            else if (tuned) {
++                // The first split has a fixed capacity even if a local rank is idle.
++                const bool leading = dispatch_recv_capacity == world_size * 1280;
++                args.num_lsa_send_ctas = leading ? 24 : 16;
++                rx = leading ? 8 : 4;
++            }
++        } else if (operation_args.codec == 16) {
++            args.num_lsa_send_ctas = 64;
++            args.slot.lsa_bulk_rows = 2;
++            rx = 8;
++        } else if (operation_args.codec >= 10) {
++            // Each send still uses the same compact E2M1 payload and scale layout.
++            struct Config { unsigned send, recv, bulk; };
++            constexpr Config phases[] = {{32, 6, 2}, {48, 8, 2}, {112, 16, 2}};
++            const auto& cfg = phases[(operation_args.codec-10)%3];
++            args.num_lsa_send_ctas = cfg.send;
++            args.slot.lsa_bulk_rows = cfg.bulk;
++            rx = cfg.recv;
++        } else {
++            static const unsigned width = get_env<int>("EP_MAGIC_COMBINE_RX", 4);
++            EP_HOST_ASSERT(width == 4 || width == 8);
++            rx = width;
++            if (operation_args.codec)
++                args.num_lsa_send_ctas = operation_args.codec == 9 ? 96 : (operation_args.codec == 8 ? 64 : 32);
 +        }
 +        const dim3 grid(args.num_lsa_send_ctas + num_recv_ctas * rx);
-+        const auto kernel = rx == 4 ? magic_all_to_all_kernel<kNumRanks, false, OperationArgs, 4>
-+                                    : magic_all_to_all_kernel<kNumRanks, false, OperationArgs, 1>;
-+        CUDA_RUNTIME_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 0));
-+        CUDA_RUNTIME_CHECK(cudaLaunchCooperativeKernel(kernel, grid, dim3(kAllToAllThreads), kernel_args, 0, stream));
++        auto launch = [&]<unsigned width>() {
++            const auto kernel = magic_all_to_all_kernel<kNumRanks, false, OperationArgs, width>;
++            CUDA_RUNTIME_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 0));
++            if (tuned) {
++                CUDA_RUNTIME_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
++                                                        cudaSharedmemCarveoutMaxShared));
++            }
++            CUDA_RUNTIME_CHECK(cudaLaunchCooperativeKernel(kernel, grid, dim3(kAllToAllThreads), kernel_args, 0, stream));
++        };
++        switch (rx) {
++            case 1: return launch.template operator()<1>();
++            case 4: return launch.template operator()<4>();
++            case 6: return launch.template operator()<6>();
++            case 8: return launch.template operator()<8>();
++            case 16: return launch.template operator()<16>();
++            default: EP_HOST_ASSERT(false);
++        }
      }
 
-     template <typename OperationArgs>
-@@ -114,15 +140,8 @@
-                     unsigned* recv_counts,
+@@ -115,13 +177,6 @@
                      const OperationArgs& operation_args,
                      cudaStream_t stream) {
 -        switch (world_size) {
@@ -341,9 +537,7 @@ base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
 +        return launch_all_to_all<8>(slot, send_counts, recv_counts, operation_args, stream);
      }
  };
-
-@@ -139,23 +158,24 @@
-     ctx.max_tokens_per_rank = max_tokens_per_rank;
+@@ -140,21 +195,22 @@
      ctx.rank_slot_bytes = rank_slot_bytes;
 
 +    ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
@@ -375,9 +569,7 @@ base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
 +    ctx.num_gin_send_ctas = 0;
      ctx.num_recv_ctas = world_size;
      ctx.lsa_bulk_rows = get_env<int>("EP_MAGIC_LSA_BULK_ROWS", 2);
-     EP_HOST_ASSERT(ctx.lsa_bulk_rows >= 1);
-@@ -173,11 +193,12 @@
-         NCCL_CHECK(ncclGetLsaDevicePointer(ctx.comm_state.recv_workspace.window, 0, peer % ctx.lsa_size, &ctx.lsa_peer_workspaces[peer]));
+@@ -174,9 +230,10 @@
          void* completion_ptr = nullptr;
          NCCL_CHECK(ncclGetLsaDevicePointer(ctx.comm_state.completion.window, 0, peer % ctx.lsa_size, &completion_ptr));
 +        EP_HOST_ASSERT(completion_ptr != nullptr && ctx.lsa_peer_workspaces[peer] != nullptr);
@@ -389,9 +581,7 @@ base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
 +    ctx.scratch=scratch_for(rank);
      CUDA_RUNTIME_CHECK(cudaMalloc(&ctx.send_counts, 3 * world_size * sizeof(unsigned)));
      ctx.recv_counts = ctx.send_counts + world_size;
-     ctx.recv_peer_row_start = ctx.recv_counts + world_size;
-@@ -211,6 +232,13 @@
-     EP_HOST_ASSERT(context != nullptr);
+@@ -212,4 +269,11 @@
      auto& ctx = *context;
      EP_HOST_ASSERT(!ctx.dispatch_pending);
 +    EP_HOST_ASSERT(args.num_tokens <= ctx.max_tokens_per_rank);
@@ -403,21 +593,36 @@ base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
 +                   (args.token_bytes == 10240 && args.scale_bytes == 0));
      EP_HOST_ASSERT(args.token_bytes % sizeof(uint4) == 0 && args.scale_bytes % sizeof(uint4) == 0);
      EP_HOST_ASSERT(reinterpret_cast<uintptr_t>(args.x) % sizeof(uint4) == 0);
-     EP_HOST_ASSERT(args.scale_bytes == 0 || reinterpret_cast<uintptr_t>(args.x_scale) % sizeof(uint4) == 0);
-@@ -235,6 +263,7 @@
-                                                row};
+@@ -218,4 +282,5 @@
+     const MagicSlotLayout slot = ctx.slot_layout(row.row_bytes(), true);
+
++    ctx.dispatch_recv_capacity = args.recv_capacity;
+     const DispatchOperationArgs operation_args{static_cast<const uint8_t*>(args.x),
+                                                static_cast<const uint8_t*>(args.x_scale),
+@@ -236,7 +301,16 @@
      ctx.all_to_all(slot, ctx.send_counts, ctx.recv_counts, operation_args, stream);
 
 +    ctx.last_topk=args.topk;
      ctx.dispatch_num_tokens = args.num_tokens;
-     ctx.dispatch_recv_capacity = args.recv_capacity;
+-    ctx.dispatch_recv_capacity = args.recv_capacity;
      ctx.dispatch_pending = true;
-@@ -246,34 +275,36 @@
++}
++
++uintptr_t Runtime::local_start() const {
++    if (!context || !context->dispatch_pending || context->last_topk!=6) return 0;
++    return reinterpret_cast<uintptr_t>(context->recv_peer_row_start+context->rank);
++}
++uintptr_t Runtime::local_size() const {
++    if (!context || !context->dispatch_pending || context->last_topk!=6) return 0;
++    return reinterpret_cast<uintptr_t>(context->recv_counts+context->rank);
+ }
+
+@@ -246,34 +320,43 @@
      EP_HOST_ASSERT(ctx.dispatch_pending);
      EP_HOST_ASSERT(args.num_tokens == ctx.dispatch_num_tokens && args.recv_capacity == ctx.dispatch_recv_capacity);
 -    EP_HOST_ASSERT(args.row_bytes <= kMaxCombineRowBytes);
 +    const unsigned codec=args.combine_num_sf_packs;
-+    EP_HOST_ASSERT((codec == 0 || codec == 5) && args.hidden_size==5120);
++    EP_HOST_ASSERT((codec == 0 || codec == 5 || codec == 16 || (codec >= 7 && codec <= 15)) && args.hidden_size==5120);
 +    EP_HOST_ASSERT(!codec || ctx.last_topk==6);
 +    std::lock_guard<std::mutex> guard(ctx.scratch->lock);
 +    CUDA_RUNTIME_CHECK(cudaStreamWaitEvent(stream,ctx.scratch->idle,0));
@@ -431,7 +636,7 @@ base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
 -    }
 -    const MagicSlotLayout slot = ctx.slot_layout(args.row_bytes);
 +    const unsigned quant_block_size = 0;
-+    const MagicSlotLayout slot = ctx.slot_layout(codec ? kWireBytes : args.row_bytes);
++    const MagicSlotLayout slot = ctx.slot_layout(codec >= 7 ? 2880 : (codec ? kWireBytes : args.row_bytes));
 
      const CombineOperationArgs operation_args{static_cast<const uint8_t*>(args.x),
                                                ctx.recv_peer_row_start,
@@ -446,17 +651,39 @@ base-commit: cd63ec7f79b27192675700b5ede4c30b8c41f783
 
      if (args.num_tokens) {
 -        const auto reduce_kernel = args.combine_num_sf_packs != 0 ? magic_combine_reduce_kernel<true> : magic_combine_reduce_kernel<false>;
-+        const auto reduce_kernel = magic_combine_reduce_kernel<false>;
-         reduce_kernel<<<args.num_tokens, kReduceThreads, 0, stream>>>(ctx.world_size,
-                                                                       args.row_bytes,
-                                                                       args.hidden_size,
-                                                                       quant_block_size,
+-        reduce_kernel<<<args.num_tokens, kReduceThreads, 0, stream>>>(ctx.world_size,
+-                                                                      args.row_bytes,
+-                                                                      args.hidden_size,
+-                                                                      quant_block_size,
 -                                                                      ctx.combine_staging,
-+                                                                      ctx.scratch->mem,
-                                                                       ctx.token_row_counts,
-                                                                       static_cast<__nv_bfloat16*>(args.out));
+-                                                                      ctx.token_row_counts,
+-                                                                      static_cast<__nv_bfloat16*>(args.out));
++        if (codec >= 10 && codec < 16) {
++            EP_HOST_ASSERT(ctx.world_size == 8 && ctx.lsa_size == 8 && ctx.last_topk == 6);
++            tkfold::compact<1,0,1><<<args.num_tokens, 160, 0, stream>>>(
++                reinterpret_cast<const uint4*>(ctx.scratch->mem), ctx.token_row_counts,
++                reinterpret_cast<uint4*>(args.out));
++        } else {
++            const auto reduce_kernel = magic_combine_reduce_kernel<false>;
++            reduce_kernel<<<args.num_tokens, kReduceThreads, 0, stream>>>(ctx.world_size,
++                                                                          args.row_bytes,
++                                                                          args.hidden_size,
++                                                                          quant_block_size,
++                                                                          ctx.scratch->mem,
++                                                                          ctx.token_row_counts,
++                                                                          static_cast<__nv_bfloat16*>(args.out));
++        }
          CUDA_RUNTIME_CHECK(cudaGetLastError());
      }
 +    CUDA_RUNTIME_CHECK(cudaEventRecord(ctx.scratch->idle,stream));
      ctx.dispatch_pending = false;
  }
+--- a/csrc/kernels/magic/runtime.hpp
++++ b/csrc/kernels/magic/runtime.hpp
+@@ -45,4 +45,6 @@
+
+     void destroy();
++    uintptr_t local_start() const;
++    uintptr_t local_size() const;
+     void dispatch(const DispatchArgs& args, cudaStream_t stream);
+     void combine(const CombineArgs& args, cudaStream_t stream);

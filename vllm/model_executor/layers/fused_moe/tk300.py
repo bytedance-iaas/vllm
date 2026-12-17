@@ -115,6 +115,22 @@ def should_split(prepare_finalize) -> bool:
     )
 
 
+def stage_sizes(rows: int, limits: tuple[int, ...] | None) -> list[int]:
+    if limits is None:
+        return [(rows + 1) // 2, rows // 2]
+    sizes = [max(1, rows * limit // 4096) for limit in limits]
+    # Distribute the floor remainder without exceeding any rank's capacity.
+    delta = rows - sum(sizes)
+    for i, limit in enumerate(limits):
+        if delta > 0 and sizes[i] < limit:
+            sizes[i] += 1
+            delta -= 1
+    while delta < 0:
+        sizes[sizes.index(max(sizes))] -= 1
+        delta += 1
+    return sizes
+
+
 def apply_split(
     impl,
     hidden,
@@ -133,21 +149,35 @@ def apply_split(
     original = hidden.size(0)
     if original > buf.num_max_tokens_per_rank:
         raise ValueError("DP8 Magic capacity exceeded")
-    if original < 2:
-        # Idle ranks still enter both collectives with no destinations.
-        pad = 2 - original
+    count = len(buf.stage_limits) if buf.stage_limits else 2
+    if original < count:
+        # Idle ranks still enter every collective with no destinations.
+        pad = count - original
         hidden = torch.cat((hidden, hidden.new_zeros((pad, hidden.size(1)))))
         ids = torch.cat((ids, ids.new_full((pad, ids.size(1)), -1)))
         weights = torch.cat((weights, weights.new_zeros((pad, weights.size(1)))))
-    mid = (hidden.size(0) + 1) // 2
-    left, right = slice(0, mid), slice(mid, None)
+    parts = []
+    start = 0
+    for size in stage_sizes(hidden.size(0), buf.stage_limits):
+        parts.append(slice(start, start + size))
+        start += size
     output = torch.empty_like(hidden, memory_format=torch.contiguous_format)
-    primary = buf.runtime
+    streams = (buf.runtime, buf.side_runtime)
 
-    def prepare(rows):
-        return impl._prepare(
+    def select(index):
+        buf.stage = index
+        buf.runtime = streams[index % 2]
+
+    def prepare(index):
+        select(index)
+        rows = parts[index]
+        batch = impl._prepare(
             hidden[rows], weights[rows], ids[rows], num_experts, expert_map, False
         )
+        meta = batch[2]
+        if meta is not None and buf.stage_limits and (True, True, True)[index]:
+            meta.local_rows = buf.runtime.local_rows()
+        return batch
 
     def experts(batch, alias=None):
         x, scale, meta, route_ids, route_weights = batch
@@ -168,52 +198,73 @@ def apply_split(
             output_alias=alias,
         )
 
+    receiver = None
+
+    def wait():
+        nonlocal receiver
+        if receiver is not None:
+            receiver()
+            receiver = None
+
+    def compute_previous():
+        # Reuse the reserved output only after its consumer on the peer
+        # communication stream has finished. Both GEMMs can run beforehand.
+        if receiver is not None:
+            if batch[2] is None:
+                wait()
+            else:
+                batch[2].before_gather = wait
+        result = experts(batch, reserved)
+        assert result.data_ptr() == reserved.data_ptr()
+        assert receiver is None
+
     try:
-        first = prepare(left)
-        handle = pf.handles[0]
-        buf.runtime = buf.side_runtime
-        # Keep the first result live until combine finishes. The second
-        # expert call immediately reuses the regular MoE workspace.
         if buf.first_output is None:
             buf.first_output = hidden.new_empty(
                 (buf.world_size * buf.chunk_capacity, hidden.size(1))
             )
-        reserved = buf.first_output[: first[0].size(0)]
+        batch = prepare(0)
+        handle = pf.handles[0]
+        for i in range(1, count):
+            reserved = buf.first_output[: batch[0].size(0)]
+            buf.overlap_callback = compute_previous
+            following = prepare(i)
+            next_handle = pf.handles[0]
+            assert buf.overlap_callback is None
+            select(i - 1)
+            pf.handles[0] = handle
+            if batch[2] is not None and batch[2].packed_peers:
+                handle.peer_packets = True
+            receiver = pf.finalize_async(
+                output[parts[i - 1]],
+                reserved,
+                batch[4],
+                batch[3],
+                False,
+                impl.fused_experts.finalize_weight_and_reduce_impl(),
+            )
+            batch, handle = following, next_handle
 
-        def compute_first():
-            result = experts(first, reserved)
-            assert result.data_ptr() == reserved.data_ptr()
-
-        buf.overlap_callback = compute_first
-        second = prepare(right)
-        second_handle = pf.handles[0]
-        assert buf.overlap_callback is None
-
-        buf.runtime = primary
+        select(count - 1)
         pf.handles[0] = handle
-        receive = pf.finalize_async(
-            output[left],
-            reserved,
-            first[4],
-            first[3],
-            False,
-            impl.fused_experts.finalize_weight_and_reduce_impl(),
-        )
-        buf.runtime = buf.side_runtime
-        pf.handles[0] = second_handle
-        result = experts(second)
-        receive()
+        # The final gather targets the regular workspace and can overlap send.
+        result = experts(batch)
+        wait()
+        if batch[2] is not None and batch[2].packed_peers:
+            handle.peer_packets = True
+        last = parts[-1]
         impl._finalize(
-            output[right],
+            output[last],
             result,
-            hidden[right],
-            second[4],
-            second[3],
+            hidden[last],
+            batch[4],
+            batch[3],
             False,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
         )
     finally:
-        buf.runtime = primary
+        buf.runtime = streams[0]
         buf.overlap_callback = None
+        buf.stage = -1
     return output[:original]
