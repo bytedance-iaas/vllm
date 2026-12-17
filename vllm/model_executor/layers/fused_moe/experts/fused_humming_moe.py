@@ -286,7 +286,11 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             num_tokens = ctx.dp_metadata.num_tokens_across_dp_cpu.sum().item()
             return num_tokens * self.moe_config.experts_per_token
 
-        return topk_ids.size(0) * topk_ids.size(1)
+        # A single-owner replay broadcast omits padding, not expert work.
+        # Keep the same GEMM tuning bucket as the padded PCP all-gather:
+        # changing the K tile can change the MXFP4 accumulation order.
+        rows = ctx.additional_kwargs.get("pcp_replay_gathered_rows", topk_ids.size(0))
+        return rows * topk_ids.size(1)
 
     def estimate_local_valid_shape_m(self, topk_ids: torch.Tensor):
         # estimate shape_m for kernel tuning

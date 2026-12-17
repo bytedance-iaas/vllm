@@ -929,7 +929,10 @@ class DeepseekV41ModelState(DefaultModelState):
                 is_padding=kept_batch.is_padding
                 if self.pcp_size > 1
                 else replay_is_padding,
-                additional_kwargs={"pcp_replay_owner": owner}
+                additional_kwargs={
+                    "pcp_replay_owner": owner,
+                    "pcp_replay_gathered_rows": self.pcp_size * num_padded,
+                }
                 if owner is not None
                 else None,
             ),
