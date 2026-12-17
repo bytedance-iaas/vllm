@@ -3,6 +3,7 @@
 """DeepseekV4 MLA Attention Layer"""
 
 import math
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from functools import cached_property
@@ -521,6 +522,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             self.packed_kv_cache_dtype,
         )
         self.kv_mxfp8 = _use_v41_mxfp8_kv_record(self.kv_cache_dtype)
+        self._pack_swa_before_gather = (
+            os.getenv("VLLM_DSV41_PCP_PACK_SWA") == "1"
+            and self.use_pcp
+            and self.kv_mxfp8
+            and vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            and not vllm_config.parallel_config.enable_dbo
+            and current_platform.is_device_capability(120)
+        )
         self.swa_bytes_per_token = 528 if self.kv_mxfp8 else 584
         # nvfp4_ds_mla keeps the MXFP8 sliding-window record and stores the
         # compressed cache as NVFP4 (256 B of e2m1 pairs + 32 e4m3 scales).
@@ -910,12 +919,21 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         indexer = self.indexer
         compressor = self.compressor
         aux_streams = self.aux_stream_list
+        # Shapes are padded identically on all PCP ranks. Never branch on
+        # the local number of valid rows when changing a collective.
+        pack_swa = (
+            self._pack_swa_before_gather
+            and kv.shape[0] >= 512
+            and isinstance(attn_metadata, dict)
+        )
 
         def project_query_and_cache_kv() -> torch.Tensor:
             q = self._wq_b_proj(qr, qr_scale).view(
                 -1, self.n_local_heads, self.head_dim
             )
-            return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
+            return self._fused_qnorm_rope_kv_insert(
+                q, kv, positions, attn_metadata, separate_swa=pack_swa
+            )
 
         index_q: torch.Tensor | None = None
         index_q_scale: torch.Tensor | None = None
@@ -926,7 +944,36 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             aux_streams[0] if aux_streams is not None and not self.use_pcp else None
         )
 
-        if compressor is not None:
+        if pack_swa:
+            from .nvidia.ops.pcp_swa import gather_swa_records
+
+            assert isinstance(attn_metadata, dict)
+            swa = cast(
+                "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
+            )
+            assert (
+                swa.cache_slot_mapping is not None and swa.cache_positions is not None
+            )
+            logger.info_once("Gathering prepacked V4.1 SWA records over PCP.")
+            # Overlap the sole SWA collective with Q. Join both streams
+            # before the compressor starts its own PCP collectives.
+            q, _ = maybe_execute_in_parallel(
+                project_query_and_cache_kv,
+                lambda: gather_swa_records(
+                    get_pcp_group(),
+                    kv,
+                    swa.cache_positions,
+                    swa.cache_slot_mapping,
+                    self.rotary_emb.cos_sin_cache,
+                    self.swa_cache_layer.kv_cache,
+                ),
+                self.ln_events[0],
+                self.ln_events[1],
+                aux_streams[0] if aux_streams else None,
+            )
+            if compressor is not None:
+                latent = compressor(kv_score, positions)
+        elif compressor is not None:
             # Q projection / KV insertion on the default stream overlaps the
             # compressor on aux stream 0 (sequential on ROCm).
             q, latent = maybe_execute_in_parallel(
@@ -1096,6 +1143,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         attn_metadata: (
             dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
         ),
+        *,
+        separate_swa: bool = False,
     ) -> torch.Tensor:
         """Ready ``q`` for the attention kernel and publish this step's KV.
 
@@ -1133,7 +1182,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         cos_sin_cache = self.rotary_emb.cos_sin_cache
         cache_dtype = swa_kv_cache.dtype
         slot_mapping = swa_metadata.slot_mapping
-        if self.use_pcp:
+        if separate_swa:
+            slot_mapping = slot_mapping[:0]
+        elif self.use_pcp:
             cache_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
             assert swa_metadata.cache_slot_mapping is not None
             assert swa_metadata.cache_positions is not None

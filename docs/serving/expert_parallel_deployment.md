@@ -175,6 +175,18 @@ buffer capacity retain the original ReduceScatter. Check memory headroom
 and generation quality before using this option.
 The two-part schedule can change floating-point reduction order.
 
+On the same eager PCP8 producer, `VLLM_DSV41_PCP_PACK_SWA=1` exchanges
+528-byte V4.1 sliding-window cache records instead of 1024-byte BF16 rows
+when there are at least 512 padded rows per rank. The producer runs the
+existing rotary embedding and cache quantization before the gather. The
+gather overlaps query projection and completes before compression.
+
+With explicit `dsv41_sm120_nvfp4_mla_backend=cake` and
+`VLLM_ENABLE_DSV41_SM120_SPARSE_MLA_TUNING=1`, the 110-SM profile can
+also use the CUDA 13.0 specialization for 128–2048 prefill rows. It
+uses the same FlashInfer split plan as the explicit Cake backend. Other
+plans and source versions retain the standard implementation.
+
 ### EPLB Parameters
 
 Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. The available keys and their descriptions are:

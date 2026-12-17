@@ -225,12 +225,22 @@ def try_tuned_cake_decode(
     workspace: torch.Tensor,
     sink: torch.Tensor,
     scale: float,
+    *,
+    prefill: bool = False,
 ) -> bool:
-    """Run the opt-in H64 plan on remapped, single-row cache views."""
+    """Run the opt-in H64 body on remapped, single-row cache views.
+
+    FlashInfer also selects this decode body for the explicit Cake prefill
+    backend. Retain its native split count and the caller's workspace bound.
+    """
     tokens = query.shape[0]
+    if prefill:
+        if not 128 <= tokens <= 2048:
+            return False
+    elif tokens not in (32, 40):
+        return False
     if (
-        tokens not in (32, 40)
-        or query.shape[1:] != (64, 512)
+        query.shape[1:] != (64, 512)
         or query.dtype != torch.bfloat16
         or not query.is_contiguous()
         or not output.is_contiguous()
@@ -247,8 +257,10 @@ def try_tuned_cake_decode(
     from flashinfer.mla._sparse_mla_sm120 import cake_dsv41_mixed as cake
     from flashinfer.mla._sparse_mla_sm120._prepared import _workspace_tensor_view
 
-    kernel = _load_kernel()
-    if kernel is None:
+    if (
+        prefill
+        and torch.cuda.get_device_properties(query.device).multi_processor_count != 110
+    ):
         return False
     call = cake._prepare_decode(
         query,
@@ -265,11 +277,16 @@ def try_tuned_cake_decode(
         compute_precision=cake.DEFAULT_COMPUTE_PRECISION,
     )
     plan = call.plan
-    if (plan.decode_body, plan.merge_body) != (_DECODE, _MERGE) or (
-        tokens,
-        plan.chunks_per_block,
-        plan.num_splits,
-    ) not in ((40, 10, 1), (32, 3, 4)):
+    if (plan.decode_body, plan.merge_body) != (_DECODE, _MERGE):
+        return False
+    layout = plan.chunks_per_block, plan.num_splits
+    if prefill:
+        if layout not in ((10, 1), (5, 2)):
+            return False
+    elif (tokens, *layout) not in ((40, 10, 1), (32, 3, 4)):
+        return False
+    kernel = _load_kernel()
+    if kernel is None:
         return False
 
     # Match Cake functional_run's 16-byte aligned, caller-owned split scratch.

@@ -117,10 +117,48 @@ def test_v41_sm120_cake_attention_reads_two_packed_caches():
 
 
 @pytest.mark.skipif(
+    not current_platform.is_device_capability(120), reason="SM120 PCP SWA"
+)
+@pytest.mark.parametrize("rows,page_size,padding", [(513, 64, 0), (2048, 128, 1152)])
+def test_v41_pcp_swa_records(dist_init, rows, page_size, padding):
+    from vllm.distributed import get_pcp_group
+    from vllm.models.deepseek_v41.nvidia.ops.pcp_swa import gather_swa_records
+
+    rng = torch.Generator(device="cuda").manual_seed(317)
+    pages = rows // page_size + 3
+    stride = page_size * 528 + padding
+    ref = torch.full((pages, stride), 63, device="cuda", dtype=torch.uint8)
+    actual = ref.clone()
+
+    def view(storage):
+        return storage.as_strided((pages, page_size, 528), (stride, 528, 1))
+
+    kv = torch.randn(rows, 514, device="cuda", dtype=torch.bfloat16, generator=rng)
+    cos = torch.rand(4096, 64, device="cuda", generator=rng)
+    positions = torch.randperm(4096, device="cuda", generator=rng)[:rows]
+    slots = torch.randperm(pages * page_size, device="cuda", generator=rng)[:rows]
+    slots[::7] = -1
+    torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+        kv[:, :512].contiguous(),
+        view(ref),
+        slots,
+        positions,
+        cos,
+        page_size,
+        None,
+        True,
+    )
+    gather_swa_records(
+        get_pcp_group(), kv[:, :512], positions, slots, cos, view(actual)
+    )
+    assert torch.equal(ref, actual)
+
+
+@pytest.mark.skipif(
     not current_platform.is_device_capability(120) or torch.version.cuda != "13.0",
     reason="SM120 Cake CUDA 13.0 specialization",
 )
-@pytest.mark.parametrize("tokens", [32, 40])
+@pytest.mark.parametrize("tokens", [32, 40, 128, 257, 2048])
 def test_v41_cake_word_decode_matches_flashinfer(tokens, monkeypatch):
     """Check both split and direct paths with independent adjacent FP4 scales."""
     from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
@@ -130,6 +168,9 @@ def test_v41_cake_word_decode_matches_flashinfer(tokens, monkeypatch):
         try_tuned_cake_decode,
     )
 
+    prefill = tokens >= 128
+    if prefill and torch.cuda.get_device_properties(0).multi_processor_count != 110:
+        pytest.skip("The prefill specialization requires the 110 SM dispatch table.")
     rng = torch.Generator(device="cuda").manual_seed(42)
     query = torch.randn(
         tokens, 64, 512, device="cuda", dtype=torch.bfloat16, generator=rng
@@ -150,19 +191,26 @@ def test_v41_cake_word_decode_matches_flashinfer(tokens, monkeypatch):
         extra,
         ids[:, :128].contiguous(),
         ids,
-        lengths,
-        lengths * 13,
+        lengths.clamp_max(128),
+        (lengths * 13).clamp_max(512),
         output,
         torch.empty(128 * 1024 * 1024, device="cuda", dtype=torch.uint8),
         torch.zeros(64, device="cuda"),
         512**-0.5,
     )
-    monkeypatch.setenv("VLLM_ENABLE_DSV41_SM120_SPARSE_MLA_TUNING", "1")
-    _run_nvfp4_cake_attention(*args)
+    flag = "VLLM_ENABLE_DSV41_SM120_SPARSE_MLA_TUNING"
+    monkeypatch.setenv(flag, "0")
+    _run_nvfp4_cake_attention(*args, expand_prefill_chunks=prefill)
     expected = output.clone()
     output.fill_(float("nan"))
-    assert try_tuned_cake_decode(*args)
+    monkeypatch.setenv(flag, "1")
+    assert try_tuned_cake_decode(*args, prefill=prefill)
     torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    if prefill:
+        output.fill_(float("nan"))
+        _run_nvfp4_cake_attention(*args, expand_prefill_chunks=True)
+        torch.testing.assert_close(output, expected, atol=0, rtol=0)
+        return
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         _run_nvfp4_cake_attention(*args, is_decode=True)

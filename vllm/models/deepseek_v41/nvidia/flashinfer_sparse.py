@@ -138,7 +138,8 @@ def _cake_prefill_chunk_rows(
     props = torch.cuda.get_device_properties(device)
     # The pinned Cake plan was enumerated at every tail width through 2048.
     if (props.major, props.minor) == (12, 0) and props.multi_processor_count in (
-        110, 188
+        110,
+        188,
     ):
         return 2048
     return 128
@@ -187,7 +188,9 @@ def _run_nvfp4_cake_attention(
     logger.info_once("Using FlashInfer V4.1 mixed FP4 attention with Cake.")
     swa_view = _as_single_row_pages(swa, swa_span)
     extra_view = _as_single_row_pages(extra, extra_span)
-    if is_decode and envs.VLLM_ENABLE_DSV41_SM120_SPARSE_MLA_TUNING:
+    if (is_decode or expand_prefill_chunks) and (
+        envs.VLLM_ENABLE_DSV41_SM120_SPARSE_MLA_TUNING
+    ):
         from vllm.models.deepseek_v41.nvidia.ops.sm120_cake import (
             try_tuned_cake_decode,
         )
@@ -204,7 +207,10 @@ def _run_nvfp4_cake_attention(
             workspace,
             sink,
             scale,
+            prefill=not is_decode,
         ):
+            if not is_decode:
+                logger.info_once("Using tuned SM120 Cake for V4.1 prefill.")
             return
     chunk_rows = 128
     if expand_prefill_chunks:
@@ -897,7 +903,9 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             raise ValueError("Explicit SM120 mixed MLA requires nvfp4_ds_mla")
         self.expand_cake_prefill_chunks = sparse_backend == "cake"
         self.use_nvfp4_cake = self.expand_cake_prefill_chunks or (
-            is_nvfp4 and sparse_backend == "auto" and (
+            is_nvfp4
+            and sparse_backend == "auto"
+            and (
                 transfer is None
                 or transfer.is_kv_consumer
                 or not transfer.is_kv_producer
