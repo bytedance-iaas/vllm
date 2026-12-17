@@ -1,0 +1,103 @@
+--- a/serve.py
++++ b/serve.py
+@@ -59,6 +59,9 @@
+             allocated == ["all"] or gpu_uuid in allocated or index in allocated
+         ):
+             gpus.append((int(index), gpu_uuid))
++    expected = os.environ["PILOT_GPU_UUIDS"].split(",")
++    if [uuid for index,uuid in sorted(gpus)] != expected:
++        raise RuntimeError("Selected GPU identities differ from the isolated allocation")
+     if len(gpus) != count:
+         raise RuntimeError(f"Expected {count} allocated SM120 GPUs; found {len(gpus)}")
+     return ",".join(gpu_uuid for _, gpu_uuid in sorted(gpus))
+@@ -172,7 +175,7 @@
+     args = executable + [
+         "serve", model["path"],
+         "--served-model-name", model["servedName"],
+-        "--host", host,
++        "--host", "127.0.0.1" if dp8 else host,
+         "--port", str(settings["port"]),
+         "--tensor-parallel-size", str(settings["tensorParallelSize"] if prefill else 1),
+         "--distributed-executor-backend", "mp",
+@@ -184,6 +187,7 @@
+             {"cpu_offload": True, "dp_shared_memory": True} if dp8 else {"cpu_offload": True}
+         ),
+         "--kv-cache-dtype", "fp8_ds_mla",
++        "--attention-config", json.dumps({"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":False}),
+         "--block-size", "128",
+         "--enable-hybrid-kv-cache-manager",
+         "--enable-chunked-prefill",
+@@ -193,7 +197,7 @@
+         "--enable-prefix-caching",
+         "--enable-prompt-tokens-details",
+         "--swa-bounded-replay",
+-        "--moe-backend", "humming",
++        "--moe-backend", "deep_gemm" if dp8 else "humming",
+         "--speculative-config", json.dumps(config["speculativeConfig"]),
+         "--kv-transfer-config", json.dumps(transfer),
+         "--reasoning-parser", "deepseek_v41",
+@@ -206,7 +210,11 @@
+
+     if prefill:
+         args.append("--no-async-scheduling")
++        if dp8 and settings.get("eplbConfig") is not None:
++            args.extend(["--enable-eplb", "--eplb-config", json.dumps(settings["eplbConfig"])])
+         graph_config = prefill_graph_config(settings)
++        if dp8 and graph_config is not None:
++            raise ValueError("DP8 LSA prefill requires eager execution")
+         if graph_config is None:
+             args.append("--enforce-eager")
+         else:
+@@ -224,7 +232,7 @@
+         if pcp8 or dp8:
+             args.extend([
+                 "--enable-expert-parallel",
+-                "--all2all-backend", "allgather_reducescatter",
++                "--all2all-backend", "deepep_v2" if dp8 else "allgather_reducescatter",
+                 "--gpu-memory-utilization", str(settings["gpuMemoryUtilization"]),
+                 "--kernel-config", json.dumps({"enable_jit_warmup": True}),
+                 "--prefix-caching-hash-algo", "sha256",
+@@ -264,6 +272,8 @@
+     role = os.environ["DSV41_ENGINE_ROLE"]
+     if role not in {"prefill", "decode-head", "decode-worker"}:
+         raise RuntimeError(f"Unknown engine role: {role}")
++    if role != "prefill" or config["prefill"]["runtime"] != "servingkit-dp8" or os.environ.get("DSV41_DP8_LSA") != "1":
++        raise RuntimeError("Expected DP8 LSA prefill")
+     host = os.environ["VLLM_HOST_IP"]
+     prefill = role == "prefill"
+     settings = config["prefill" if prefill else "decode"]
+@@ -310,7 +320,12 @@
+         }), flush=True)
+     if prefill and settings.get("runtime") in {"servingkit-pcp8", "servingkit-dp8"}:
+         env.update({
+-            "VLLM_HUMMING_MXFP8_EP_PREQUANTIZE": "1",
++            "VLLM_DEEPEP_V2_USE_PCIE": "1",
++            "VLLM_DEEPEP_V2_ALLOW_HYBRID_MODE": "0",
++            "VLLM_DEEPEP_V2_PREFER_OVERLAP": "0",
++            "VLLM_DEEPEP_V2_ALLOW_MULTIPLE_REDUCTION": "0",
++            "EP_DISABLE_GIN": "1",
++            "EP_AVOID_RECORD_STREAM": "1",
+             "VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD": "256",
+         })
+         for name in ("DSV41_PCP_SKIP_INTERMEDIATE_SAMPLER", "DSV41_PCP_SKIP_INTERMEDIATE_RESTORE",
+@@ -329,5 +344,5 @@
+     if prefill and settings.get("numaPolicy", "none") == "gpu-local":
+         args = bind_prefill_command(args, gpu_numa_nodes(gpu_uuids), engine_id,
+-                                    host, settings["port"], settings["gpuCount"])
++                                    "127.0.0.1", settings["port"], settings["gpuCount"])
+     print(f"Starting {role} on {len(gpu_uuids.split(','))} GPUs", flush=True)
+     os.execvpe(args[0], args, env)
+--- a/config.json
++++ b/config.json
+@@ -84,4 +84,9 @@
+     "gpuCount": 8,
+-    "gpuMemoryUtilization": "0.90",
+-    "maxNumBatchedTokens": 2048,
++    "eplbConfig": {
++      "num_redundant_experts": 8,
++      "window_size": 100,
++      "step_interval": 400
++    },
++    "gpuMemoryUtilization": "0.88",
++    "maxNumBatchedTokens": 4096,
+     "maxNumSeqs": 128,

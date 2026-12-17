@@ -107,6 +107,9 @@ class ExpertTokensMetadata:
     # local->global expert-id offset, set when globalization is deferred to the
     # experts' fused align kernel.
     rank_expert_offset: int | None = None
+    before_gather: Callable[[], None] | None = None
+    local_rows: tuple[int, int] | None = None
+    packed_peers: bool = False
 
     @staticmethod
     def make_from_list(
@@ -1542,6 +1545,35 @@ class FusedMoEKernelModularImpl:
             a fused consumer.
 
         """
+        if (
+            getattr(self.prepare_finalize, "_dp8_magic_eager", False)
+            and topk_ids.shape[1] == 6
+            and not dbo_enabled()
+        ):
+            from vllm.model_executor.layers.fused_moe.tk300 import (
+                apply_split,
+                should_split,
+            )
+
+            if should_split(self.prepare_finalize):
+                assert (
+                    not apply_router_weight_on_input
+                    and getattr(self.fused_experts, "_lora_context", None) is None
+                )
+                return apply_split(
+                    self,
+                    hidden_states,
+                    w1,
+                    w2,
+                    topk_ids,
+                    topk_weights,
+                    activation,
+                    w1.size(0) if global_num_experts == -1 else global_num_experts,
+                    expert_map,
+                    shared_experts,
+                    shared_experts_input,
+                )
+
         output = hidden_states.new_empty(
             (
                 *hidden_states.shape[:-1],

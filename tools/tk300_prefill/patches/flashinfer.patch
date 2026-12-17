@@ -1,0 +1,265 @@
+base-commit: beabf5004585b03da60e927bbb803acbaa62fe36
+
+--- a/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/xv_rope_mma.cuh
++++ b/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/xv_rope_mma.cuh
+@@ -125,7 +125,7 @@
+   // a later math-wide reduction barrier before W quantization starts.
+ }
+
+-template <ModelType MT, int PAGE_BLOCK_SIZE, int N_HG>
++template <ModelType MT, int PAGE_BLOCK_SIZE, int N_HG, int W_LD = BI>
+ __device__ __forceinline__ void xv_rope_mma_mg(float acc_rope[N_HG][4], const float w_grp[N_HG][4],
+                                                const int32_t* __restrict__ tile_indices,
+                                                int valid_len, const uint8_t* __restrict__ KV_cache,
+@@ -142,15 +142,15 @@
+   const int gid = lane >> 2;
+   const int tid = lane & 3;
+   const int qk_nb = mwarp * ENTRIES_PER_WARP;
+-  constexpr int GROUP_STRIDE = HPB * BI;
++  constexpr int GROUP_STRIDE = HPB * W_LD;
+
+ #pragma unroll
+   for (int g = 0; g < N_HG; g++) {
+     bf16* group_weight = weight_smem + g * GROUP_STRIDE;
+-    group_weight[gid * BI + qk_nb + tid * 2] = __float2bfloat16(w_grp[g][0]);
+-    group_weight[gid * BI + qk_nb + tid * 2 + 1] = __float2bfloat16(w_grp[g][1]);
+-    group_weight[(gid + 8) * BI + qk_nb + tid * 2] = __float2bfloat16(w_grp[g][2]);
+-    group_weight[(gid + 8) * BI + qk_nb + tid * 2 + 1] = __float2bfloat16(w_grp[g][3]);
++    group_weight[gid * W_LD + qk_nb + tid * 2] = __float2bfloat16(w_grp[g][0]);
++    group_weight[gid * W_LD + qk_nb + tid * 2 + 1] = __float2bfloat16(w_grp[g][1]);
++    group_weight[(gid + 8) * W_LD + qk_nb + tid * 2] = __float2bfloat16(w_grp[g][2]);
++    group_weight[(gid + 8) * W_LD + qk_nb + tid * 2 + 1] = __float2bfloat16(w_grp[g][3]);
+   }
+   bar_sync_t<2, MATH_THREADS>();
+
+@@ -198,7 +198,7 @@
+ #pragma unroll
+     for (int g = 0; g < N_HG; g++) {
+       uint32_t a0, a1, a2, a3;
+-      ldmatrix_load_A_bf16(a0, a1, a2, a3, weight_smem + g * GROUP_STRIDE + k_base, BI, lane);
++      ldmatrix_load_A_bf16(a0, a1, a2, a3, weight_smem + g * GROUP_STRIDE + k_base, W_LD, lane);
+       MmaBf16Result r = mma_bf16_m16n8k16(a0, a1, a2, a3, b0, b1, acc_rope[g][0], acc_rope[g][1],
+                                           acc_rope[g][2], acc_rope[g][3]);
+       acc_rope[g][0] = r.d0;
+--- a/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_mg.cuh
++++ b/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_mg.cuh
+@@ -716,7 +716,14 @@
+         const int valid_len = (DUAL_CACHE && !is_main)
+                                   ? min(BI, topk_len_extra - (ti - main_ni) * BI)
+                                   : min(BI, topk_len - ti * BI);
+-        xv_rope_mma_mg<MT, PAGE_MAIN, MG_N_HG>(
++        // Skew BF16 weights by four banks on the validated dual-cache path.
++        constexpr bool skew = DUAL_CACHE && MT == ModelType::DSV4 &&
++                              QkMode == QkComputeMode::BF16 && NUM_HEADS == 64 &&
++                              MG_N_HG == 2 && BI == 64 && PAGE_MAIN == 0 && PAGE_EXTRA == 0;
++        constexpr int rope_ld = skew ? BI + 8 : BI;
++        static_assert(MG_N_HG * HPB * rope_ld * sizeof(bf16) <=
++                      SmemLayoutMG<MT, QkMode>::SMEM_W_FP8_MG);
++        xv_rope_mma_mg<MT, PAGE_MAIN, MG_N_HG, rope_ld>(
+             acc_rope, p, ib, valid_len, kv_global, mwarp, lane, kv_stride_bytes_now,
+             reinterpret_cast<bf16*>(sm.w_fp8()), addresses + (ti & 1) * BI);
+       }
+--- /dev/null
++++ b/flashinfer/_tk300.py
+@@ -0,0 +1,170 @@
++"""Fixed SM120 prefill geometry. Other plans use FlashInfer's normal execution."""
++
++import ctypes
++import os
++from functools import lru_cache
++
++import torch
++
++ENABLED = (
++    os.getenv("DSV41_TK300_PREFILL") == "1"
++    and os.getenv("DSV41_DP8_LSA") == "1"
++    and os.getenv("DSV41_ENGINE_ROLE") == "prefill"
++)
++
++
++@lru_cache
++def _launcher():
++    directory = os.getenv("DSV41_TK300_LIB_DIR", "/opt/prefill-lsa")
++    op = ctypes.CDLL(os.path.join(directory, "mla.so")).run
++    op.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_float] * 2 + [ctypes.c_int] * 8
++    op.restype = ctypes.c_int
++    return op
++
++
++def _page(cache):
++    if cache.ndim == 2 and cache.size(1) % 584 == 0:
++        return cache.size(1) // 584
++    if cache.ndim == 3 and cache.size(2) == 584:
++        return cache.size(1)
++    if cache.ndim == 4 and cache.size(-1) == 584 and 1 in cache.shape[1:3]:
++        return max(cache.shape[1:3])
++    return 0
++
++
++def execute(
++    plan,
++    q,
++    cache,
++    indices,
++    out,
++    scale,
++    lengths,
++    sink,
++    extra,
++    secondary,
++    extra_lengths,
++    lse,
++    lse_scale,
++):
++    n = q.shape[0]
++    if not (
++        ENABLED
++        and 256 <= n <= 4096
++        and q.shape == (n, 64, 512)
++        and q.is_cuda
++        and torch.cuda.get_device_capability(q.device) == (12, 0)
++        and torch.cuda.current_device() == q.device.index
++        and not torch.cuda.is_current_stream_capturing()
++        and all(t is not None for t in (extra, secondary, lse, extra_lengths, lengths))
++    ):
++        return False
++    facts = plan.inspect()
++    if not (
++        facts["implementation"] == "mg"
++        and facts["numeric_route"] == "hybrid"
++        and facts["variant"] == 3
++    ):
++        return False
++    p1, p2 = _page(cache), _page(extra)
++    operands = (
++        q,
++        cache,
++        indices,
++        extra,
++        secondary,
++        out,
++        lse,
++        sink,
++        lengths,
++        extra_lengths,
++    )
++    if not (
++        q.is_contiguous()
++        and out.shape == q.shape
++        and q.dtype == out.dtype == torch.bfloat16
++        and out.is_contiguous()
++        and cache.dtype == extra.dtype == torch.uint8
++        and p1 > 0
++        and p2 > 0
++        and cache.stride(0) >= p1 * 584
++        and extra.stride(0) >= p2 * 584
++        and cache.stride(-1) == extra.stride(-1) == 1
++        and indices.shape == (n, 128)
++        and secondary.shape == (n, 512)
++        and all(
++            x.dtype == torch.int32 and x.is_contiguous()
++            for x in (indices, secondary, lengths, extra_lengths)
++        )
++        and lengths.numel() == extra_lengths.numel() == n
++        and (
++            sink is None
++            or (
++                sink.dtype == torch.float32
++                and sink.is_contiguous()
++                and sink.numel() >= 64
++            )
++        )
++        and lse.dtype == torch.float32
++        and lse.ndim == 2
++        and lse.size(0) >= n
++        and lse.size(1) == 64
++        and lse.stride(0) >= 64
++        and lse.stride(1) == 1
++        and all(x is None or x.device == q.device for x in operands)
++    ):
++        return False
++    pointers = [None if t is None else t.data_ptr() for t in operands]
++    rc = _launcher()(
++        torch.cuda.current_stream().cuda_stream,
++        *pointers,
++        float(scale),
++        float(lse_scale),
++        n,
++        cache.stride(0),
++        extra.stride(0),
++        lse.stride(0),
++        128,
++        512,
++        p1,
++        p2,
++    )
++    if rc:
++        raise RuntimeError(f"SM120 sparse MLA CUDA launch error {rc}")
++    return True
++
++
++def tactic(module, a, b, sa, sb, out, original):
++    plans = {
++        (4096, 1280, 32768): (4, 5),
++        (4096, 1280, 4096): (-1, 5),
++        (4096, 5120, 4608): (4, 5),
++    }
++    if not (ENABLED and a.ndim == b.ndim == 2 and a.is_cuda):
++        return original
++    m, k = a.shape
++    n = b.size(1)
++    select = plans.get((m, k, n))
++    if not (
++        select
++        and select[0] == original
++        and b.size(0) == k
++        and a.dtype == b.dtype == torch.float8_e4m3fn
++        and a.is_contiguous()
++        and b.T.is_contiguous()
++        and out.dtype == torch.bfloat16
++        and out.shape == (m, n)
++        and out.is_contiguous()
++        and sa.ndim == sb.ndim == 1
++        and sa.numel() == (m + 127) // 128 * 128 * k // 32
++        and sb.numel() == n * k // 32
++        and all(
++            t.is_contiguous() and t.device == a.device and t.data_ptr() % 16 == 0
++            for t in (a, b.T, sa, sb, out)
++        )
++        and not torch.cuda.is_current_stream_capturing()
++        and torch.cuda.get_device_capability(a.device) == (12, 0)
++        and module.mxfp8_gemm_tactic_num() == 6
++    ):
++        return original
++    return select[1]
+--- a/flashinfer/mla/_sparse_mla_sm120/_prepared.py
++++ b/flashinfer/mla/_sparse_mla_sm120/_prepared.py
+@@ -220,6 +220,13 @@
+         lse=None,
+         lse_scale=1.0,
+     ):
++        from flashinfer import _tk300
++
++        if _tk300.ENABLED and _tk300.execute(
++            self.plan, q, cache, indices, output, scale, lengths, sink, extra,
++            extra_indices, extra_lengths, self.lse if lse is None else lse, lse_scale,
++        ):
++            return
+         self.execute_fn(
+             self.plan,
+             q,
+--- a/flashinfer/gemm/gemm_base.py
++++ b/flashinfer/gemm/gemm_base.py
+@@ -6095,6 +6095,12 @@
+                     if not b_descale_processed.is_contiguous():
+                         b_descale_processed = b_descale_processed.contiguous()
+
++                from flashinfer import _tk300
++
++                if _tk300.ENABLED:
++                    tactic = _tk300.tactic(
++                        module, a, b, a_descale, b_descale_processed, out, tactic
++                    )
+                 module.mxfp8_gemm(
+                     a,
+                     b.T,

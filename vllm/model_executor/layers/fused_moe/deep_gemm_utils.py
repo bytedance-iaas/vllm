@@ -474,6 +474,7 @@ def deepgemm_moe_permute(
     aq_out: torch.Tensor | None = None,
     block_size: int | None = None,
     use_psum_layout: bool = False,
+    live_ends_out: list | None = None,
 ):
     assert aq.ndim == 2
     assert topk_ids.dtype.is_signed, "The kernel uses -1 to represent invalid topk_ids"
@@ -556,6 +557,10 @@ def deepgemm_moe_permute(
         use_psum_layout=use_psum_layout,
     )
 
+    if live_ends_out is not None:
+        # scatter_2 advances the aligned start of each expert by one for
+        # every live assignment. This tensor is now the exclusive end.
+        live_ends_out.append(expert_start_loc)
     return aq_out, aq_scale_out, grouped_layout, inv_perm, align_used
 
 

@@ -1,0 +1,271 @@
+--- a/grouped.cuh
++++ b/grouped.cuh
+@@ -1,3 +1,23 @@
+ #pragma once
++#include <cuda_bf16.h>
++namespace experts_act {
++using Pair=__nv_bfloat162;
++__device__ __forceinline__ float silu(float f) {
++    float out;
++    asm("{.reg .f32 r; mul.f32 r,%1,0fBFB8AA3B; ex2.approx.f32 r,r; add.f32 r,r,0f3f800000; div.full.f32 %0,%1,r; }"
++         :"=f"(out):"f"(f));
++    return out;
++}
++template<bool ViaHalf> __device__ __forceinline__ unsigned pack(float x,float y){
++    unsigned p;
++    if constexpr(ViaHalf)
++        asm("{.reg .b8 v; .reg .b32 z; cvt.rn.f16x2.f32 z,%2,%1; cvt.rn.satfinite.e2m1x2.f16x2 v,z; cvt.u32.u8 %0,v;}"
++            :"=r"(p):"f"(x),"f"(y));
++    else
++        asm("{.reg .b8 v; cvt.rn.satfinite.e2m1x2.f32 v,%2,%1; cvt.u32.u8 %0,v;}"
++            :"=r"(p):"f"(x),"f"(y));
++    return p;
++}
++}
+
+ #pragma clang diagnostic push
+@@ -46,6 +66,6 @@
+           uint32_t kEpiSubM = BLOCK_M,
+           uint32_t kSplitKFactor = 1,
+-          uint32_t kKAlignment = 128>
+-CUTLASS_GLOBAL __launch_bounds__(kNumTMAThreads + kNumMathThreads, 1) void
++          uint32_t kKAlignment = 128, uint32_t max_reg = 152, uint32_t kStripe=0, uint32_t NWarps=2, bool matrix_store=false, bool FuseGate=false, int LaneStore=0, bool ViaHalf=false>
++CUTLASS_GLOBAL __maxnreg__(max_reg) void
+ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
+                              __nv_fp8_e4m3* gmem_a_ptr, __nv_fp8_e4m3* gmem_b_ptr,
+@@ -62,5 +82,5 @@
+                              const __grid_constant__ cute::TmaDescriptor tensor_map_sfa,
+                              const __grid_constant__ cute::TmaDescriptor tensor_map_sfb,
+-                             const __grid_constant__ cute::TmaDescriptor tensor_map_cd) {
++                             const __grid_constant__ cute::TmaDescriptor tensor_map_cd, unsigned char* scales) {
+ #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1200)) or defined(__CLION_IDE__)
+     namespace sm120_mma = mma::sm120;
+@@ -92,5 +112,5 @@
+     // BLOCK_M < 64 cannot feed 4 M-warps (kMTilesPerWarp would be 0), so swap to a 2x4 layout;
+     // it requires BLOCK_N % 32 == 0 (filtered in heuristics).
+-    static constexpr uint32_t kNWarps = (BLOCK_M < 64) ? 4 : 2;
++    static constexpr uint32_t kNWarps = NWarps;
+     static constexpr uint32_t kMWarps = kNumMathWarps / kNWarps;
+     static constexpr uint32_t kMTilesPerWarp = BLOCK_M / kMWarps / MMA_M;
+@@ -103,8 +123,10 @@
+
+     static constexpr uint32_t kTMARegisters = 40;
+-    static constexpr uint32_t kMMARegisters = 232;
++    static constexpr uint32_t kMMARegisters = kNumMathThreads==128 ? ((max_reg*2-kTMARegisters)/8)*8 : ((max_reg*3-kTMARegisters)/16)*8;
++    static_assert(kNumTMAThreads==32 || (kMMARegisters<=240 &&
++        kMMARegisters*kNumMathThreads+kTMARegisters*kNumTMAThreads <= max_reg*(kNumMathThreads+kNumTMAThreads)));
+
+     // SMEM D buffer for TMA store epilogue (sub-tile: kEpiSubM rows at a time)
+-    static constexpr bool kUseTMAStoreEpilogue = kSwizzleCDMode > 0
++    static constexpr bool kUseTMAStoreEpilogue = !FuseGate && kSwizzleCDMode > 0
+         and BLOCK_N * sizeof(cd_dtype_t) >= kSwizzleCDMode
+         and (BLOCK_N * sizeof(cd_dtype_t)) % kSwizzleCDMode == 0;
+@@ -190,5 +212,5 @@
+         cute::prefetch_tma_descriptor(&tensor_map_sfa);
+         cute::prefetch_tma_descriptor(&tensor_map_sfb);
+-        cute::prefetch_tma_descriptor(&tensor_map_cd);
++        if constexpr (!FuseGate) cute::prefetch_tma_descriptor(&tensor_map_cd);
+     }
+     __syncwarp();
+@@ -217,4 +239,21 @@
+         false, kKAlignment, kSFKAlignment, sched_sm120::get_num_1d_blocks_per_group<kGemmType, BLOCK_M, BLOCK_N, kNumSMs, false>(), kSplitKFactor>(
+         shape_m, shape_n, shape_k, grouped_layout);
++    const auto get_next = [&](uint32_t& bm,uint32_t& bn) -> bool {
++        if constexpr(kStripe==0) {
++            return scheduler.get_next_block(bm,bn);
++        } else {
++            // This specialization requires a contiguous prefix of live, 128-row aligned expert tiles.
++            // Each CTA has a fixed row within its stripe. Therefore row indices never decrease.
++            static_assert(kGemmType==GemmType::MGroupedContiguous && kSplitKFactor==1);
++            static_assert(kNumSMs%kStripe==0 && SHAPE_N%BLOCK_N==0 && (BLOCK_M==128||BLOCK_M==64||BLOCK_M==32));
++            constexpr unsigned cols=SHAPE_N/BLOCK_N;
++            const unsigned index=(++scheduler.current_iter)*kNumSMs+blockIdx.x;
++            bm=index/(kStripe*cols)*kStripe+index%kStripe;
++            bn=index/kStripe%cols;
++            // Terminate only at an empty 128-row block. The producer and
++            // consumer separately skip smaller empty tiles within active blocks.
++            return bm*BLOCK_M<shape_m && __ldg(grouped_layout+((bm*BLOCK_M)&~127u))>=0;
++        }
++    };
+     const auto get_pipeline = [=](const uint32_t& iter_idx) -> cute::tuple<uint32_t, uint32_t> {
+         return {iter_idx % kNumStages, (iter_idx / kNumStages) & 1};
+@@ -223,5 +262,5 @@
+     // PRODUCER WARP GROUP (TMA warps, 40 regs)
+     if (warp_idx >= kNumMathWarps) {
+-        cutlass::arch::warpgroup_reg_dealloc<kTMARegisters>();
++        if constexpr (kNumTMAThreads==128) cutlass::arch::warpgroup_reg_dealloc<kTMARegisters>();
+
+         const bool is_tma_leader = (warp_idx == kNumMathWarps and lane_idx == 0);
+@@ -230,5 +269,5 @@
+         if (is_tma_leader) {
+             uint32_t last_group_idx = kNumGroups;
+-            while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
++            while (get_next(m_block_idx, n_block_idx)) {
+                 // Skip empty/padding tiles in the contiguous grouped layout: m_indices
+                 // is -1 for blocks with no routed tokens. The worst-case M_sum reserves a
+@@ -333,8 +372,21 @@
+                     }
+                     tma::copy<BLOCK_M, BLOCK_K, 0>(&tensor_map_sfa, full_barriers[s], smem_sfa[s], m_block_idx * BLOCK_M, sfa_k, 1);
+-                    tma::copy<BLOCK_N, BLOCK_K, 0>(&tensor_map_sfb, full_barriers[s], smem_sfb[s], n_block_idx * BLOCK_N, sfb_k, 1);
++                    constexpr unsigned half=BLOCK_N/2;
++                    if constexpr (FuseGate) {
++                        tma::copy<half, BLOCK_K, 0>(&tensor_map_sfb, full_barriers[s], smem_sfb[s], n_block_idx*half, sfb_k, 1);
++                        tma::copy<half, BLOCK_K, 0>(&tensor_map_sfb, full_barriers[s], smem_sfb[s]+half*4, SHAPE_N/2+n_block_idx*half, sfb_k, 1);
++                    } else {
++                        tma::copy<BLOCK_N, BLOCK_K, 0>(&tensor_map_sfb, full_barriers[s], smem_sfb[s], n_block_idx * BLOCK_N, sfb_k, 1);
++                    }
+                     tma::copy<BLOCK_K, BLOCK_M, kTMACopySwizzleA, char, kIsBatchedMM>(tma_a_desc, full_barriers[s], smem_a[s], k_idx, m_idx, 1, batch_idx);
+                     if constexpr (kBKMajor) {
+-                        tma::copy<BLOCK_K, BLOCK_N, kTMACopySwizzleB, char, kIsBatchedMM>(tma_b_desc, full_barriers[s], smem_b[s], k_idx, n_idx, 1, batch_idx);
++                        if constexpr (FuseGate) {
++                            const unsigned bcol=n_idx-n_block_idx*half;
++                            // Pair 64 gate rows with the matching 64 up rows. No changes to the stored weights.
++                            tma::copy<BLOCK_K,half,0,char,false>(tma_b_desc, full_barriers[s], smem_b[s], k_idx,bcol,1,0);
++                            tma::copy<BLOCK_K,half,0,char,false>(tma_b_desc, full_barriers[s], smem_b[s]+SMEM_B/2, k_idx,bcol+SHAPE_N/2,1,0);
++                        } else {
++                            tma::copy<BLOCK_K, BLOCK_N, kTMACopySwizzleB, char, kIsBatchedMM>(tma_b_desc, full_barriers[s], smem_b[s], k_idx, n_idx, 1, batch_idx);
++                        }
+                     } else {
+                         tma::copy<BLOCK_N, BLOCK_K, kSwizzleBMode, char, kIsBatchedMM>(
+@@ -349,5 +401,5 @@
+     // CONSUMER WARP GROUPS (math warps, 232 regs)
+     else {
+-        cutlass::arch::warpgroup_reg_alloc<kMMARegisters>();
++        if constexpr (kNumTMAThreads==128) cutlass::arch::warpgroup_reg_alloc<kMMARegisters>();
+
+         const uint32_t math_warp_idx = warp_idx;
+@@ -357,10 +409,14 @@
+         const uint32_t warp_n = math_warp_idx % kNWarps;
+         const uint32_t m_tile_base = warp_m * kMTilesPerWarp;
+-        const uint32_t n_tile_base = warp_n * kNTilesPerWarp;
++        const uint32_t n_tile_base = warp_n * (FuseGate ? 4 : kNTilesPerWarp);
++        static_assert(!FuseGate || (kNTilesPerWarp==8 && BLOCK_N==128 && SHAPE_N==4608 &&
++                      SHAPE_K==5120 && kGranKA==32 && kGranKB==32 && kBKMajor && kIsFP4 &&
++                      kNumMathThreads==256 && BLOCK_M==128 && kNumTMAThreads==128 &&
++                      kGemmType==GemmType::MGroupedContiguous && kStripe>0 && kSplitKFactor==1 && BLOCK_K==128));
+
+         float accum[kAccumPerWarp];
+         uint32_t iter_idx = 0;
+
+-        while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
++        while (get_next(m_block_idx, n_block_idx)) {
+             // Skip empty/padding tiles (m_indices == -1); see the matching check in the
+             // producer loop. Both warp groups skip identically, so barriers stay in sync.
+@@ -1018,5 +1074,5 @@
+                     #pragma unroll
+                     for (uint32_t nt = 0; nt < kNTilesPerWarp; ++nt) {
+-                        int b_row = (lane_idx & 7) + (n_tile_base + nt) * 8;
++                        int b_row = (lane_idx & 7) + (n_tile_base + nt + (FuseGate && nt>=4 ? 4 : 0)) * 8;
+                         b_ctx[nt].init(b_row, kSMEMKBytes);
+                     }
+@@ -1032,5 +1088,5 @@
+                         #pragma unroll
+                         for (uint32_t nt = 0; nt < kNTilesPerWarp; ++nt) {
+-                            auto packed = sm120::load_sf(smem_sfb[stage], (n_tile_base + nt) * MMA_N + group_id);
++                            auto packed = sm120::load_sf(smem_sfb[stage], (n_tile_base + nt + (FuseGate && nt>=4 ? 4 : 0)) * MMA_N + group_id);
+                             if constexpr (kIsFP4) {
+                                 uint8_t b = sm120_mma::extract_sf_byte(packed, sf_byte_b_base);
+@@ -1077,5 +1133,5 @@
+                                         #pragma unroll
+                                         for (uint32_t nt = 0; nt < kNTilesPerWarp; ++nt) {
+-                                            auto packed = sm120::load_sf(smem_sfb[stage], (n_tile_base + nt) * MMA_N + group_id);
++                                            auto packed = sm120::load_sf(smem_sfb[stage], (n_tile_base + nt + (FuseGate && nt>=4 ? 4 : 0)) * MMA_N + group_id);
+                                             if constexpr (kGranKB <= 32)
+                                                 sfb_step[nt] = sm120_mma::extract_sf_pair(packed, sf_byte_b);
+@@ -1106,5 +1162,5 @@
+                                         for (uint32_t nt = 0; nt < kNTilesPerWarp; ++nt)
+                                             sfb_step[nt] = sm120_mma::extract_sf_byte(
+-                                                sm120::load_sf(smem_sfb[stage], (n_tile_base + nt) * MMA_N + group_id), sf_byte_b);
++                                                sm120::load_sf(smem_sfb[stage], (n_tile_base + nt + (FuseGate && nt>=4 ? 4 : 0)) * MMA_N + group_id), sf_byte_b);
+                                     }
+                                     if constexpr (kGranKA < BLOCK_K) {
+@@ -1356,4 +1412,51 @@
+                     }
+                 }
++            } else if constexpr (FuseGate) {
++                auto output = reinterpret_cast<unsigned*>(gmem_d);
++                // One 4-lane group owns both branches for the same 32 elements.
++                // Match both BF16 roundings of the unmodified activation kernel.
++                using namespace experts_act;
++                const auto upper=__float2bfloat162_rn(10.f),lower=__float2bfloat162_rn(-10.f);
++                #pragma unroll
++                for(unsigned mt=0;mt<kMTilesPerWarp;++mt) {
++                    #pragma unroll
++                    for(unsigned p=0;p<2;++p) {
++                        Pair z[4];
++                        Pair peak=__float2bfloat162_rn(0.f);
++                        #pragma unroll
++                        for(unsigned nt=0;nt<4;nt++) {
++                            const float* f=accum+(mt*8+nt)*4+p*2;
++                            Pair gate=__hmin2(__floats2bfloat162_rn(f[0],f[1]),upper);
++                            Pair up=__hmin2(__hmax2(__floats2bfloat162_rn(f[16],f[17]),lower),upper);
++                            float2 x=__bfloat1622float2(gate);
++                            z[nt]=__hmul2(__floats2bfloat162_rn(silu(x.x),silu(x.y)),up);
++                            peak=__hmax2(peak,__habs2(z[nt]));
++                        }
++                        unsigned bits=*reinterpret_cast<const unsigned*>(&peak);
++                        unsigned m=max(bits&65535u,bits>>16);
++                        m=max(m,__shfl_xor_sync(0xffffffff,m,1));
++                        m=max(m,__shfl_xor_sync(0xffffffff,m,2));
++                        unsigned e=max(114u,(m+63u)>>7)-2;
++                        float inv=__uint_as_float((254-e)<<23);
++                        unsigned v=0;
++                        const unsigned row=m_block_idx*BLOCK_M+(m_tile_base+mt)*16+group_id+p*8;
++                        const unsigned col=n_block_idx*2+warp_n;
++                        if(thread_id==0)scales[((col/4)*shape_m+row)*4+(col%4)]=e;
++                        unsigned* dst=output+row*(2304/8)+col*4;
++                        #pragma unroll
++                        for(unsigned nt=0;nt<4;nt++) {
++                            float2 x=__bfloat1622float2(z[nt]);
++                            unsigned data=pack<ViaHalf>(x.x*inv,x.y*inv);
++                            if constexpr (LaneStore==0) v|=data<<(nt*8);
++                            else reinterpret_cast<unsigned char*>(dst)[4*nt+thread_id]=data;
++                        }
++                        if constexpr (LaneStore==0) {
++                            // Transpose 4 x 4 bytes across the lane group in two rounds.
++                            v=__byte_perm(v,__shfl_xor_sync(0xffffffff,v,1),(thread_id&1)?0x3715:0x6240);
++                            v=__byte_perm(v,__shfl_xor_sync(0xffffffff,v,2),(thread_id&2)?0x3276:0x5410);
++                            dst[thread_id]=v;
++                        }
++                    }
++                }
+             } else {
+             // Normal epilogue (non-split-K)
+@@ -1393,4 +1496,31 @@
+                     cutlass::arch::NamedBarrier::sync(kNumMathThreads, 0);
+
++                    if constexpr (matrix_store) {
++                        static_assert(kSwizzleCDMode==128 && sizeof(cd_dtype_t)==2 &&
++                                      kEpiSubM%16==0 && kNTilesPerWarp%2==0 &&
++                                      !kWithAccumulation && kGemmType==GemmType::MGroupedContiguous);
++                        // Each warp stores four 8x8 BF16 matrices. Lanes 0..7 and
++                        // 8..15 address the upper/lower halves in the first N band.
++                        #pragma unroll
++                        for(unsigned mt=0;mt<kMTilesPerWarp;mt++){
++                            unsigned row=(m_tile_base+mt)*MMA_M+(lane_idx&15)-epi_m_start;
++                            if(row>=kEpiSubM) continue;
++                            #pragma unroll
++                            for(unsigned nt=0;nt<kNTilesPerWarp;nt+=2){
++                                unsigned band=n_tile_base+nt+(lane_idx>>4);
++                                unsigned loc=((band>>3)*kEpiSubM+row)*128+((band^row)&7)*16;
++                                unsigned addr=__cvta_generic_to_shared(smem_buffer+loc);
++                                const float* f=accum+(mt*kNTilesPerWarp+nt)*4;
++                                unsigned v[4];
++                                #pragma unroll
++                                for(unsigned i=0;i<4;i++){
++                                    cd_dtype_t packed[2]={cd_dtype_t(f[2*i]),cd_dtype_t(f[2*i+1])};
++                                    v[i]=*reinterpret_cast<const unsigned*>(packed);
++                                }
++                                asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};"
++                                  :: "r"(addr), "r"(v[0]),"r"(v[1]),"r"(v[2]),"r"(v[3]) : "memory");
++                            }
++                        }
++                    } else {
+                     #pragma unroll
+                     for (uint32_t mt = 0; mt < kMTilesPerWarp; ++mt) {
+@@ -1451,4 +1581,5 @@
+                     }
+
++                    }
+                     cute::tma_store_fence();
+                     cutlass::arch::NamedBarrier::sync(kNumMathThreads, 0);

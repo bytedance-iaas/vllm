@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -62,6 +63,13 @@ logger = init_logger(__name__)
 DSA_INDEXER_KV_DTYPES = ("fp8", "mxfp4")
 
 
+def dp8_lsa_prefill() -> bool:
+    return (
+        os.getenv("DSV41_DP8_LSA") == "1"
+        and os.getenv("DSV41_ENGINE_ROLE") == "prefill"
+    )
+
+
 def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     """Whether the DeepSeek sparse indexer should use the MXFP4 K cache."""
     kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype("fp8")
@@ -101,7 +109,13 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
         if (
             model is not None
             and model.hf_config.model_type == "deepseek_v41"
-            and vllm_config.cache_config.cache_dtype == "nvfp4_ds_mla"
+            and (
+                vllm_config.cache_config.cache_dtype == "nvfp4_ds_mla"
+                or (
+                    dp8_lsa_prefill()
+                    and vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
+                )
+            )
             and not vllm_config.attention_config.indexer_sparse_logits
         ):
             return True
