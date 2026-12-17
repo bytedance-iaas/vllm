@@ -243,6 +243,14 @@ offloaded groups are certified. Rank 0 writes each shared slot and each rank
 loads its own GPU copy. Set the host option on the connector and the page
 option on the EIC tier. Give the candidate a new layout digest and namespace.
 
+For the TK300 DeepSeek V4.1 PCP producer with an MXFP4 indexer, one
+128-token EIC page includes **both** 64-token indexer blocks. Their device
+block IDs can be nonconsecutive. The shared CPU slot must hold the complete
+payload, including padding for the storage tier. Its stride can differ from
+the GPU row stride. Never share a layout digest with the single-block
+indexer format. On CUDA, aligned mixed pages in registered host memory use
+the Triton scatter kernel for large reads. Stores still use the copy engine.
+
 With atomic pages, `read_recompute_tokens_per_second` enables a length-based
 read budget that starts at lookup and tightens at promotion.
 `read_min_prompt_tokens` bypasses EIC lookup for short prompts.
