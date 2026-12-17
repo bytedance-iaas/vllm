@@ -1,0 +1,268 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""PCP8 routed combine for two groups of four PCIe neighbours.
+
+Inputs and physical expert slots follow PCP rank order. Preserve the local
+BF16 values. Remote contributions travel as INT8 with one BF16 scale per 32
+values. A group with enough contributors uses one cross-switch write per row.
+"""
+
+from collections.abc import Callable
+
+import torch
+
+from vllm.triton_utils import tl, triton
+
+from .pcp_peer_combine import PeerCombine
+
+_ROW_BYTES = 5120 + 160 * 2
+
+
+@triton.jit
+def _compress(x, addr, BLOCK: tl.constexpr):
+    lin = tl.arange(0, BLOCK)
+    m = tl.reshape(x, (BLOCK // 32, 32))
+    peak = tl.max(tl.abs(m), axis=1)
+    inv = tl.where(peak > 0.0, 127.0 / peak, 0.0)
+    q = tl.reshape(m * inv[:, None], (BLOCK,))
+    q8 = tl.inline_asm_elementwise(
+        "cvt.rni.s32.f32 $0, $1;",
+        constraints="=r,f",
+        args=[q],
+        dtype=tl.int32,
+        is_pure=True,
+        pack=1,
+    ).to(tl.int8)
+    dst = tl.multiple_of(addr.to(tl.pointer_type(tl.int8)), 16)
+    tl.store(dst + lin, q8, lin < 5120)
+    sc = (addr + 5120).to(tl.pointer_type(tl.bfloat16))
+    sl = tl.arange(0, BLOCK // 32)
+    tl.store(sc + sl, peak * (1.0 / 127.0), sl < 160)
+
+
+@triton.jit
+def _accumulate(x, addr, lin):
+    src = tl.multiple_of(addr.to(tl.pointer_type(tl.int8)), 16)
+    factor = (addr + 5120).to(tl.pointer_type(tl.bfloat16))
+    return x + tl.load(src + lin, lin < 5120, 0).to(tl.float32) * tl.load(
+        factor + lin // 32, lin < 5120, 0.0
+    )
+
+
+@triton.jit
+def _count_ranks(ids, counts, elems, BLOCK: tl.constexpr):
+    ix = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    ranks = tl.load(ids + ix, ix < elems, -1).to(tl.uint32) // 48
+    # Padding and out-of-range IDs contribute to none of the 8 ranks.
+    a = tl.histogram(tl.where(ranks < 8, ranks, 8).to(tl.int32), num_bins=16)
+    dst = tl.arange(0, 16)
+    tl.atomic_add(counts + dst, a, dst < 8, sem="relaxed")
+
+
+@triton.jit
+def _choose(counts, policy):
+    a = tl.load(counts + tl.arange(0, 8))
+    total = tl.sum(a, 0)
+    hi = tl.max(a, 0)
+    lo = tl.min(a, 0)
+    # All ranks have the same physical routes. Use integer comparisons
+    # so a near-threshold batch cannot diverge between peers. The high
+    # watermark is 1.5 times the mean or a spread of 0.75 times the mean.
+    heavy = (hi * 16 > 3 * total) | ((hi - lo) * 32 > 3 * total)
+    tl.store(policy, tl.where(heavy, 4, 3))
+
+
+@triton.jit
+def _route_plan(ids, plan, rows, policy, BLOCK: tl.constexpr):
+    ix = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = tl.full((BLOCK,), 0, tl.int32)
+    for k in tl.static_range(6):
+        peer = tl.load(ids + ix * 6 + k, ix < rows * 8, -1).to(tl.uint32) // 48
+        mask = mask | tl.where(peer < 8, 1 << (peer.to(tl.int32) & 7), 0)
+    # Low eight bits are the physical participants, bit 8 denotes a relay.
+    remote = (ix // rows & 4) ^ 4
+    bits = (mask >> remote) & 15
+    n = tl.inline_asm_elementwise(
+        "popc.b32 $0, $1;",
+        constraints="=r,r",
+        args=[bits],
+        dtype=tl.int32,
+        is_pure=True,
+        pack=1,
+    )
+    threshold = tl.load(policy)
+    # For uneven loads, avoid relaying smaller fan-ins. A late rank
+    # otherwise delays every rank at the first visibility fence.
+    apply = n >= threshold
+    tl.store(plan + ix, mask | (apply.to(tl.int32) << 8), ix < rows * 8)
+
+
+@triton.jit
+def _send_first(
+    values,
+    plan,
+    pointers,
+    rank,
+    rows,
+    bank,
+    scratch,
+    _PITCH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0)
+    n = i // 7
+    dest = (rank + i % 7 + 1) & 7
+    row = dest * rows + n
+    bits = tl.load(plan + row)
+    # Relayed contributions go to the same lane in the source group.
+    relay = ((rank ^ dest) >= 4) & ((bits & 256) != 0)
+    target = tl.where(relay, dest ^ 4, dest)
+    if ((bits & (1 << rank)) != 0) & (rank != target):
+        lin = tl.arange(0, BLOCK)
+        x = tl.load(values + row * 5120 + lin, lin < 5120, 0.0).to(tl.float32)
+        remote = tl.load(pointers + target)
+        stripe = tl.where(relay, (rank - target - 1) & 3, (rank - target - 1) & 7)
+        addr = remote + tl.where(relay, scratch, bank) + (stripe * rows + n) * _PITCH
+        _compress(x, addr, BLOCK)
+
+
+@triton.jit
+def _relay(
+    values,
+    plan,
+    pointers,
+    rank,
+    rows,
+    bank,
+    scratch,
+    _PITCH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    n = tl.program_id(0)
+    dest = rank ^ 4
+    row = dest * rows + n
+    bits = tl.load(plan + row)
+    if (bits & 256) != 0:
+        lin = tl.arange(0, BLOCK)
+        x = tl.load(
+            values + row * 5120 + lin, (lin < 5120) & ((bits & (1 << rank)) != 0), 0.0
+        ).to(tl.float32)
+        base = tl.load(pointers + rank) + scratch
+        for s in tl.static_range(3):
+            sender = (rank & 4) | ((rank + s + 1) & 3)
+            if (bits & (1 << sender)) != 0:
+                x = _accumulate(x, base + (s * rows + n) * _PITCH, lin)
+        remote = tl.load(pointers + dest)
+        # For mirror ranks (sender - destination - 1) mod 8 is always 3.
+        _compress(x, remote + bank + (3 * rows + n) * _PITCH, BLOCK)
+
+
+@triton.jit
+def _final_sum(
+    values,
+    plan,
+    pointers,
+    out,
+    rank,
+    rows,
+    bank,
+    _PITCH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    n = tl.program_id(0)
+    row = rank * rows + n
+    bits = tl.load(plan + row)
+    mask = tl.where(
+        (bits & 256) != 0, (bits & (15 << (rank & 4))) | (1 << (rank ^ 4)), bits
+    )
+    ix = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    acc = tl.load(values + row * 5120 + ix, (bits & (1 << rank)) != 0, 0.0).to(
+        tl.float32
+    )
+    base = tl.load(pointers + rank) + bank
+    for s in tl.static_range(7):
+        sender = (rank + s + 1) & 7
+        if (mask & (1 << sender)) != 0:
+            acc = _accumulate(acc, base + (s * rows + n) * _PITCH, ix)
+    tl.store(out + n * 5120 + ix, acc)
+
+
+class RelayCombine(PeerCombine):
+    @staticmethod
+    def buffer_size(rows: int) -> int:
+        # Seven destinations per bank and three single-buffered intra-group
+        # contributions. The second fence retires all users of that scratch.
+        return rows * (2 * 7 + 3) * _ROW_BYTES
+
+    def __init__(self, rank: int, capacity: int, cpu_group, device: torch.device):
+        super().__init__(rank, capacity, cpu_group, device)
+        self.policy = torch.empty(1, dtype=torch.int32, device=device)
+        self.counts = torch.empty(8, dtype=torch.int32, device=device)
+        self.plan = torch.empty(8 * capacity, dtype=torch.int32, device=device)
+
+    def run(
+        self,
+        src: torch.Tensor,
+        ids: torch.Tensor,
+        out: torch.Tensor,
+        fence: Callable[[torch.Tensor], None],
+    ) -> None:
+        m = out.shape[0]
+        assert 0 < m <= self.capacity
+        assert (
+            src.shape == (m * 8, 5120)
+            and ids.shape == (m * 8, 6)
+            and out.shape == (m, 5120)
+        )
+        assert out.dtype == src.dtype == torch.bfloat16
+        assert ids.dtype in (torch.int32, torch.int64)
+        assert src.is_contiguous() and ids.is_contiguous() and out.is_contiguous()
+        ptr = self.pointers
+        scratch = self.capacity * 14 * _ROW_BYTES
+        self.counts.zero_()
+        _count_ranks[(triton.cdiv(ids.numel(), 2048),)](
+            ids, self.counts, ids.numel(), 2048
+        )
+        _choose[(1,)](self.counts, self.policy, num_warps=1)
+        _route_plan[(triton.cdiv(8 * m, 256),)](ids, self.plan, m, self.policy, 256)
+        _send_first[(m * 7,)](
+            src,
+            self.plan,
+            ptr,
+            self.rank,
+            m,
+            self.offset,
+            scratch,
+            _ROW_BYTES,
+            8192,
+            num_warps=8,
+        )
+        # Always execute both fences, even on ranks with no local expert.
+        fence(self.token)
+        _relay[(m,)](
+            src,
+            self.plan,
+            ptr,
+            self.rank,
+            m,
+            self.offset,
+            scratch,
+            _ROW_BYTES,
+            8192,
+            num_warps=8,
+        )
+        fence(self.token)
+        _final_sum[(m, 5)](
+            src,
+            self.plan,
+            ptr,
+            out,
+            self.rank,
+            m,
+            self.offset,
+            _ROW_BYTES,
+            1024,
+            num_warps=4,
+        )
+        # The next first fence retires the previous set of final reads.
+        self.offset = scratch // 2 - self.offset

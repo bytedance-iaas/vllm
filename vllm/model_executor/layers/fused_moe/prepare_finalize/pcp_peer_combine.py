@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Peer exchange of routed MoE contributions in an eager PCP8 group."""
 
+import os
 from weakref import WeakKeyDictionary
 
 import torch
@@ -193,13 +194,22 @@ def _get_peer(capacity: int, device: torch.device):
                 if p != rank
             )
         )
-        ready = torch.tensor([int(local)], device="cpu")
+        relay = os.getenv("VLLM_DSV41_PCP_AGRS_RELAY") == "1"
+        ready = torch.tensor([int(local), int(relay)], device="cpu")
         torch.distributed.all_reduce(ready, group=cpu)
-        if not same or ready.item() != 8:
+        if not same or ready[0].item() != 8:
             raise RuntimeError(
                 "PCP INT8 combine requires eight local peer-connected GPUs and PyNCCL"
             )
-        peer = PeerCombine(rank, capacity, cpu, device)
+        if ready[1].item() not in (0, 8):
+            raise RuntimeError("PCP relay mode must agree across all eight ranks")
+        if relay:
+            from .pcp_peer_relay import RelayCombine
+
+            peer = RelayCombine(rank, capacity, cpu, device)
+            logger.info("PCP routed relay ready on rank %d", rank)
+        else:
+            peer = PeerCombine(rank, capacity, cpu, device)
         _shared[pcp] = peer
         logger.info(
             "PCP INT8 peer combine ready on rank %d, max rows %d", rank, capacity
