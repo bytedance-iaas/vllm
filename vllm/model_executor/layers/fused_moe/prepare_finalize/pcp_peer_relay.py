@@ -98,6 +98,21 @@ def _route_plan(ids, plan, rows, policy, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def _weighted_row(permuted, weights, inv_perm, end, row, BLOCK: tl.constexpr):
+    num_local = tl.load(end)
+    col = tl.arange(0, BLOCK)
+    acc = tl.full((BLOCK,), 0.0, tl.float32)
+    for k in tl.static_range(6):
+        key = row * 6 + k
+        pos = tl.load(inv_perm + key)
+        if (pos >= 0) & (pos < num_local):
+            value = tl.load(permuted + pos * 5120 + col, col < 5120, 0.0)
+            acc = tl.fma(value.to(tl.float32), tl.load(weights + key), acc)
+    # Match the BF16 output of moe_unpermute before any INT8 compression.
+    return acc.to(tl.bfloat16)
+
+
+@triton.jit
 def _send_first(
     values,
     plan,
@@ -108,22 +123,40 @@ def _send_first(
     scratch,
     _PITCH: tl.constexpr,
     BLOCK: tl.constexpr,
+    permuted=None,
+    weights=None,
+    inv_perm=None,
+    end=None,
 ):
     i = tl.program_id(0)
-    n = i // 7
-    dest = (rank + i % 7 + 1) & 7
+    if permuted is not None:
+        n = i // 8
+        dest = (rank + i % 8 + 1) & 7
+    else:
+        n = i // 7
+        dest = (rank + i % 7 + 1) & 7
     row = dest * rows + n
     bits = tl.load(plan + row)
     # Relayed contributions go to the same lane in the source group.
     relay = ((rank ^ dest) >= 4) & ((bits & 256) != 0)
     target = tl.where(relay, dest ^ 4, dest)
-    if ((bits & (1 << rank)) != 0) & (rank != target):
+    if (bits & (1 << rank)) != 0:
         lin = tl.arange(0, BLOCK)
-        x = tl.load(values + row * 5120 + lin, lin < 5120, 0.0).to(tl.float32)
+        if permuted is not None:
+            x = _weighted_row(permuted, weights, inv_perm, end, row, BLOCK)
+            if rank == target:
+                # Only the local result and our contribution as relay are
+                # read by later stages. The other rows travel directly.
+                tl.store(values + row * 5120 + lin, x, lin < 5120)
+                return
+        else:
+            if rank == target:
+                return
+            x = tl.load(values + row * 5120 + lin, lin < 5120, 0.0)
         remote = tl.load(pointers + target)
         stripe = tl.where(relay, (rank - target - 1) & 3, (rank - target - 1) & 7)
         addr = remote + tl.where(relay, scratch, bank) + (stripe * rows + n) * _PITCH
-        _compress(x, addr, BLOCK)
+        _compress(x.to(tl.float32), addr, BLOCK)
 
 
 @triton.jit
@@ -206,6 +239,8 @@ class RelayCombine(PeerCombine):
         ids: torch.Tensor,
         out: torch.Tensor,
         fence: Callable[[torch.Tensor], None],
+        permuted: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        | None = None,
     ) -> None:
         m = out.shape[0]
         assert 0 < m <= self.capacity
@@ -225,7 +260,21 @@ class RelayCombine(PeerCombine):
         )
         _choose[(1,)](self.counts, self.policy, num_warps=1)
         _route_plan[(triton.cdiv(8 * m, 256),)](ids, self.plan, m, self.policy, 256)
-        _send_first[(m * 7,)](
+        if permuted is not None:
+            down, weights, inv_perm, offsets = permuted
+            assert down.dtype == src.dtype and down.shape == (*ids.shape, 5120)
+            assert weights.dtype == torch.float32 and weights.shape == ids.shape
+            assert inv_perm.numel() == ids.numel() and offsets.shape == (49,)
+            assert all(t.is_contiguous() for t in permuted)
+            # The two workspaces may be disjoint views of one allocation.
+            assert (
+                src.data_ptr() + src.nbytes <= down.data_ptr()
+                or down.data_ptr() + down.nbytes <= src.data_ptr()
+            )
+            end = offsets[-1:]
+        else:
+            down = weights = inv_perm = end = None
+        _send_first[(m * (7 if permuted is None else 8),)](
             src,
             self.plan,
             ptr,
@@ -235,6 +284,10 @@ class RelayCombine(PeerCombine):
             scratch,
             _ROW_BYTES,
             8192,
+            down,
+            weights,
+            inv_perm,
+            end,
             num_warps=8,
         )
         # Always execute both fences, even on ranks with no local expert.

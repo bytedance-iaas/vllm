@@ -109,6 +109,9 @@ class ExpertTokensMetadata:
     rank_expert_offset: int | None = None
     # GPU offsets with an initial zero for already grouped, unpadded rows.
     expanded_expert_offsets: torch.Tensor | None = None
+    # Only populated by a prepare stage which can consume GEMM2 directly.
+    # The tensors live until the matching finalize receiver joins the stream.
+    deferred_unpermute: "DeferredUnpermute | None" = None
 
     @staticmethod
     def make_from_list(
@@ -143,6 +146,41 @@ class TopKWeightAndReduce(ABC):
         function.
         """
         raise NotImplementedError
+
+
+@dataclass(eq=False)
+class DeferredUnpermute(TopKWeightAndReduce):
+    """Per-call top-k reduction for experts that use moe_permute.
+
+    Unlike the TRTLLM layer output, inv_perm uses indices >= offsets[-1]
+    for remote routes. Carry the GPU bound to avoid rewriting the indices.
+    """
+
+    permuted: torch.Tensor | None = None
+    inv_perm: torch.Tensor | None = None
+    offsets: torch.Tensor | None = None
+
+    def inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert self.permuted is not None
+        assert self.inv_perm is not None and self.offsets is not None
+        return self.permuted, self.inv_perm, self.offsets
+
+    def apply(
+        self,
+        output: torch.Tensor | None,
+        fused_expert_output: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        apply_router_weight_on_input: bool,
+    ) -> torch.Tensor:
+        from .moe_permute_unpermute import moe_unpermute
+
+        assert not apply_router_weight_on_input
+        if output is None:
+            output = fused_expert_output
+        values, indices, offsets = self.inputs()
+        moe_unpermute(output, values, topk_weights, indices, offsets)
+        return output
 
 
 #
@@ -1571,6 +1609,7 @@ class FusedMoEKernelModularImpl:
         apply_router_weight_on_input: bool,
         shared_experts: SharedExperts | None,
         shared_experts_input: torch.Tensor | None,
+        deferred_unpermute: DeferredUnpermute | None = None,
     ) -> torch.Tensor:
         """The _finalize method is a wrapper around self.prepare_finalize.finalize
         that handles DBO, async and shared expert overlap.
@@ -1578,6 +1617,8 @@ class FusedMoEKernelModularImpl:
         Args:
             output: Tensor the finalized result is written into.
             fused_out: The unweighted, unreduced output of the fused experts.
+            deferred_unpermute: GEMM2 rows and the inverse permutation when
+                the prepare stage opted into a fused combine.
             hidden_states: The input tensor to the MoE layer.
             topk_weights: A map of row to expert weights.
             topk_ids: A map of row to expert id.
@@ -1591,6 +1632,11 @@ class FusedMoEKernelModularImpl:
                 dimension) needed by the shared expert MLP.
 
         """
+        reduction = (
+            deferred_unpermute
+            if deferred_unpermute is not None
+            else self.fused_experts.finalize_weight_and_reduce_impl()
+        )
         finalize_async = self.prepare_finalize.supports_async_finalize()
         finalize_only = finalize_async and not self.prepare_finalize.supports_async()
         if not finalize_async or (
@@ -1610,7 +1656,7 @@ class FusedMoEKernelModularImpl:
                 topk_weights,
                 topk_ids,
                 apply_router_weight_on_input,
-                self.fused_experts.finalize_weight_and_reduce_impl(),
+                reduction,
             )
         else:
             finalize_ret = self.prepare_finalize.finalize_async(
@@ -1619,7 +1665,7 @@ class FusedMoEKernelModularImpl:
                 topk_weights,
                 topk_ids,
                 apply_router_weight_on_input,
-                self.fused_experts.finalize_weight_and_reduce_impl(),
+                reduction,
             )
             # TODO(lucas): refactor this in the alternative schedules followup
             # currently unpack if we have hook + receiver pair or just
@@ -1807,6 +1853,11 @@ class FusedMoEKernelModularImpl:
             apply_router_weight_on_input,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            deferred_unpermute=(
+                expert_tokens_meta.deferred_unpermute
+                if expert_tokens_meta is not None
+                else None
+            ),
         )
 
 

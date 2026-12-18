@@ -145,6 +145,10 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             >= 2 * 1024 * cfg.parallel_config.prefill_context_parallel_size
         )
         self.pcp_peer_capacity = 0
+        self._pcp_fuse_unpermute = (
+            os.getenv("VLLM_DSV41_PCP_AGRS_RELAY") == "1"
+            and os.getenv("VLLM_DSV41_PCP_AGRS_FUSE_UNPERMUTE") == "1"
+        )
         self._pcp_owner_moe = os.getenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE") == "1"
         if (
             self._pcp_overlap_finalize
@@ -351,7 +355,21 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             else:
                 a1q_scale = a1q_scale_orig
 
-        return a1q, a1q_scale, None, topk_ids, topk_weights
+        meta = None
+        if (
+            self._pcp_fuse_unpermute
+            and 256 <= a1.shape[0] <= self.pcp_peer_capacity
+            and not apply_router_weight_on_input
+            and a1q_scale is not None
+            and topk_weights.dtype == torch.float32
+            and topk_weights.is_contiguous()
+        ):
+            # The owner-only broadcast above never reaches this path.
+            assert topk_ids.shape[0] == a1.shape[0] * 8
+            meta = mk.ExpertTokensMetadata(
+                None, None, deferred_unpermute=mk.DeferredUnpermute()
+            )
+        return a1q, a1q_scale, meta, topk_ids, topk_weights
 
     def finalize(
         self,
@@ -374,14 +392,20 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         if (
             self.pcp_peer_capacity
             and 256 <= output.shape[0] <= self.pcp_peer_capacity
-            and isinstance(weight_and_reduce_impl, TopKWeightAndReduceNoOP)
+            and isinstance(
+                weight_and_reduce_impl, (TopKWeightAndReduceNoOP, mk.DeferredUnpermute)
+            )
         ):
             from .pcp_peer_combine import combine_routed
 
             # The router already converted logical to physical ids. Only
             # the layout of those physical slots is fixed across EPLB moves.
+            permuted = None
+            if isinstance(weight_and_reduce_impl, mk.DeferredUnpermute):
+                values, indices, offsets = weight_and_reduce_impl.inputs()
+                permuted = values, topk_weights, indices, offsets
             combine_routed(
-                fused_expert_output, topk_ids, output, self.pcp_peer_capacity
+                fused_expert_output, topk_ids, output, self.pcp_peer_capacity, permuted
             )
             return
         if isinstance(weight_and_reduce_impl, TopKWeightAndReduceDelegate):

@@ -1073,6 +1073,16 @@ class HummingGroupedExperts(HummingExpertsBase):
         )
 
         down_output = buffers["down_output"].view(*topk_ids.shape, -1)
+        if (
+            expert_tokens_meta is not None
+            and expert_tokens_meta.deferred_unpermute is not None
+        ):
+            assert expanded_offsets is None and inv_perm is not None
+            deferred = expert_tokens_meta.deferred_unpermute
+            deferred.permuted = down_output
+            deferred.inv_perm = inv_perm
+            deferred.offsets = expert_offsets
+            return
         if expanded_offsets is not None:
             # Combine reads only the expanded rows named by its dispatch handle.
             moe_fused_mul_sum(

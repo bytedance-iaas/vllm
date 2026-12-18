@@ -251,7 +251,12 @@ def reduce_replay(src: torch.Tensor, out: torch.Tensor, owner: int, comm) -> Non
 
 
 def combine_routed(
-    src: torch.Tensor, ids: torch.Tensor, out: torch.Tensor, capacity: int
+    src: torch.Tensor,
+    ids: torch.Tensor,
+    out: torch.Tensor,
+    capacity: int,
+    permuted: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    | None = None,
 ) -> None:
     peer, comm = _get_peer(capacity, out.device)
 
@@ -259,4 +264,11 @@ def combine_routed(
         if comm.all_reduce(token, token) is None:
             raise RuntimeError("Missing PCP visibility barrier")
 
-    peer.run(src, ids, out, barrier)
+    if permuted is not None:
+        from .pcp_peer_relay import RelayCombine
+
+        assert isinstance(peer, RelayCombine)
+        peer.run(src, ids, out, barrier, permuted)
+        logger.info_once("Using fused PCP MoE unpermute and relay send.")
+    else:
+        peer.run(src, ids, out, barrier)
