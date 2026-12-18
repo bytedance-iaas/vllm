@@ -10,6 +10,7 @@ import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.distributed import get_ep_group
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceContiguous,
@@ -26,10 +27,12 @@ from vllm.v1.worker.ubatching import (
     dbo_yield_and_switch_from_compute_to_comm,
 )
 
+logger = init_logger(__name__)
+
 
 @cache
-def _pcp_combine_stream(device: torch.device) -> torch.cuda.Stream:
-    return torch.cuda.Stream(device=device)
+def _pcp_combine_stream(device: torch.device, priority: int = 0) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device, priority=priority)
 
 
 def _quantize_and_setup_dispatch(
@@ -149,6 +152,10 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             os.getenv("VLLM_DSV41_PCP_AGRS_RELAY") == "1"
             and os.getenv("VLLM_DSV41_PCP_AGRS_FUSE_UNPERMUTE") == "1"
         )
+        self._pcp_priority_combine = (
+            self._pcp_fuse_unpermute
+            and os.getenv("VLLM_DSV41_PCP_AGRS_PRIORITY") == "1"
+        )
         self._pcp_owner_moe = os.getenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE") == "1"
         if (
             self._pcp_overlap_finalize
@@ -232,7 +239,18 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
     ) -> Callable[[], None]:
         assert self._pcp_overlap_finalize and not dbo_enabled()
         compute = current_stream()
-        comm = _pcp_combine_stream(output.device)
+        # At larger batch sizes the shared expert's GEMMs can delay both
+        # peer writes and the visibility fences. Use the same dependency
+        # chain on a priority stream only for the routed relay path.
+        priority = 0
+        if (
+            self._pcp_priority_combine
+            and 512 <= output.shape[0] <= self.pcp_peer_capacity
+            and isinstance(weight_and_reduce_impl, mk.DeferredUnpermute)
+        ):
+            priority = -1
+            logger.info_once("Using a priority stream for PCP MoE relay combine.")
+        comm = _pcp_combine_stream(output.device, priority)
         comm.wait_stream(compute)
         try:
             with torch.cuda.stream(comm):
