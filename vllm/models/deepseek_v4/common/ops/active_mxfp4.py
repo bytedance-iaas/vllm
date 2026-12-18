@@ -12,13 +12,23 @@ from .fused_indexer_q import _fp32x2_to_fp4x2
 
 @triton.jit
 def _active_silu_mxfp4(
-    X, Y, S, Valid, K: tl.constexpr, WIDTH: tl.constexpr, CHUNKS: tl.constexpr
+    X,
+    Y,
+    S,
+    Valid,
+    K: tl.constexpr,
+    WIDTH: tl.constexpr,
+    CHUNKS: tl.constexpr,
+    Start=None,
 ):
     # Only the prefix ending at expert_offsets[-1] belongs to this rank.
     # Bound the grid independently of the number of routed copies. No host
     # synchronization, per-expert padding, or clearing unused workspace rows.
     end = tl.load(Valid).to(tl.int32) * CHUNKS
-    for tile in tl.range(tl.program_id(0), end, tl.num_programs(0)):
+    start = tl.program_id(0)
+    if Start is not None:
+        start += tl.load(Start).to(tl.int32) * CHUNKS
+    for tile in tl.range(start, end, tl.num_programs(0)):
         row = tile // CHUNKS
         base = (tile % CHUNKS) * WIDTH
         col = base + tl.arange(0, WIDTH)
@@ -45,12 +55,21 @@ def _active_silu_mxfp4(
 
 
 def active_silu_mxfp4(
-    gate_up: torch.Tensor, out: torch.Tensor, valid: torch.Tensor
+    gate_up: torch.Tensor,
+    out: torch.Tensor,
+    valid: torch.Tensor,
+    *,
+    start: torch.Tensor | None = None,
+    scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, None]:
-    """Write the valid prefix of a grouped Humming w2 payload and E8M0 scales."""
+    """Write only rows [start, valid) of a grouped payload and its E8M0 scales."""
     rows = gate_up.size(0)
     k = 2304
-    scales = out.new_empty((rows, k // 128), dtype=torch.int32)
+    if scales is None:
+        scales = out.new_empty((rows, k // 128), dtype=torch.int32)
+    else:
+        assert scales.shape == (rows, k // 128) and scales.dtype == torch.int32
+        assert scales.is_contiguous() and scales.device == out.device
     if rows:
         width = 512
         chunks = triton.cdiv(k, width)
@@ -63,6 +82,7 @@ def active_silu_mxfp4(
             k,
             width,
             chunks,
+            start,
             num_warps=2,
         )
     return out, scales, None

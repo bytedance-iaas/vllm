@@ -143,7 +143,8 @@ def test_permuted_send_matches_separate_unpermute(dtype: torch.dtype) -> None:
     not current_platform.is_device_capability(120), reason="SM120 routed PCP"
 )
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-def test_early_relay_writes_only_complete_remote_rows(dtype):
+@pytest.mark.parametrize("split_gate", [False, True])
+def test_early_relay_writes_only_complete_remote_rows(dtype, split_gate):
     device = torch.device("cuda")
     work = object.__new__(RelayCombine)
     m = work.capacity = 67
@@ -192,6 +193,9 @@ def test_early_relay_writes_only_complete_remote_rows(dtype):
         partial = torch.full_like(down, float("nan"))
         inbox.fill_(165)
         split = int(offsets[24])
+        if split_gate:
+            size = slots.numel()
+            split = min((4 * size + 320) // 640 * 128, size)
         layouts = []
 
         def project(layout, layouts=layouts, partial=partial, down=down, split=split):
@@ -202,15 +206,14 @@ def test_early_relay_writes_only_complete_remote_rows(dtype):
                 partial[split:].copy_(down[split:])
 
         stream = work.project_and_send(
-            ids, weights, comm, partial, inv, offsets, project
+            ids, weights, comm, partial, inv, offsets, project, split_gate
         )
         assert stream == comm
         torch.cuda.current_stream().wait_stream(stream)
         assert torch.equal(layouts[0], offsets.clamp(max=split))
         assert torch.equal(layouts[1], offsets.clamp(min=split))
-        assert torch.equal(
-            (work.plan & 512) != 0, ~(local & (ids % 48 >= 24)).any(dim=1)
-        )
+        late = inv >= split if split_gate else ids % 48 >= 24
+        assert torch.equal((work.plan & 512) != 0, ~(local & late).any(dim=1))
         assert (inbox != 165).any()
         _send_first[(rows,)](
             actual,

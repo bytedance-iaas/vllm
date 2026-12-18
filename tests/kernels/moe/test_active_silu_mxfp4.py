@@ -61,3 +61,17 @@ def test_active_silu_mxfp4(dtype: torch.dtype) -> None:
             )
             assert torch.equal(out[:n], ref[:n])
             assert torch.equal(scales[:n], ref_scales[:n])
+        # The second projection may overwrite the first part of its input.
+        # Starting at a device offset has to leave that part untouched.
+        begin = n // 2
+        start = torch.tensor([begin], dtype=dtype, device=x.device)
+        dst = torch.full_like(y, 19)
+        factors = torch.full_like(scales, 31)
+        result, sf, _ = active_silu_mxfp4(x, dst, valid, start=start, scales=factors)
+        assert (
+            result.data_ptr() == dst.data_ptr() and sf.data_ptr() == factors.data_ptr()
+        )
+        assert (dst[:begin] == 19).all() and (factors[:begin] == 31).all()
+        assert (dst[n:] == 19).all() and (factors[n:] == 31).all()
+        assert torch.equal(dst[begin:n], out[begin:n])
+        assert torch.equal(factors[begin:n], scales[begin:n])

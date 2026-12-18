@@ -163,7 +163,13 @@ class DeferredUnpermute(TopKWeightAndReduce):
     # down projection before all experts finish. Both fields are per-call.
     project_and_send: (
         Callable[
-            [torch.Tensor, torch.Tensor, torch.Tensor, Callable[[torch.Tensor], None]],
+            [
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                Callable[[torch.Tensor], None],
+                bool,
+            ],
             torch.cuda.Stream,
         ]
         | None

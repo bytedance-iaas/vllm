@@ -946,6 +946,7 @@ class HummingGroupedExperts(HummingExpertsBase):
             and self._supports_active_mxfp4()
         )
         self._split_w2_tuning: str | None = None
+        self._split_gate_tuning: str | None = None
         if (
             os.getenv("VLLM_DSV41_PCP_AGRS_WIDE_MX") == "1"
             and self._active_mxfp4
@@ -977,14 +978,20 @@ class HummingGroupedExperts(HummingExpertsBase):
             # Use exactly the original large-M tile. With PDL the two
             # grouped launches can race at a partially filled boundary
             # block, so neither launch may signal an early completion.
-            large = [c for _, hi, c in w2 if hi > 512 * 6]
-            if (
-                large
-                and all(c == large[0] for c in large)
-                and tuple(large[0]["block_shape"]) == (128, 256, 128)
-                and large[0].get("use_stream_k") is False
-            ):
-                self._split_w2_tuning = json.dumps(large[0] | {"use_pdl": False})
+            def split_tuning(ranges: list) -> str | None:
+                large = [c for _, hi, c in ranges if hi > 512 * 6]
+                if (
+                    large
+                    and all(c == large[0] for c in large)
+                    and tuple(large[0]["block_shape"]) == (128, 256, 128)
+                    and large[0].get("use_stream_k") is False
+                ):
+                    return json.dumps(large[0] | {"use_pdl": False})
+                return None
+
+            self._split_w2_tuning = split_tuning(w2)
+            if os.getenv("VLLM_DSV41_PCP_AGRS_SPLIT_GATE") == "1":
+                self._split_gate_tuning = split_tuning(w13)
         if w13 == self.w13_tuning_config and w2 == self.w2_tuning_config:
             return
         self.w13_tuning_config = w13
@@ -1170,22 +1177,9 @@ class HummingGroupedExperts(HummingExpertsBase):
             num_valid_tokens=num_valid_tokens,
         )
 
-        self.humming_forward(
-            "w13",
-            inputs=inputs,
-            weight=w1,
-            input_scale=input_scale,
-            input_scale_2=input_scale_2,
-            outputs=buffers["gate_up_output"],
-            valid_shape_m=valid_shape_m,
-            expert_layout=expert_offsets,
-            compute_config=self.compute_config_str,
-            tuning_config=self.w13_tuning_config_str,
-        )
-
         gate_up = buffers["gate_up_output"]
         down = buffers["quanted_down_input"]
-        if (
+        active = (
             self._active_mxfp4
             and activation in (MoEActivation.SILU, MoEActivation.SWIGLUOAI_UNINTERLEAVE)
             and gate_up.dtype == torch.bfloat16
@@ -1194,46 +1188,107 @@ class HummingGroupedExperts(HummingExpertsBase):
             and down.shape == (gate_up.size(0), 1152)
             and gate_up.is_contiguous()
             and down.is_contiguous()
-        ):
-            from vllm.models.deepseek_v4.common.ops.active_mxfp4 import (
-                active_silu_mxfp4,
-            )
-
-            logger.info_once("Using active-row PCP SiLU MXFP4 quantization.")
-            inputs, input_scale, input_scale_2 = active_silu_mxfp4(
-                gate_up, down, expert_offsets[-1:]
-            )
-        else:
-            inputs, input_scale, input_scale_2 = self.process_input(
-                "w2",
-                inputs=gate_up,
-                quanted_input=down,
-                activation=activation,
-                num_valid_tokens=expert_offsets[-1:],
-            )
-
+        )
         deferred = (
             expert_tokens_meta.deferred_unpermute
             if expert_tokens_meta is not None
             else None
         )
-        if (
+        early = (
             deferred is not None
             and deferred.project_and_send is not None
             and self._split_w2_tuning is not None
             and valid_shape_m >= 512 * 6
             and expanded_offsets is None
             and inv_perm is not None
-        ):
+        )
+        out = buffers["down_output"]
+        # Only pipeline both projections once the estimated average expert
+        # fills at least one 128-row Humming tile. Small shapes keep W2 alone.
+        split_gate = (
+            early
+            and active
+            and self._split_gate_tuning is not None
+            and valid_shape_m >= self.num_experts * 128
+            and inputs.shape == (out.size(0), 2560)
+            and inputs.dtype == torch.uint8
+            and inputs.is_contiguous()
+            and inputs.data_ptr() == down.data_ptr()
+            and out.dtype == torch.bfloat16
+            and out.shape == (gate_up.size(0), 5120)
+            and out.is_contiguous()
+        )
+        if active:
+            from vllm.models.deepseek_v4.common.ops.active_mxfp4 import (
+                active_silu_mxfp4,
+            )
+
+        if split_gate:
+            # The packed activation uses 1152 bytes per row in a workspace
+            # holding 2560-byte input rows. Its prefix cannot reach the tail.
+            # W2 uses 5120 values per row, W13 only 4608. Right-align W13 so
+            # that for any cut b, out[:b] and gate_up[b:] are disjoint.
+            gate_up = out.flatten()[out.size(0) * 512 :].view(-1, 4608)
+            down_scale = down.new_empty((out.size(0), 18), dtype=torch.int32)
+            logger.info_once("Overlapping grouped W13 and W2 with PCP relay writes.")
+        else:
+            self.humming_forward(
+                "w13",
+                inputs=inputs,
+                weight=w1,
+                input_scale=input_scale,
+                input_scale_2=input_scale_2,
+                outputs=gate_up,
+                valid_shape_m=valid_shape_m,
+                expert_layout=expert_offsets,
+                compute_config=self.compute_config_str,
+                tuning_config=self.w13_tuning_config_str,
+            )
+
+            if active:
+                logger.info_once("Using active-row PCP SiLU MXFP4 quantization.")
+                inputs, input_scale, input_scale_2 = active_silu_mxfp4(
+                    gate_up, down, expert_offsets[-1:]
+                )
+            else:
+                inputs, input_scale, input_scale_2 = self.process_input(
+                    "w2",
+                    inputs=gate_up,
+                    quanted_input=down,
+                    activation=activation,
+                    num_valid_tokens=expert_offsets[-1:],
+                )
+
+        if early:
+            assert deferred is not None and deferred.project_and_send is not None
+            assert inv_perm is not None
             logger.info_once("Overlapping grouped W2 with PCP relay writes.")
 
             def project(layout: torch.Tensor) -> None:
+                if split_gate:
+                    self.humming_forward(
+                        "w13",
+                        inputs=inputs,
+                        weight=w1,
+                        input_scale=input_scale,
+                        input_scale_2=input_scale_2,
+                        outputs=gate_up,
+                        valid_shape_m=valid_shape_m,
+                        expert_layout=layout,
+                        compute_config=self.compute_config_str,
+                        tuning_config=self._split_gate_tuning,
+                    )
+                    x, scales, secondary = active_silu_mxfp4(
+                        gate_up, down, layout[-1:], start=layout[:1], scales=down_scale
+                    )
+                else:
+                    x, scales, secondary = inputs, input_scale, input_scale_2
                 self.humming_forward(
                     "w2",
-                    inputs=inputs,
+                    inputs=x,
                     weight=w2,
-                    input_scale=input_scale,
-                    input_scale_2=input_scale_2,
+                    input_scale=scales,
+                    input_scale_2=secondary,
                     outputs=buffers["down_output"],
                     valid_shape_m=valid_shape_m,
                     expert_layout=layout,
@@ -1242,7 +1297,7 @@ class HummingGroupedExperts(HummingExpertsBase):
                 )
 
             deferred.prefix_stream = deferred.project_and_send(
-                buffers["down_output"], inv_perm, expert_offsets, project
+                buffers["down_output"], inv_perm, expert_offsets, project, split_gate
             )
         else:
             self.humming_forward(

@@ -75,7 +75,15 @@ def _choose(counts, policy):
 
 @triton.jit
 def _route_plan(
-    ids, plan, rows, policy, BLOCK: tl.constexpr, rank=None, FIRST: tl.constexpr = 0
+    ids,
+    plan,
+    rows,
+    policy,
+    BLOCK: tl.constexpr,
+    rank=None,
+    FIRST: tl.constexpr = 0,
+    Inv=None,
+    Boundary=None,
 ):
     ix = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = tl.full((BLOCK,), 0, tl.int32)
@@ -87,7 +95,14 @@ def _route_plan(
         if FIRST:
             # Bit 9 is local to this sender. Every contribution to an early
             # row must be ready, including repeated routes to the same GPU.
-            ready = ready & ((peer != rank) | (slot % 48 < FIRST)).to(tl.int32)
+            if Inv is not None:
+                # A row-based cut can fall inside an expert. Test the
+                # actual permuted position of every local contribution.
+                pos = tl.load(Inv + ix * 6 + k, ix < rows * 8, -1)
+                complete = pos < tl.load(Boundary)
+            else:
+                complete = slot % 48 < FIRST
+            ready = ready & ((peer != rank) | complete).to(tl.int32)
     if FIRST:
         mask = mask | (ready << 9)
     # Low eight bits are the physical participants, bit 8 denotes a relay.
@@ -106,6 +121,18 @@ def _route_plan(
     # otherwise delays every rank at the first visibility fence.
     apply = n >= threshold
     tl.store(plan + ix, mask | (apply.to(tl.int32) << 8), ix < rows * 8)
+
+
+@triton.jit
+def _split_offsets(Offsets, First, Second):
+    # Target four fifths of this rank's actual work, rounded to the nearest
+    # 128-row tile. Preserve absolute row numbers, including empty experts.
+    i = tl.arange(0, 64)
+    end = tl.load(Offsets + 48)
+    offsets = tl.load(Offsets + i, i < 49, 0)
+    boundary = tl.minimum((4 * end + 320) // 640 * 128, end)
+    tl.store(First + i, tl.minimum(offsets, boundary), i < 49)
+    tl.store(Second + i, tl.maximum(offsets, boundary), i < 49)
 
 
 @triton.jit
@@ -303,14 +330,21 @@ class RelayCombine(PeerCombine):
         self.counts = torch.empty(8, dtype=torch.int32, device=device)
         self.plan = torch.empty(8 * capacity, dtype=torch.int32, device=device)
 
-    def _plan(self, ids: torch.Tensor, m: int, first: int = 0) -> None:
+    def _plan(
+        self,
+        ids: torch.Tensor,
+        m: int,
+        first: int = 0,
+        inv_perm: torch.Tensor | None = None,
+        boundary: torch.Tensor | None = None,
+    ) -> None:
         self.counts.zero_()
         _count_ranks[(triton.cdiv(ids.numel(), 2048),)](
             ids, self.counts, ids.numel(), 2048
         )
         _choose[(1,)](self.counts, self.policy, num_warps=1)
         _route_plan[(triton.cdiv(8 * m, 256),)](
-            ids, self.plan, m, self.policy, 256, self.rank, first
+            ids, self.plan, m, self.policy, 256, self.rank, first, inv_perm, boundary
         )
 
     def project_and_send(
@@ -322,6 +356,7 @@ class RelayCombine(PeerCombine):
         inv_perm: torch.Tensor,
         offsets: torch.Tensor,
         project: Callable[[torch.Tensor], None],
+        split_gate: bool = False,
     ) -> torch.cuda.Stream:
         """Overlap remote writes from complete rows with the remaining W2.
 
@@ -335,13 +370,22 @@ class RelayCombine(PeerCombine):
         assert inv_perm.numel() == ids.numel() and offsets.shape == (49,)
         assert all(x.is_contiguous() for x in (ids, weights, down, inv_perm, offsets))
         compute = torch.cuda.current_stream()
-        boundary = offsets[_FIRST_EXPERTS]
-        first = torch.minimum(offsets, boundary)
-        second = torch.maximum(offsets, boundary)
+        if split_gate:
+            first = torch.empty_like(offsets)
+            second = torch.empty_like(offsets)
+            _split_offsets[(1,)](offsets, first, second, num_warps=1)
+            first.record_stream(comm)
+        else:
+            boundary = offsets[_FIRST_EXPERTS]
+            first = torch.minimum(offsets, boundary)
+            second = torch.maximum(offsets, boundary)
         comm.wait_stream(compute)
         try:
             with torch.cuda.stream(comm):
-                self._plan(ids, m, _FIRST_EXPERTS)
+                if split_gate:
+                    self._plan(ids, m, _FIRST_EXPERTS, inv_perm, first[-1:])
+                else:
+                    self._plan(ids, m, _FIRST_EXPERTS)
             project(first)
             comm.wait_stream(compute)
             with torch.cuda.stream(comm):
