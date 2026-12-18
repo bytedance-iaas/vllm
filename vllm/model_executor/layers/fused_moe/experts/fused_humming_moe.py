@@ -892,6 +892,43 @@ class HummingIndexedExperts(HummingExpertsBase):
         )
 
 
+def _prefer_wide_mxfp4(ranges: list) -> list:
+    """Reuse a native FP4 tile already offered by this Humming layer.
+
+    On SM120 the wide tile needs fewer weight reads at high expert load.
+    Preserve the small-M and split-K choices, including their accumulation
+    order. Never mutate Humming's shared heuristic tables in place.
+    """
+    wide = next(
+        (
+            cfg
+            for _, _, cfg in ranges
+            if tuple(cfg.get("block_shape", ())) == (128, 256, 128)
+            and tuple(cfg.get("warp_shape", ())) == (64, 64, 128)
+            and cfg.get("mma_type") == "mxmma"
+            and cfg.get("num_stages") == 3
+            and cfg.get("use_stream_k") is False
+            and cfg.get("use_warp_spec") is False
+        ),
+        None,
+    )
+    if wide is None:
+        return ranges
+
+    def eligible(cfg: dict) -> bool:
+        m, n, k = cfg["block_shape"]
+        return (
+            m >= 64
+            and n == 256
+            and k == cfg["warp_shape"][2] == 128
+            and cfg.get("use_stream_k") is False
+            and cfg.get("mma_type") == "mxmma"
+            and cfg.get("num_sms") == wide.get("num_sms")
+        )
+
+    return [(lo, hi, wide if eligible(cfg) else cfg) for lo, hi, cfg in ranges]
+
+
 class HummingGroupedExperts(HummingExpertsBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -908,6 +945,14 @@ class HummingGroupedExperts(HummingExpertsBase):
             and self._pack_mxfp4
             and self._supports_active_mxfp4()
         )
+        if (
+            os.getenv("VLLM_DSV41_PCP_AGRS_WIDE_MX") == "1"
+            and self._active_mxfp4
+            and not self.compute_config["use_batch_invariant"]
+            and self.num_experts == 48
+            and self.global_num_experts == 384
+        ):
+            self._tune_grouped_mxfp4()
 
         if ENGINE_LEVEL is not None and ENGINE_LEVEL >= ObsLevel.L2_STAGE:
             from vllm.config.vllm import get_current_vllm_config_or_none
@@ -915,6 +960,25 @@ class HummingGroupedExperts(HummingExpertsBase):
             config = get_current_vllm_config_or_none()
             if config is not None and config.is_dsv41_full_prefill_pcp_mooncake:
                 self.humming_forward = self._humming_forward_with_padding_sample
+
+    def _tune_grouped_mxfp4(self) -> None:
+        from vllm.utils.humming import dtypes
+
+        first = self.humming_configs["w13"]
+        if (first.shape_k, first.shape_n) != (5120, 4608):
+            return
+        for cfg in self.humming_configs.values():
+            if cfg.a_dtype != dtypes.float4e2m1 or cfg.b_dtype != dtypes.float4e2m1:
+                return
+        w13 = _prefer_wide_mxfp4(self.w13_tuning_config)
+        w2 = _prefer_wide_mxfp4(self.w2_tuning_config)
+        if w13 == self.w13_tuning_config and w2 == self.w2_tuning_config:
+            return
+        self.w13_tuning_config = w13
+        self.w2_tuning_config = w2
+        self.w13_tuning_config_str = json.dumps(w13)
+        self.w2_tuning_config_str = json.dumps(w2)
+        logger.info_once("Using wide grouped MXFP4 tiles on SM120.")
 
     def _supports_active_mxfp4(self) -> bool:
         from vllm.utils.humming import InputQuantizationMode, dtypes
