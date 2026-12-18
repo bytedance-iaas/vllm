@@ -530,6 +530,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             and not vllm_config.parallel_config.enable_dbo
             and current_platform.is_device_capability(120)
         )
+        self._pack_pcp_kv = (
+            self._pack_swa_before_gather
+            and os.getenv("VLLM_DSV41_PCP_PACK_KV") == "1"
+            and self.kv_cache_dtype == "nvfp4_ds_mla"
+            and self.is_kv_source
+            and self.indexer is not None
+            and self.indexer.owns_k
+            and self.indexer.use_fp4_kv
+            and self.indexer.head_dim == 128
+        )
         self.swa_bytes_per_token = 528 if self.kv_mxfp8 else 584
         # nvfp4_ds_mla keeps the MXFP8 sliding-window record and stores the
         # compressed cache as NVFP4 (256 B of e2m1 pairs + 32 e4m3 scales).
@@ -725,6 +735,18 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
             cache_kv, slot_mapping = kv, swa_metadata.slot_mapping
             if self.use_pcp:
+                if (
+                    self._pack_pcp_kv
+                    and self.compress_ratio == 1
+                    and kv.shape[0] >= 128
+                ):
+                    from .nvidia.ops.pcp_kv import gather_kv_records
+
+                    assert self.compressor is not None
+                    latent = self.compressor(kv_score, positions)
+                    assert latent is not None
+                    gather_kv_records(self, get_pcp_group(), attn_metadata, latent, kv)
+                    return
                 cache_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
                 assert swa_metadata.cache_slot_mapping is not None
                 assert swa_metadata.cache_positions is not None
@@ -988,14 +1010,27 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         cache_latent = latent
         cache_positions = positions
+        cache_published = False
         if self.use_pcp and latent is not None:
             assert isinstance(attn_metadata, dict)
             swa_metadata = cast(
                 "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
             )
             assert swa_metadata.cache_positions is not None
-            cache_latent = get_pcp_group().all_gather(latent, dim=0)
             cache_positions = swa_metadata.cache_positions
+            # The SWA gather has already overlapped Q. The two compressed
+            # caches share a single collective, even on locally empty ranks.
+            if (
+                self._pack_pcp_kv
+                and self.compress_ratio == 2
+                and latent.shape[0] >= 768
+            ):
+                from .nvidia.ops.pcp_kv import gather_kv_records
+
+                gather_kv_records(self, get_pcp_group(), attn_metadata, latent)
+                cache_published = True
+            else:
+                cache_latent = get_pcp_group().all_gather(latent, dim=0)
 
         def prepare_indexer():
             if indexer is None:
@@ -1009,9 +1044,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 qr_scale,
                 cache_latent=cache_latent,
                 cache_positions=cache_positions,
+                cache_published=cache_published,
             )
 
-        if compressor is not None:
+        if compressor is not None and not cache_published:
             indexer_result, _ = maybe_execute_in_parallel(
                 prepare_indexer,
                 lambda: compressor.insert_cache(
@@ -1592,6 +1628,23 @@ class DeepseekV4Indexer(nn.Module):
             return
         assert self.owns_k
         indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
+        self._produce_k_into(
+            latent,
+            positions,
+            rotary_emb,
+            self.k_cache.kv_cache,
+            indexer_metadata.slot_mapping,
+        )
+
+    def _produce_k_into(
+        self,
+        latent: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb: nn.Module,
+        cache: torch.Tensor,
+        slots: torch.Tensor,
+    ) -> None:
+        """Use the same projection and quantizer for pages and PCP records."""
         # ReplicatedLinear returns (output, bias); bias is None. Rows at
         # non-boundary tokens hold garbage latent and are skipped by the
         # store kernel.
@@ -1602,8 +1655,8 @@ class DeepseekV4Indexer(nn.Module):
             rotary_emb.cos_sin_cache,
             self.k_norm.weight,
             self.k_norm.variance_epsilon,
-            self.k_cache.kv_cache,
-            indexer_metadata.slot_mapping,
+            cache,
+            slots,
             self.compress_ratio,
             self.use_fp4_kv,
         )
@@ -1650,6 +1703,7 @@ class DeepseekV4Indexer(nn.Module):
         *,
         cache_latent: torch.Tensor | None = None,
         cache_positions: torch.Tensor | None = None,
+        cache_published: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         if cache_latent is None:
             cache_latent = latent
@@ -1672,7 +1726,7 @@ class DeepseekV4Indexer(nn.Module):
             ):
                 # candidates num smaller than topk, every candidate is selected
                 # but we still need to build k cache
-                if self.owns_k:
+                if self.owns_k and not cache_published:
                     self._produce_k(cache_latent, cache_positions, rotary_emb)
                 assert self.topk_indices_buffer is not None
                 if num_tokens > 0:
@@ -1686,7 +1740,7 @@ class DeepseekV4Indexer(nn.Module):
                     )
                 return None, None, None
 
-        if self.owns_k:
+        if self.owns_k and not cache_published:
             # K write must land before indexer_op reads the cache
             # (skip_k_cache_insert=True).
             self._produce_k(cache_latent, cache_positions, rotary_emb)

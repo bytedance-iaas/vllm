@@ -112,6 +112,7 @@ def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
     rotary = SimpleNamespace(cos_sin_cache=torch.empty(0))
     layer = SimpleNamespace(
         use_pcp=pcp_size > 1,
+        _pack_pcp_kv=False,
         _run_parallel_input_projections=lambda hidden: (hidden, None, None),
         _split_qkv_and_norm=lambda projected: (None, None, kv),
         swa_cache_layer=SimpleNamespace(
@@ -173,9 +174,11 @@ def test_pcp_gathers_routing_ids_once_after_local_input_preparation(
         engram_hash=None,
         embed_input_ids=embed,
         start_layer=0,
+        encoder_only_boundary=None,
         decoder_replay_start=2,
         decoder_replay_layers=None,
         aux_hidden_state_layers=(),
+        collect_remote_aux_hidden_states=lambda _: [],
         _mtp_hidden_buffer=None,
         _run_layers=run_layers,
         _collapse=lambda hidden, *args: hidden,
