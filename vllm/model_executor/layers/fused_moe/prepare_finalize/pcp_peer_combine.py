@@ -104,6 +104,9 @@ class PeerCombine:
     def buffer_size(rows: int) -> int:
         return 2 * 7 * rows * (5120 + 4 * 40)
 
+    def bank_bytes(self) -> int:
+        return PeerCombine.buffer_size(self.capacity) // 2
+
     def __init__(self, rank: int, capacity: int, cpu_group, device: torch.device):
         from vllm.model_executor.layers.minimax_rms_norm.lamport_workspace import (
             IpcBuffer,
@@ -160,7 +163,7 @@ class PeerCombine:
             num_warps=4,
         )
         # The next fence joins all readers of this bank before reuse.
-        self.offset = self.buffer_size(self.capacity) // 2 - self.offset
+        self.offset = self.bank_bytes() - self.offset
 
 
 # Each PCP group shares exactly one bank pair across all MoE layers. Keeping
@@ -195,15 +198,21 @@ def _get_peer(capacity: int, device: torch.device):
             )
         )
         relay = os.getenv("VLLM_DSV41_PCP_AGRS_RELAY") == "1"
-        ready = torch.tensor([int(local), int(relay)], device="cpu")
+        dispatch = relay and os.getenv("VLLM_DSV41_PCP_AGRS_MX_DISPATCH") == "1"
+        ready = torch.tensor([int(local), int(relay), int(dispatch)], device="cpu")
         torch.distributed.all_reduce(ready, group=cpu)
         if not same or ready[0].item() != 8:
             raise RuntimeError(
                 "PCP INT8 combine requires eight local peer-connected GPUs and PyNCCL"
             )
-        if ready[1].item() not in (0, 8):
-            raise RuntimeError("PCP relay mode must agree across all eight ranks")
-        if relay:
+        if any(v not in (0, 8) for v in ready[1:].tolist()):
+            raise RuntimeError("PCP relay and dispatch modes must agree across ranks")
+        if dispatch:
+            from .pcp_peer_dispatch import DispatchRelayCombine
+
+            peer = DispatchRelayCombine(rank, capacity, cpu, device)
+            logger.info("PCP routed relay ready on rank %d with MX dispatch", rank)
+        elif relay:
             from .pcp_peer_relay import RelayCombine
 
             peer = RelayCombine(rank, capacity, cpu, device)
@@ -239,6 +248,24 @@ def broadcast_replay(
         part.view(t.dtype).view_as(t) for part, t in zip(data.split(sizes), fields)
     )
     return a, s, i, w
+
+
+def dispatch_mx(
+    x: torch.Tensor,
+    scales: torch.Tensor,
+    weights: torch.Tensor,
+    ids: torch.Tensor,
+    capacity: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    # Join peer initialization before choosing the first collective. All
+    # ranks enter this helper for eligible shapes, even if relay is off.
+    peer, comm = _get_peer(capacity, x.device)
+    from .pcp_peer_dispatch import DispatchRelayCombine
+
+    if not isinstance(peer, DispatchRelayCombine):
+        return None
+    logger.info_once("Using two-stage PCP MXFP4 expert dispatch.")
+    return peer.dispatch(x, scales, weights, ids, comm)
 
 
 def reduce_replay(src: torch.Tensor, out: torch.Tensor, owner: int, comm) -> None:

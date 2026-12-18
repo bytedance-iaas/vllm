@@ -327,38 +327,56 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             )
             return a1q, a1q_scale, None, topk_ids, topk_weights
 
-        with self._comm_region():
-            res = get_ep_group().dispatch(
-                a1q,
-                topk_weights,
-                topk_ids,
-                is_sequence_parallel=self.is_sequence_parallel,
-                extra_tensors=extra_tensors,
-            )
+        routed = None
+        if (
+            512 <= a1.shape[0] <= self.pcp_peer_capacity
+            and a1q.shape[1] == 2560
+            and a1q.dtype == torch.uint8
+            and scales is not None
+            and len(scales) == 1
+            and scales[0].dtype == torch.int32
+            and local_token_lora_mapping is None
+        ):
+            from .pcp_peer_combine import dispatch_mx
 
-        if extra_tensors is None:
-            assert len(res) == 3
-            a1q, topk_weights, topk_ids = res
-            a1q_scale = a1q_scale_orig
+            routed = dispatch_mx(
+                a1q, scales[0], topk_weights, topk_ids, self.pcp_peer_capacity
+            )
+        if routed is not None:
+            a1q, a1q_scale, topk_weights, topk_ids = routed
         else:
-            assert len(res) == 4
-            a1q, topk_weights, topk_ids, gathered_extras = res
-            gathered_extras = list(gathered_extras)
-            if local_token_lora_mapping is not None:
-                dispatched_lora_mapping = gathered_extras.pop()
-                assert lora_ctx is not None
-                lora_ctx.local_token_lora_mapping = dispatched_lora_mapping
-            if scales is not None:
-                a1q_scale = _unwrap_scale_and_prepare_for_moe(
-                    gathered_extras, quant_config
+            with self._comm_region():
+                res = get_ep_group().dispatch(
+                    a1q,
+                    topk_weights,
+                    topk_ids,
+                    is_sequence_parallel=self.is_sequence_parallel,
+                    extra_tensors=extra_tensors,
                 )
-            else:
+
+            if extra_tensors is None:
+                assert len(res) == 3
+                a1q, topk_weights, topk_ids = res
                 a1q_scale = a1q_scale_orig
+            else:
+                assert len(res) == 4
+                a1q, topk_weights, topk_ids, gathered_extras = res
+                gathered_extras = list(gathered_extras)
+                if local_token_lora_mapping is not None:
+                    dispatched_lora_mapping = gathered_extras.pop()
+                    assert lora_ctx is not None
+                    lora_ctx.local_token_lora_mapping = dispatched_lora_mapping
+                if scales is not None:
+                    a1q_scale = _unwrap_scale_and_prepare_for_moe(
+                        gathered_extras, quant_config
+                    )
+                else:
+                    a1q_scale = a1q_scale_orig
 
         meta = None
         if (
             self._pcp_fuse_unpermute
-            and 256 <= a1.shape[0] <= self.pcp_peer_capacity
+            and 320 <= a1.shape[0] <= self.pcp_peer_capacity
             and not apply_router_weight_on_input
             and a1q_scale is not None
             and topk_weights.dtype == torch.float32

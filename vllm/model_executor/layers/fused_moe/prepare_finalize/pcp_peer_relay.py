@@ -227,6 +227,10 @@ class RelayCombine(PeerCombine):
         # contributions. The second fence retires all users of that scratch.
         return rows * (2 * 7 + 3) * _ROW_BYTES
 
+    def bank_bytes(self) -> int:
+        # Keep the same bank boundaries across small and large batches.
+        return 7 * self.capacity * _ROW_BYTES
+
     def __init__(self, rank: int, capacity: int, cpu_group, device: torch.device):
         super().__init__(rank, capacity, cpu_group, device)
         self.policy = torch.empty(1, dtype=torch.int32, device=device)
@@ -244,6 +248,9 @@ class RelayCombine(PeerCombine):
     ) -> None:
         m = out.shape[0]
         assert 0 < m <= self.capacity
+        if m < 320 and permuted is None:
+            # Small rows cannot offset the second fence and policy launches.
+            return super().run(src, ids, out, fence)
         assert (
             src.shape == (m * 8, 5120)
             and ids.shape == (m * 8, 6)
@@ -253,7 +260,7 @@ class RelayCombine(PeerCombine):
         assert ids.dtype in (torch.int32, torch.int64)
         assert src.is_contiguous() and ids.is_contiguous() and out.is_contiguous()
         ptr = self.pointers
-        scratch = self.capacity * 14 * _ROW_BYTES
+        scratch = 2 * self.bank_bytes()
         self.counts.zero_()
         _count_ranks[(triton.cdiv(ids.numel(), 2048),)](
             ids, self.counts, ids.numel(), 2048
