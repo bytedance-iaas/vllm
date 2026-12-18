@@ -4,6 +4,7 @@
 
 import json
 import math
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -33,6 +34,7 @@ from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
     MoEPermuteScratch,
     get_moe_permute_scratch,
     moe_permute,
+    moe_permute_mxfp4,
     moe_permute_unpermute_supported,
     moe_prepare_scatter,
     moe_unpermute,
@@ -895,6 +897,13 @@ class HummingGroupedExperts(HummingExpertsBase):
         super().__init__(*args, **kwargs)
         from vllm.v1.observability.level import ENGINE_LEVEL, ObsLevel
 
+        self._pack_mxfp4 = (
+            os.getenv("VLLM_DSV41_PCP_AGRS_PACK_MX") == "1"
+            and self.quant_config.pre_dispatch_mx
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+        )
+
         if ENGINE_LEVEL is not None and ENGINE_LEVEL >= ObsLevel.L2_STAGE:
             from vllm.config.vllm import get_current_vllm_config_or_none
 
@@ -1016,16 +1025,40 @@ class HummingGroupedExperts(HummingExpertsBase):
             # to hold the permuted hidden states.
             permuted_hidden_states = buffers["quanted_gate_up_input"]
             assert permuted_hidden_states.dtype == hidden_states.dtype
-            hidden_states, a1q_scale, expert_offsets, inv_perm, _ = moe_permute(
-                hidden_states=hidden_states,
-                a1q_scale=a1q_scale,
-                topk_ids=topk_ids,
-                n_expert=global_num_experts,
-                n_local_expert=self.num_experts,
-                expert_map=expert_map,
-                permuted_hidden_states=permuted_hidden_states,
-                scratch=self._get_permute_scratch(),
-            )
+            scratch = self._get_permute_scratch()
+            if (
+                self._pack_mxfp4
+                and scratch is not None
+                and expert_map is not None
+                and topk_ids.size(1) == 6
+                and topk_ids.size(0) > 0
+                and hidden_states.dtype == torch.uint8
+                and hidden_states.shape[1] == 2560
+                and hidden_states.is_contiguous()
+                and a1q_scale.dtype == torch.int32
+                and a1q_scale.shape == (topk_ids.size(0), 40)
+                and a1q_scale.is_contiguous()
+            ):
+                hidden_states, a1q_scale, expert_offsets, inv_perm = moe_permute_mxfp4(
+                    hidden_states,
+                    a1q_scale,
+                    topk_ids,
+                    expert_map,
+                    permuted_hidden_states,
+                    scratch,
+                )
+                logger.info_once("Using fused MXFP4 expert row and scale permutation.")
+            else:
+                hidden_states, a1q_scale, expert_offsets, inv_perm, _ = moe_permute(
+                    hidden_states=hidden_states,
+                    a1q_scale=a1q_scale,
+                    topk_ids=topk_ids,
+                    n_expert=global_num_experts,
+                    n_local_expert=self.num_experts,
+                    expert_map=expert_map,
+                    permuted_hidden_states=permuted_hidden_states,
+                    scratch=scratch,
+                )
             scatter_idx = None
             num_valid_tokens = None
 

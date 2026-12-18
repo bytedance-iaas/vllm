@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from vllm.triton_utils import tl, triton
 from vllm.v1.worker.workspace import (
     current_workspace_manager,
     is_workspace_manager_initialized,
@@ -115,6 +116,54 @@ def moe_prepare_scatter(
         scratch.topk_ids_for_sort[:expanded_rows].view(n_token, topk),
     )
     return scratch.expert_first_token_offset, inverse
+
+
+@triton.jit
+def _scatter_mxfp4_rows(x, scales, y, output_scales, inverse, end):
+    row = tl.program_id(0)
+    limit = tl.load(end)
+    col = tl.arange(0, 1024)
+    group = tl.arange(0, 64)
+    for k in tl.static_range(6):
+        dst = tl.load(inverse + row * 6 + k)
+        # A peer may have supplied only the rows bound for local experts.
+        # Inactive rows must remain unread even if their old bytes are valid.
+        if (dst >= 0) & (dst < limit):
+            values = tl.load(x + row * 640 + col, col < 640, 0)
+            exponents = tl.load(scales + row * 40 + group, group < 40, 0)
+            tl.store(y + dst * 640 + col, values, col < 640)
+            tl.store(output_scales + dst * 40 + group, exponents, group < 40)
+
+
+def moe_permute_mxfp4(
+    hidden_states: torch.Tensor,
+    scales: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor,
+    out: torch.Tensor,
+    scratch: MoEPermuteScratch,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Scatter 5120 packed values and 160 E8M0 exponents per local route."""
+    n = topk_ids.shape[0]
+    assert n > 0 and topk_ids.shape == (n, 6)
+    assert hidden_states.shape == (n, 2560) and hidden_states.dtype == torch.uint8
+    assert scales.shape == (n, 40) and scales.dtype == torch.int32
+    assert out.shape == (n * 6, 2560) and out.dtype == hidden_states.dtype
+    assert (
+        hidden_states.is_contiguous() and scales.is_contiguous() and out.is_contiguous()
+    )
+    offsets, inverse = moe_prepare_scatter(topk_ids, expert_map, scratch)
+    output_scales = scales.new_empty((n * 6, 40))
+    _scatter_mxfp4_rows[(n,)](
+        hidden_states.view(torch.int32),
+        scales,
+        out.view(torch.int32),
+        output_scales,
+        inverse,
+        offsets[-1:],
+        num_warps=1,
+    )
+    return out, output_scales, offsets, inverse.flatten()
 
 
 def get_moe_permute_scratch(
