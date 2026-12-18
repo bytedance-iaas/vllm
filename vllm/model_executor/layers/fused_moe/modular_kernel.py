@@ -159,6 +159,22 @@ class DeferredUnpermute(TopKWeightAndReduce):
     permuted: torch.Tensor | None = None
     inv_perm: torch.Tensor | None = None
     offsets: torch.Tensor | None = None
+    # A prepare/finalize backend may accept completed rows of the grouped
+    # down projection before all experts finish. Both fields are per-call.
+    project_and_send: (
+        Callable[
+            [torch.Tensor, torch.Tensor, torch.Tensor, Callable[[torch.Tensor], None]],
+            torch.cuda.Stream,
+        ]
+        | None
+    ) = None
+    prefix_stream: torch.cuda.Stream | None = None
+
+    def wait_for_prefix(self) -> None:
+        if self.prefix_stream is not None:
+            consumer = torch.cuda.current_stream(self.prefix_stream.device)
+            if consumer != self.prefix_stream:
+                consumer.wait_stream(self.prefix_stream)
 
     def inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         assert self.permuted is not None
@@ -178,6 +194,7 @@ class DeferredUnpermute(TopKWeightAndReduce):
         assert not apply_router_weight_on_input
         if output is None:
             output = fused_expert_output
+        self.wait_for_prefix()
         values, indices, offsets = self.inputs()
         moe_unpermute(output, values, topk_weights, indices, offsets)
         return output
@@ -1648,6 +1665,10 @@ class FusedMoEKernelModularImpl:
         ):
             assert not dbo_enabled() or self.prepare_finalize.supports_dbo()
             if finalize_only:
+                # The synchronous fallback does not have a receiver to
+                # join the early writes if the shared expert raises.
+                if deferred_unpermute is not None:
+                    deferred_unpermute.wait_for_prefix()
                 self._maybe_apply_shared_experts(shared_experts, shared_experts_input)
 
             self.prepare_finalize.finalize(

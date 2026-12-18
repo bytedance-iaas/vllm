@@ -284,6 +284,8 @@ def combine_routed(
     capacity: int,
     permuted: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     | None = None,
+    *,
+    prefix_sent: bool = False,
 ) -> None:
     peer, comm = _get_peer(capacity, out.device)
 
@@ -295,7 +297,7 @@ def combine_routed(
         from .pcp_peer_relay import RelayCombine
 
         assert isinstance(peer, RelayCombine)
-        peer.run(src, ids, out, barrier, permuted)
+        peer.run(src, ids, out, barrier, permuted, prefix_sent=prefix_sent)
         logger.info_once("Using fused PCP MoE unpermute and relay send.")
     else:
         peer.run(src, ids, out, barrier)

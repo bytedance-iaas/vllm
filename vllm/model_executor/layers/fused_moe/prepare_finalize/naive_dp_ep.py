@@ -3,7 +3,7 @@
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from functools import cache
+from functools import cache, partial
 
 import torch
 
@@ -155,6 +155,10 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         self._pcp_priority_combine = (
             self._pcp_fuse_unpermute
             and os.getenv("VLLM_DSV41_PCP_AGRS_PRIORITY") == "1"
+        )
+        self._pcp_early_combine = (
+            self._pcp_priority_combine
+            and os.getenv("VLLM_DSV41_PCP_AGRS_EARLY_COMBINE") == "1"
         )
         self._pcp_owner_moe = os.getenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE") == "1"
         if (
@@ -402,9 +406,20 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         ):
             # The owner-only broadcast above never reaches this path.
             assert topk_ids.shape[0] == a1.shape[0] * 8
-            meta = mk.ExpertTokensMetadata(
-                None, None, deferred_unpermute=mk.DeferredUnpermute()
-            )
+            deferred = mk.DeferredUnpermute()
+            if self._pcp_early_combine and routed is not None:
+                # Routed dispatch has already established a relay on every
+                # rank. Do not open new communication groups inside a GEMM.
+                from .pcp_peer_combine import _get_peer
+
+                peer, _ = _get_peer(self.pcp_peer_capacity, a1q.device)
+                deferred.project_and_send = partial(
+                    peer.project_and_send,
+                    topk_ids,
+                    topk_weights,
+                    _pcp_combine_stream(a1q.device, -1),
+                )
+            meta = mk.ExpertTokensMetadata(None, None, deferred_unpermute=deferred)
         return a1q, a1q_scale, meta, topk_ids, topk_weights
 
     def finalize(
@@ -437,11 +452,19 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             # The router already converted logical to physical ids. Only
             # the layout of those physical slots is fixed across EPLB moves.
             permuted = None
+            prefix_sent = False
             if isinstance(weight_and_reduce_impl, mk.DeferredUnpermute):
                 values, indices, offsets = weight_and_reduce_impl.inputs()
                 permuted = values, topk_weights, indices, offsets
+                weight_and_reduce_impl.wait_for_prefix()
+                prefix_sent = weight_and_reduce_impl.prefix_stream is not None
             combine_routed(
-                fused_expert_output, topk_ids, output, self.pcp_peer_capacity, permuted
+                fused_expert_output,
+                topk_ids,
+                output,
+                self.pcp_peer_capacity,
+                permuted,
+                prefix_sent=prefix_sent,
             )
             return
         if isinstance(weight_and_reduce_impl, TopKWeightAndReduceDelegate):

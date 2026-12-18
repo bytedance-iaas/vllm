@@ -945,6 +945,7 @@ class HummingGroupedExperts(HummingExpertsBase):
             and self._pack_mxfp4
             and self._supports_active_mxfp4()
         )
+        self._split_w2_tuning: str | None = None
         if (
             os.getenv("VLLM_DSV41_PCP_AGRS_WIDE_MX") == "1"
             and self._active_mxfp4
@@ -972,6 +973,18 @@ class HummingGroupedExperts(HummingExpertsBase):
                 return
         w13 = _prefer_wide_mxfp4(self.w13_tuning_config)
         w2 = _prefer_wide_mxfp4(self.w2_tuning_config)
+        if os.getenv("VLLM_DSV41_PCP_AGRS_EARLY_COMBINE") == "1":
+            # Use exactly the original large-M tile. With PDL the two
+            # grouped launches can race at a partially filled boundary
+            # block, so neither launch may signal an early completion.
+            large = [c for _, hi, c in w2 if hi > 512 * 6]
+            if (
+                large
+                and all(c == large[0] for c in large)
+                and tuple(large[0]["block_shape"]) == (128, 256, 128)
+                and large[0].get("use_stream_k") is False
+            ):
+                self._split_w2_tuning = json.dumps(large[0] | {"use_pdl": False})
         if w13 == self.w13_tuning_config and w2 == self.w2_tuning_config:
             return
         self.w13_tuning_config = w13
@@ -1199,26 +1212,54 @@ class HummingGroupedExperts(HummingExpertsBase):
                 num_valid_tokens=expert_offsets[-1:],
             )
 
-        self.humming_forward(
-            "w2",
-            inputs=inputs,
-            weight=w2,
-            input_scale=input_scale,
-            input_scale_2=input_scale_2,
-            outputs=buffers["down_output"],
-            valid_shape_m=valid_shape_m,
-            expert_layout=expert_offsets,
-            compute_config=self.compute_config_str,
-            tuning_config=self.w2_tuning_config_str,
+        deferred = (
+            expert_tokens_meta.deferred_unpermute
+            if expert_tokens_meta is not None
+            else None
         )
-
-        down_output = buffers["down_output"].view(*topk_ids.shape, -1)
         if (
-            expert_tokens_meta is not None
-            and expert_tokens_meta.deferred_unpermute is not None
+            deferred is not None
+            and deferred.project_and_send is not None
+            and self._split_w2_tuning is not None
+            and valid_shape_m >= 512 * 6
+            and expanded_offsets is None
+            and inv_perm is not None
         ):
+            logger.info_once("Overlapping grouped W2 with PCP relay writes.")
+
+            def project(layout: torch.Tensor) -> None:
+                self.humming_forward(
+                    "w2",
+                    inputs=inputs,
+                    weight=w2,
+                    input_scale=input_scale,
+                    input_scale_2=input_scale_2,
+                    outputs=buffers["down_output"],
+                    valid_shape_m=valid_shape_m,
+                    expert_layout=layout,
+                    compute_config=self.compute_config_str,
+                    tuning_config=self._split_w2_tuning,
+                )
+
+            deferred.prefix_stream = deferred.project_and_send(
+                buffers["down_output"], inv_perm, expert_offsets, project
+            )
+        else:
+            self.humming_forward(
+                "w2",
+                inputs=inputs,
+                weight=w2,
+                input_scale=input_scale,
+                input_scale_2=input_scale_2,
+                outputs=buffers["down_output"],
+                valid_shape_m=valid_shape_m,
+                expert_layout=expert_offsets,
+                compute_config=self.compute_config_str,
+                tuning_config=self.w2_tuning_config_str,
+            )
+        down_output = buffers["down_output"].view(*topk_ids.shape, -1)
+        if deferred is not None:
             assert expanded_offsets is None and inv_perm is not None
-            deferred = expert_tokens_meta.deferred_unpermute
             deferred.permuted = down_output
             deferred.inv_perm = inv_perm
             deferred.offsets = expert_offsets

@@ -137,3 +137,142 @@ def test_permuted_send_matches_separate_unpermute(dtype: torch.dtype) -> None:
         )
         assert torch.equal(actual[keep], src[keep])
         assert torch.isnan(actual[~keep]).all()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(120), reason="SM120 routed PCP"
+)
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_early_relay_writes_only_complete_remote_rows(dtype):
+    device = torch.device("cuda")
+    work = object.__new__(RelayCombine)
+    m = work.capacity = 67
+    rows = m * 8
+    work.plan = torch.empty(rows, device=device, dtype=torch.int32)
+    work.policy = torch.empty(1, device=device, dtype=torch.int32)
+    work.counts = torch.empty(8, device=device, dtype=torch.int32)
+    inbox = torch.empty((8, work.buffer_size(m)), device=device, dtype=torch.uint8)
+    work.pointers = torch.tensor([p.data_ptr() for p in inbox], device=device)
+    gen = torch.Generator(device=device).manual_seed(321)
+    weights = torch.rand((rows, 6), device=device, generator=gen)
+    comm = torch.cuda.Stream(priority=-1)
+    for rank in range(8):
+        work.rank = rank
+        work.offset = (rank % 2) * work.bank_bytes()
+        ids = torch.randint(384, (rows, 6), dtype=dtype, device=device, generator=gen)
+        ids[::11] = -1
+        # Include multiple local contributors on both sides of the cut.
+        ids[1::11, :2] = rank * 48 + torch.tensor([23, 24], device=device)
+        ids[2::11, :2] = rank * 48 + torch.tensor([0, 21], device=device)
+        local = (ids // 48) == rank
+        slots = (ids[local] % 48).long()
+        counts = torch.bincount(slots, minlength=48)
+        offsets = torch.nn.functional.pad(counts.cumsum(0), (1, 0))
+        inv = torch.full_like(ids, slots.numel(), dtype=torch.int32)
+        inv[local] = slots.argsort().argsort().int()
+        down = torch.randn(
+            (rows * 6, 5120), device=device, dtype=torch.bfloat16, generator=gen
+        )
+        src = torch.full((rows, 5120), float("nan"), device=device, dtype=down.dtype)
+        args = (
+            work.plan,
+            work.pointers,
+            rank,
+            m,
+            work.offset,
+            2 * work.bank_bytes(),
+            _ROW_BYTES,
+            8192,
+        )
+        work._plan(ids, m)
+        inbox.fill_(165)
+        _send_first[(rows,)](src, *args, down, weights, inv, offsets[-1:], num_warps=8)
+        wanted = inbox.clone()
+        actual = torch.full_like(src, float("nan"))
+        partial = torch.full_like(down, float("nan"))
+        inbox.fill_(165)
+        split = int(offsets[24])
+        layouts = []
+
+        def project(layout, layouts=layouts, partial=partial, down=down, split=split):
+            layouts.append(layout)
+            if len(layouts) == 1:
+                partial[:split].copy_(down[:split])
+            else:
+                partial[split:].copy_(down[split:])
+
+        stream = work.project_and_send(
+            ids, weights, comm, partial, inv, offsets, project
+        )
+        assert stream == comm
+        torch.cuda.current_stream().wait_stream(stream)
+        assert torch.equal(layouts[0], offsets.clamp(max=split))
+        assert torch.equal(layouts[1], offsets.clamp(min=split))
+        assert torch.equal(
+            (work.plan & 512) != 0, ~(local & (ids % 48 >= 24)).any(dim=1)
+        )
+        assert (inbox != 165).any()
+        _send_first[(rows,)](
+            actual,
+            *args,
+            partial,
+            weights,
+            inv,
+            offsets[-1:],
+            PREFIX_SENT=True,
+            num_warps=8,
+        )
+        assert torch.equal(inbox, wanted)
+        torch.testing.assert_close(actual, src, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(120), reason="SM120 routed PCP"
+)
+@pytest.mark.parametrize("fail_at", [None, 1, 2])
+def test_early_relay_stream_handoff(monkeypatch, fail_at):
+    from vllm.model_executor.layers.fused_moe.modular_kernel import DeferredUnpermute
+
+    work = object.__new__(RelayCombine)
+    work.rank = work.offset = 0
+    work.capacity = 8
+    work.plan = torch.empty(64, device="cuda", dtype=torch.int32)
+    work.policy = torch.empty(1, device="cuda", dtype=torch.int32)
+    work.counts = torch.empty(8, device="cuda", dtype=torch.int32)
+    # No valid routes, so the early kernel must not dereference any peer.
+    work.pointers = torch.zeros(8, device="cuda", dtype=torch.int64)
+    ids = torch.full((64, 6), -1, device="cuda", dtype=torch.int32)
+    weights = torch.zeros_like(ids, dtype=torch.float32)
+    offsets = torch.zeros(49, device="cuda", dtype=torch.int64)
+    down = torch.empty((64 * 6, 5120), device="cuda", dtype=torch.bfloat16)
+    main = torch.cuda.current_stream()
+    aux = torch.cuda.Stream(priority=-1)
+    waits = []
+    original = torch.cuda.Stream.wait_stream
+
+    def record(self, other):
+        waits.append((self, other))
+        return original(self, other)
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_stream", record)
+    calls = 0
+
+    def project(layout):
+        nonlocal calls
+        calls += 1
+        if calls == fail_at:
+            raise RuntimeError("interrupted projection")
+
+    args = ids, weights, aux, down, ids, offsets, project
+    if fail_at is not None:
+        with pytest.raises(RuntimeError, match="interrupted projection"):
+            work.project_and_send(*args)
+        assert waits[-1] == (main, aux)
+    else:
+        reduction = DeferredUnpermute(prefix_stream=work.project_and_send(*args))
+        assert calls == 2
+        with torch.cuda.stream(aux):
+            reduction.wait_for_prefix()
+        assert waits == [(aux, main), (aux, main)]
+        reduction.wait_for_prefix()
+        assert waits[-1] == (main, aux)

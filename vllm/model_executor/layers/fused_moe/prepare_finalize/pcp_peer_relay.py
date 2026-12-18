@@ -16,6 +16,7 @@ from vllm.triton_utils import tl, triton
 from .pcp_peer_combine import PeerCombine
 
 _ROW_BYTES = 5120 + 160 * 2
+_FIRST_EXPERTS = 24
 
 
 @triton.jit
@@ -73,12 +74,22 @@ def _choose(counts, policy):
 
 
 @triton.jit
-def _route_plan(ids, plan, rows, policy, BLOCK: tl.constexpr):
+def _route_plan(
+    ids, plan, rows, policy, BLOCK: tl.constexpr, rank=None, FIRST: tl.constexpr = 0
+):
     ix = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = tl.full((BLOCK,), 0, tl.int32)
+    ready = tl.full((BLOCK,), 1, tl.int32)
     for k in tl.static_range(6):
-        peer = tl.load(ids + ix * 6 + k, ix < rows * 8, -1).to(tl.uint32) // 48
+        slot = tl.load(ids + ix * 6 + k, ix < rows * 8, -1).to(tl.uint32)
+        peer = slot // 48
         mask = mask | tl.where(peer < 8, 1 << (peer.to(tl.int32) & 7), 0)
+        if FIRST:
+            # Bit 9 is local to this sender. Every contribution to an early
+            # row must be ready, including repeated routes to the same GPU.
+            ready = ready & ((peer != rank) | (slot % 48 < FIRST)).to(tl.int32)
+    if FIRST:
+        mask = mask | (ready << 9)
     # Low eight bits are the physical participants, bit 8 denotes a relay.
     remote = (ix // rows & 4) ^ 4
     bits = (mask >> remote) & 15
@@ -113,6 +124,57 @@ def _weighted_row(permuted, weights, inv_perm, end, row, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def _post_record(
+    x,
+    pointers,
+    rank,
+    rows,
+    n,
+    target,
+    relay,
+    bank,
+    scratch,
+    PITCH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    remote = tl.load(pointers + target)
+    stripe = tl.where(relay, (rank - target - 1) & 3, (rank - target - 1) & 7)
+    addr = remote + tl.where(relay, scratch, bank) + (stripe * rows + n) * PITCH
+    _compress(x.to(tl.float32), addr, BLOCK)
+
+
+@triton.jit
+def _send_prefix(
+    pointers,
+    plan,
+    rank,
+    rows,
+    bank,
+    scratch,
+    permuted,
+    weights,
+    inv_perm,
+    end,
+    PITCH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Bound the number of resident send blocks so the rest of the down
+    # projection can run concurrently. Never touch its input workspace.
+    for i in tl.range(tl.program_id(0), rows * 8, tl.num_programs(0), num_stages=1):
+        n = i // 8
+        dest = (rank + i % 8 + 1) & 7
+        row = dest * rows + n
+        bits = tl.load(plan + row)
+        relay = ((rank ^ dest) >= 4) & ((bits & 256) != 0)
+        target = tl.where(relay, dest ^ 4, dest)
+        if (rank != target) & ((bits & 512) != 0) & ((bits & (1 << rank)) != 0):
+            x = _weighted_row(permuted, weights, inv_perm, end, row, BLOCK)
+            _post_record(
+                x, pointers, rank, rows, n, target, relay, bank, scratch, PITCH, BLOCK
+            )
+
+
+@triton.jit
 def _send_first(
     values,
     plan,
@@ -127,6 +189,7 @@ def _send_first(
     weights=None,
     inv_perm=None,
     end=None,
+    PREFIX_SENT: tl.constexpr = False,
 ):
     i = tl.program_id(0)
     if permuted is not None:
@@ -140,6 +203,10 @@ def _send_first(
     # Relayed contributions go to the same lane in the source group.
     relay = ((rank ^ dest) >= 4) & ((bits & 256) != 0)
     target = tl.where(relay, dest ^ 4, dest)
+    if PREFIX_SENT:  # noqa: SIM102 - eliminate this branch at Triton compile time
+        # Local stores still run here. Their workspace may alias W2 inputs.
+        if (rank != target) & ((bits & 512) != 0):
+            return
     if (bits & (1 << rank)) != 0:
         lin = tl.arange(0, BLOCK)
         if permuted is not None:
@@ -153,10 +220,9 @@ def _send_first(
             if rank == target:
                 return
             x = tl.load(values + row * 5120 + lin, lin < 5120, 0.0)
-        remote = tl.load(pointers + target)
-        stripe = tl.where(relay, (rank - target - 1) & 3, (rank - target - 1) & 7)
-        addr = remote + tl.where(relay, scratch, bank) + (stripe * rows + n) * _PITCH
-        _compress(x.to(tl.float32), addr, BLOCK)
+        _post_record(
+            x, pointers, rank, rows, n, target, relay, bank, scratch, _PITCH, BLOCK
+        )
 
 
 @triton.jit
@@ -237,6 +303,71 @@ class RelayCombine(PeerCombine):
         self.counts = torch.empty(8, dtype=torch.int32, device=device)
         self.plan = torch.empty(8 * capacity, dtype=torch.int32, device=device)
 
+    def _plan(self, ids: torch.Tensor, m: int, first: int = 0) -> None:
+        self.counts.zero_()
+        _count_ranks[(triton.cdiv(ids.numel(), 2048),)](
+            ids, self.counts, ids.numel(), 2048
+        )
+        _choose[(1,)](self.counts, self.policy, num_warps=1)
+        _route_plan[(triton.cdiv(8 * m, 256),)](
+            ids, self.plan, m, self.policy, 256, self.rank, first
+        )
+
+    def project_and_send(
+        self,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        comm: torch.cuda.Stream,
+        down: torch.Tensor,
+        inv_perm: torch.Tensor,
+        offsets: torch.Tensor,
+        project: Callable[[torch.Tensor], None],
+    ) -> torch.cuda.Stream:
+        """Overlap remote writes from complete rows with the remaining W2.
+
+        Clamp the offsets, not the weights or permutation. This keeps the
+        row numbers and physical experts unchanged after any EPLB move.
+        The next run() always uses the same bank and both original fences.
+        """
+        m = ids.shape[0] // 8
+        assert 0 < m <= self.capacity and ids.shape == weights.shape == (8 * m, 6)
+        assert down.numel() == ids.numel() * 5120 and down.dtype == torch.bfloat16
+        assert inv_perm.numel() == ids.numel() and offsets.shape == (49,)
+        assert all(x.is_contiguous() for x in (ids, weights, down, inv_perm, offsets))
+        compute = torch.cuda.current_stream()
+        boundary = offsets[_FIRST_EXPERTS]
+        first = torch.minimum(offsets, boundary)
+        second = torch.maximum(offsets, boundary)
+        comm.wait_stream(compute)
+        try:
+            with torch.cuda.stream(comm):
+                self._plan(ids, m, _FIRST_EXPERTS)
+            project(first)
+            comm.wait_stream(compute)
+            with torch.cuda.stream(comm):
+                _send_prefix[(96,)](
+                    self.pointers,
+                    self.plan,
+                    self.rank,
+                    m,
+                    self.offset,
+                    2 * self.bank_bytes(),
+                    down,
+                    weights,
+                    inv_perm,
+                    offsets[-1:],
+                    _ROW_BYTES,
+                    8192,
+                    num_warps=8,
+                )
+            project(second)
+        except BaseException:
+            compute.wait_stream(comm)
+            raise
+        # The remainder of the transfer is queued on comm. The existing
+        # finalize receiver joins it after the shared expert, not before.
+        return comm
+
     def run(
         self,
         src: torch.Tensor,
@@ -245,6 +376,8 @@ class RelayCombine(PeerCombine):
         fence: Callable[[torch.Tensor], None],
         permuted: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         | None = None,
+        *,
+        prefix_sent: bool = False,
     ) -> None:
         m = out.shape[0]
         assert 0 < m <= self.capacity
@@ -261,12 +394,10 @@ class RelayCombine(PeerCombine):
         assert src.is_contiguous() and ids.is_contiguous() and out.is_contiguous()
         ptr = self.pointers
         scratch = 2 * self.bank_bytes()
-        self.counts.zero_()
-        _count_ranks[(triton.cdiv(ids.numel(), 2048),)](
-            ids, self.counts, ids.numel(), 2048
-        )
-        _choose[(1,)](self.counts, self.policy, num_warps=1)
-        _route_plan[(triton.cdiv(8 * m, 256),)](ids, self.plan, m, self.policy, 256)
+        if not prefix_sent:
+            self._plan(ids, m)
+        else:
+            assert permuted is not None
         if permuted is not None:
             down, weights, inv_perm, offsets = permuted
             assert down.dtype == src.dtype and down.shape == (*ids.shape, 5120)
@@ -295,6 +426,7 @@ class RelayCombine(PeerCombine):
             weights,
             inv_perm,
             end,
+            PREFIX_SENT=prefix_sent,
             num_warps=8,
         )
         # Always execute both fences, even on ranks with no local expert.
