@@ -453,8 +453,8 @@ def test_v41_pcp_swa_cache_matches_non_pcp_writer(kv_mxfp8, monkeypatch):
         device="cuda",
     )
 
-    torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
-        torch.zeros(num_tokens, num_heads, 512, dtype=torch.bfloat16, device="cuda"),
+    ref_q = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+        torch.cat((q, torch.zeros_like(q))),
         gathered_kv,
         reference.view(num_blocks, -1),
         cache_slots,
@@ -490,6 +490,8 @@ def test_v41_pcp_swa_cache_matches_non_pcp_writer(kv_mxfp8, monkeypatch):
         rotary_emb=SimpleNamespace(cos_sin_cache=cos_sin),
         _flashinfer_fp8_kv_scale=None,
         kv_mxfp8=kv_mxfp8,
+        _pcp_inplace_q_rope=kv_mxfp8,
+        nope_head_dim=448,
         accepts_unnormed_unroped_query=False,
         n_local_heads=num_heads,
         padded_heads=num_heads,
@@ -497,13 +499,15 @@ def test_v41_pcp_swa_cache_matches_non_pcp_writer(kv_mxfp8, monkeypatch):
         head_dim=512,
     )
     # metadata is a SimpleNamespace stub of the attention metadata.
-    DeepseekV4Attention._fused_qnorm_rope_kv_insert(
+    rotated = DeepseekV4Attention._fused_qnorm_rope_kv_insert(
         attention,
         q,
         local_kv,
         local_positions,
         {"swa": metadata},  # type: ignore[dict-item]
     )
+    assert (rotated.data_ptr() == q.data_ptr()) == kv_mxfp8
+    torch.testing.assert_close(rotated, ref_q[:num_local_tokens], rtol=0, atol=0)
 
     torch.testing.assert_close(
         backing.view(torch.uint8),

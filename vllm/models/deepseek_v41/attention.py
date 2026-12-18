@@ -530,6 +530,24 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             and not vllm_config.parallel_config.enable_dbo
             and current_platform.is_device_capability(120)
         )
+        self._swa_stream = aux_stream_list[0] if aux_stream_list else None
+        if (
+            self._pack_swa_before_gather
+            and self._swa_stream is not None
+            and os.getenv("VLLM_DSV41_PCP_SWA_PRIORITY") == "1"
+        ):
+            from .nvidia.ops.pcp_swa import swa_communication_stream
+
+            # A long Q GEMM otherwise keeps the SWA pack and NCCL kernels
+            # queued behind it even on a separate, equal-priority stream.
+            self._swa_stream = swa_communication_stream(torch.cuda.current_device())
+            logger.info_once("Using a priority stream for V4.1 PCP SWA exchange.")
+        self._pcp_inplace_q_rope = (
+            self._pack_swa_before_gather
+            and os.getenv("VLLM_DSV41_PCP_INPLACE_Q_ROPE") == "1"
+            and self.n_local_heads == self.padded_heads
+            and not self.accepts_unnormed_unroped_query
+        )
         self._pack_pcp_kv = (
             self._pack_swa_before_gather
             and os.getenv("VLLM_DSV41_PCP_PACK_KV") == "1"
@@ -991,7 +1009,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 ),
                 self.ln_events[0],
                 self.ln_events[1],
-                aux_streams[0] if aux_streams else None,
+                self._swa_stream,
             )
             if compressor is not None:
                 latent = compressor(kv_score, positions)
@@ -1241,6 +1259,27 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         # kv is unchanged; attention reads kv solely via swa_kv_cache.
         if cache_dtype == torch.uint8:
+            if (
+                self._pcp_inplace_q_rope
+                and slot_mapping.numel() == 0
+                and q.is_contiguous()
+                and q.numel() > 0
+            ):
+                # PCP handles all SWA writes separately. Q is the private,
+                # unpadded output of wq_b and the input was already normed.
+                # Rotate only the GPT-J suffix, leaving the NoPE prefix in place.
+                logger.info_once("Rotating V4.1 PCP queries in place.")
+                torch.ops._C.rotary_embedding(
+                    positions,
+                    q,
+                    None,
+                    self.head_dim,
+                    cos_sin_cache,
+                    False,
+                    self.nope_head_dim,
+                    False,
+                )
+                return q
             # fp8_ds_mla UE8M0 paged path. Horizontally fused:
             #   Q side: GPT-J RoPE, zero-filling the padding head slots; the
             #           kernel allocates and returns the padded q tensor. An

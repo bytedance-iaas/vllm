@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -12,6 +13,12 @@ from vllm.triton_utils import tl, triton
 
 if TYPE_CHECKING:
     from vllm.distributed.parallel_state import GroupCoordinator
+
+
+@cache
+def swa_communication_stream(device: int) -> torch.cuda.Stream:
+    """Share one priority stream across sequential PCP layers on each GPU."""
+    return torch.cuda.Stream(device=device, priority=-1)
 
 
 @triton.jit
