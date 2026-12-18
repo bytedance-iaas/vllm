@@ -904,6 +904,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 model_specific_attn_metadata=ReplayAttnMetadata(replay_start),
             )[first_swa]
         owner = None
+        replay_context_len = None
         if (
             pcp is not None
             and self.pcp_size == 8
@@ -915,6 +916,10 @@ class DeepseekV41ModelState(DefaultModelState):
             if owner is not None:
                 expected = num_padded if get_pcp_group().rank_in_group == owner else 0
                 assert num_tokens == expected
+                # The local list may contain two segments of one request or a
+                # dummy row. Count *global* suffixes before taking its bound.
+                if len(pcp.suffix_segments) == 1:
+                    replay_context_len = int(pcp.global_seq_lens_cpu_upper_bound_np[0])
         layers.replay_batch = ReplayBatch(
             self._kept_rows[:num_tokens],
             create_forward_context(
@@ -932,6 +937,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 additional_kwargs={
                     "pcp_replay_owner": owner,
                     "pcp_replay_gathered_rows": self.pcp_size * num_padded,
+                    "pcp_replay_context_len": replay_context_len,
                 }
                 if owner is not None
                 else None,

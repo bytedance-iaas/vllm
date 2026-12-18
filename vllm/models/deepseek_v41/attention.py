@@ -1175,7 +1175,44 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         positions: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
-        if self.indexer is not None and index_q is not None:
+        published = False
+        # Indexer.forward returns no Q on a padding-only rank. All replicas
+        # must still join the single-owner exchange before the local Q check.
+        if (
+            self.indexer is not None
+            and envs.VLLM_DSV41_PCP_SHARD_INDEXER
+            and self.use_pcp
+            and isinstance(self.indexer.indexer_op, SparseAttnIndexer)
+            and self.indexer.indexer_op.candidate_blocks is not None
+            and self.indexer.use_fp4_kv
+            and self.indexer.compress_ratio == 1
+            and self.indexer.n_head == 32
+            and self.indexer.head_dim == 128
+            and self.indexer.topk_tokens == 512
+            and self.indexer.indexer_op.candidate_block_size == 8
+            and current_platform.is_device_capability_family(120)
+            and get_forward_context().additional_kwargs.get("pcp_replay_context_len")
+        ):
+            from .nvidia.ops.pcp_indexer import try_sharded_indexer
+
+            ctx = get_forward_context()
+            op = self.indexer.indexer_op
+            assert isinstance(ctx.attn_metadata, dict)
+            assert op.candidate_blocks is not None
+            assert op.topk_indices_buffer is not None
+            published = try_sharded_indexer(
+                ctx.additional_kwargs,
+                ctx.attn_metadata[op.k_cache.prefix],
+                index_q,
+                index_q_scale,
+                index_weights,
+                op.k_cache.kv_cache,
+                op.topk_indices_buffer,
+                op.candidate_blocks,
+                write=op.candidate_write,
+                cache_key=op.k_cache.prefix,
+            )
+        if not published and self.indexer is not None and index_q is not None:
             assert index_weights is not None
             q_quant = (index_q, index_q_scale) if index_q_scale is not None else index_q
             self.indexer.indexer_op(

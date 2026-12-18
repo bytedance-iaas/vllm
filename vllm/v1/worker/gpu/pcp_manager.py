@@ -125,7 +125,10 @@ class PCPManager:
         self._record_suffix_segments = (
             pcp_world_size == 8
             and dcp_world_size == 1
-            and os.getenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE") == "1"
+            and (
+                os.getenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE") == "1"
+                or os.getenv("VLLM_DSV41_PCP_SHARD_INDEXER") == "1"
+            )
         )
         self._replay_window = replay_window if self._record_suffix_segments else 0
 

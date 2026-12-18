@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     VLLM_XLA_CHECK_RECOMPILATION: bool = False
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_DSV41_PAGED_FP4_INDEXER: bool = False
+    VLLM_DSV41_PCP_SHARD_INDEXER: bool = False
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_ADAPTIVE_VERIFICATION_POST_DP_REFILL: bool = False
     VLLM_XPU_PP_MICROBATCH: bool = True
@@ -1113,6 +1114,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Read v4.1's long Prefill candidate blocks from the MXFP4 indexer pages.
     "VLLM_DSV41_PAGED_FP4_INDEXER": lambda: bool(
         int(os.getenv("VLLM_DSV41_PAGED_FP4_INDEXER", "0"))
+    ),
+    # Distribute a single replay owner's MXFP4 publisher across replicated KV.
+    "VLLM_DSV41_PCP_SHARD_INDEXER": lambda: bool(
+        int(os.getenv("VLLM_DSV41_PCP_SHARD_INDEXER", "0"))
     ),
     # KV context length each adaptive-verification profiling request pretends to
     # carry, so the profiled step reads a realistic amount of cache.
