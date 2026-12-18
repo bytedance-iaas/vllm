@@ -113,6 +113,7 @@ class PCPManager:
         dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
+        replay_window: int = 0,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
@@ -126,6 +127,7 @@ class PCPManager:
             and dcp_world_size == 1
             and os.getenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE") == "1"
         )
+        self._replay_window = replay_window if self._record_suffix_segments else 0
 
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
@@ -343,9 +345,24 @@ class PCPManager:
             if query_len == 0:
                 continue
             chunk_indices: tuple[int, ...]
+            shift = 0
             if not replicated[global_batch_req_idx]:
                 chunk_size = (query_len + num_chunks - 1) // num_chunks
                 chunk_indices = (rank, num_chunks - 1 - rank)
+                if self._replay_window:
+                    # Move every interior boundary left by the same amount.
+                    # Only the first and last chunks change length. Both belong
+                    # to rank 0, so dispatch sizes, per-rank rows and collective
+                    # shapes stay fixed. Never drop a segment or create one.
+                    tail = query_len - (num_chunks - 1) * chunk_size
+                    missing = self._replay_window - tail
+                    if tail > 0 and 0 < missing < chunk_size:
+                        shift = missing
+                        if rank == 0:
+                            logger.info_once(
+                                "Aligning PCP suffix for %d-row SWA replay",
+                                self._replay_window,
+                            )
             elif self.shard_decode_requests:
                 chunk_size = query_len
                 # KV and hidden states are gathered back to every PCP rank, so
@@ -360,8 +377,13 @@ class PCPManager:
                 chunk_indices = (0,)
 
             for chunk_idx in chunk_indices:
-                chunk_offset = chunk_idx * chunk_size
-                chunk_len = min(chunk_size, query_len - chunk_offset)
+                chunk_offset = chunk_idx * chunk_size - (shift if chunk_idx else 0)
+                if shift and chunk_idx == num_chunks - 1:
+                    chunk_len = self._replay_window
+                elif shift and chunk_idx == 0:
+                    chunk_len = chunk_size - shift
+                else:
+                    chunk_len = min(chunk_size, query_len - chunk_offset)
                 if chunk_len <= 0:
                     continue
                 yield global_batch_req_idx, chunk_offset, chunk_len
@@ -1073,4 +1095,10 @@ def maybe_build_pcp_manager(
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
+        replay_window=(
+            vllm_config.model_config.hf_text_config.sliding_window
+            if os.getenv("VLLM_DSV41_PCP_ALIGN_REPLAY") == "1"
+            and vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            else 0
+        ),
     )

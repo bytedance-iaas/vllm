@@ -277,9 +277,19 @@ def test_partition_padding_is_derived_from_batch_descriptor(
 
 
 @pytest.mark.parametrize(
-    "tokens,owner", [(16384, 0), (4096, 0), (4097, None), (3771, None)]
+    "tokens,window,owner",
+    [
+        (16384, 0, 0),
+        (4096, 0, 0),
+        (4097, 0, None),
+        (3771, 0, None),
+        (2048, 128, None),
+        (2274, 128, 0),
+        (3764, 128, 0),
+        (4097, 128, 0),
+    ],
 )
-def test_replay_owner_agrees_across_partitions(monkeypatch, tokens, owner):
+def test_replay_owner_agrees_across_partitions(monkeypatch, tokens, window, owner):
     """One split suffix, or any additional untrimmed rows, prevents broadcast."""
     monkeypatch.setenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE", "1")
     device = torch.device("cuda")
@@ -301,12 +311,80 @@ def test_replay_owner_agrees_across_partitions(monkeypatch, tokens, owner):
             shard_decode_requests=True,
             max_num_reqs=2,
             max_num_tokens=tokens,
+            replay_window=window,
         )
         meta = manager.partition_batch(batch, desc).pcp
         assert meta is not None
         assert meta.single_suffix_owner(128, 256) == owner
         assert meta.single_suffix_owner(128, 257) is None
         assert meta.single_suffix_owner(128, 0) is None
+
+
+@pytest.mark.parametrize("window", [64, 128])
+def test_align_replay_preserves_partitions(monkeypatch, window):
+    monkeypatch.setenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE", "1")
+    opts = dict(
+        pcp_world_size=8,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=True,
+    )
+    baseline = PCPManager(**opts)
+    aligned = PCPManager(**opts, replay_window=window)
+    lengths = np.arange(4097, dtype=np.int32)
+    flags = np.ones_like(lengths, dtype=np.bool_)
+    outputs = [[] for _ in lengths]
+    for rank in range(8):
+        original = list(baseline._iter_rank_chunks(rank, lengths, flags))
+        actual = list(aligned._iter_rank_chunks(rank, lengths, flags))
+        counts = np.zeros_like(lengths)
+        for i, _, count in original:
+            counts[i] += count
+        for i, pos, count in actual:
+            counts[i] -= count
+            outputs[i].append((pos, count, rank))
+        assert len(original) == len(actual)
+        assert not counts.any()
+    for length, segments in enumerate(outputs):
+        offset = 0
+        for start, size, _ in sorted(segments):
+            assert start == offset
+            assert size > 0
+            offset += size
+        assert offset == length
+        chunk = (length + 15) // 16
+        tail = length - 15 * chunk
+        if 0 < tail < window < tail + chunk:
+            assert max(segments) == (length - window, window, 0)
+
+
+@pytest.mark.parametrize("enabled,dcp", [(True, 1), (True, 2), (False, 1)])
+def test_align_replay_gather_and_write_order(monkeypatch, enabled, dcp):
+    monkeypatch.setenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE", str(int(enabled)))
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    lengths = np.array([1, 0, 1882, 6, 2050, 17, 16384], dtype=np.int32)
+    prefill = np.array([False, True, True, False, True, True, True])
+    starts = np.pad(np.cumsum(lengths, dtype=np.int32), (1, 0))
+    opts = dict(
+        pcp_world_size=8,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=dcp == 1,
+        dcp_world_size=dcp,
+    )
+    manager = PCPManager(**opts, replay_window=128)
+    ref = PCPManager(**opts)
+    actual = manager._build_batch_layout(
+        lengths, np.zeros_like(lengths), prefill, starts
+    )
+    expected = ref._build_batch_layout(lengths, np.zeros_like(lengths), prefill, starts)
+    assert actual[1] == expected[1]
+    assert (actual[0] != expected[0]) == (enabled and dcp == 1)
+    gather = manager._padded_gather_idx
+    writes = manager._gathered_kv_write_mask
+    indices = torch.arange(int(starts[-1]))
+    assert torch.equal(gather[writes].sort().values, indices)
+    assert torch.equal(gather[manager._hidden_restore_idx], indices)
 
 
 def test_dummy_draft_does_not_reuse_previous_graph_batch():
