@@ -903,6 +903,11 @@ class HummingGroupedExperts(HummingExpertsBase):
             and current_platform.is_cuda()
             and current_platform.is_device_capability(120)
         )
+        self._active_mxfp4 = (
+            os.getenv("VLLM_DSV41_PCP_AGRS_ACTIVE_MX") == "1"
+            and self._pack_mxfp4
+            and self._supports_active_mxfp4()
+        )
 
         if ENGINE_LEVEL is not None and ENGINE_LEVEL >= ObsLevel.L2_STAGE:
             from vllm.config.vllm import get_current_vllm_config_or_none
@@ -910,6 +915,23 @@ class HummingGroupedExperts(HummingExpertsBase):
             config = get_current_vllm_config_or_none()
             if config is not None and config.is_dsv41_full_prefill_pcp_mooncake:
                 self.humming_forward = self._humming_forward_with_padding_sample
+
+    def _supports_active_mxfp4(self) -> bool:
+        from vllm.utils.humming import InputQuantizationMode, dtypes
+
+        cfg = self.humming_configs["w2"]
+        act = self.activation_config
+        return (
+            cfg.input_quant_mode == InputQuantizationMode.DynamicGroup
+            and cfg.a_dtype == dtypes.float4e2m1
+            and cfg.as_dtype == dtypes.float8e8m0
+            and cfg.input_scale_group_size == 32
+            and (cfg.shape_k, cfg.shape_n) == (2304, 5120)
+            and cfg.pad_shape_k == cfg.pad_shape_n == 0
+            and self.quant_config.w2_hadamard_block_size in (None, 0, 1)
+            and act is not None
+            and (act.clamp_limit, act.alpha, act.beta) == (10.0, 1.0, 0.0)
+        )
 
     def _humming_forward_with_padding_sample(
         self, sublayer_name: str, *args, **kwargs
@@ -1084,13 +1106,34 @@ class HummingGroupedExperts(HummingExpertsBase):
             tuning_config=self.w13_tuning_config_str,
         )
 
-        inputs, input_scale, input_scale_2 = self.process_input(
-            "w2",
-            inputs=buffers["gate_up_output"],
-            quanted_input=buffers["quanted_down_input"],
-            activation=activation,
-            num_valid_tokens=expert_offsets[-1:],
-        )
+        gate_up = buffers["gate_up_output"]
+        down = buffers["quanted_down_input"]
+        if (
+            self._active_mxfp4
+            and activation in (MoEActivation.SILU, MoEActivation.SWIGLUOAI_UNINTERLEAVE)
+            and gate_up.dtype == torch.bfloat16
+            and down.dtype == torch.uint8
+            and gate_up.shape == (gate_up.size(0), 4608)
+            and down.shape == (gate_up.size(0), 1152)
+            and gate_up.is_contiguous()
+            and down.is_contiguous()
+        ):
+            from vllm.models.deepseek_v4.common.ops.active_mxfp4 import (
+                active_silu_mxfp4,
+            )
+
+            logger.info_once("Using active-row PCP SiLU MXFP4 quantization.")
+            inputs, input_scale, input_scale_2 = active_silu_mxfp4(
+                gate_up, down, expert_offsets[-1:]
+            )
+        else:
+            inputs, input_scale, input_scale_2 = self.process_input(
+                "w2",
+                inputs=gate_up,
+                quanted_input=down,
+                activation=activation,
+                num_valid_tokens=expert_offsets[-1:],
+            )
 
         self.humming_forward(
             "w2",
