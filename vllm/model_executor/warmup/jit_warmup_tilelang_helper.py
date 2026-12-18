@@ -91,8 +91,8 @@ def _tilelang_call_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
     return call_kwargs
 
 
-def compile_tilelang(jit_impl: Any, *args: Any, **kwargs: Any) -> None:
-    """Compile one TileLang specialization and populate its call cache.
+def compile_tilelang(jit_impl: Any, *args: Any, **kwargs: Any) -> Any:
+    """Compile one specialization, populate its cache and return the executor.
 
     TileLang's ``compile()`` materializes the kernel without launching it.
     We also store the compiled kernel in ``_kernel_cache`` using the same
@@ -105,10 +105,11 @@ def compile_tilelang(jit_impl: Any, *args: Any, **kwargs: Any) -> None:
     parse_args = getattr(func, "parse_args", None)
     cache = getattr(jit_impl, "_kernel_cache", None)
     if not callable(parse_args) or not isinstance(cache, MutableMapping):
-        return
+        return compiled
 
     key, _ = parse_args(*args, **_tilelang_call_kwargs(kwargs))
     cache[key] = compiled
+    return compiled
 
 
 class VllmTileLangJitKernel(VllmJitKernel[CompileKeyT], Generic[CompileKeyT]):
@@ -137,7 +138,8 @@ class VllmTileLangJitKernel(VllmJitKernel[CompileKeyT], Generic[CompileKeyT]):
     ) -> Any:
         call_kwargs = dict(kwargs or {})
         if self._warming_key is not None:
-            return compile_tilelang(jit_impl, *args, **call_kwargs)
+            compile_tilelang(jit_impl, *args, **call_kwargs)
+            return None
         return jit_impl(*args, **call_kwargs)
 
 

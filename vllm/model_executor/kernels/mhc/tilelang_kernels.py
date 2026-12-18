@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import math
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
 from typing import Any
@@ -1616,6 +1618,45 @@ class MhcPreBigFuseTileLangKernel(
 
 
 class MhcPostTileLangKernel(VllmTileLangJitKernel["MhcPostTileLangKernel.CompileKey"]):
+    def __init__(self) -> None:
+        super().__init__()
+        self._cache_post = (
+            os.getenv("VLLM_DSV41_PCP_MHC_CACHED_POST") == "1"
+            and current_platform.is_cuda()
+        )
+
+    def launch(
+        self,
+        jit_impl: Any,
+        args: tuple[Any, ...],
+        kwargs: Mapping[str, Any] | None = None,
+    ) -> Any:
+        # Only the token dimension varies for this contiguous HC4/H5120
+        # signature. Reuse the executor on each GPU, never tensors or streams.
+        if not self._cache_post or kwargs or args[5:] != (4, 5120):
+            return super().launch(jit_impl, args, kwargs)
+        warming = self._warming_key is not None
+        if warming:
+            device = torch.cuda.current_device()
+        else:
+            device = args[3].device.index
+            if device is None or not all(t.is_contiguous() for t in args[:5]):
+                return super().launch(jit_impl, args, kwargs)
+        executor = self._compiled_cache.get(device)
+        if executor is None:
+            from vllm.model_executor.warmup.jit_warmup_tilelang_helper import (
+                compile_tilelang,
+            )
+
+            if not warming and torch.cuda.is_current_stream_capturing():
+                return super().launch(jit_impl, args, kwargs)
+            with torch.cuda.device(device):
+                executor = compile_tilelang(jit_impl, *args)
+            self._compiled_cache[device] = executor
+        if warming:
+            return None
+        return executor(*args[:5])
+
     @dataclass(frozen=True)
     class CompileKey:
         hidden_size: int
