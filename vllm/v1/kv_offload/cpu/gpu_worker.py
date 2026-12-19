@@ -5,7 +5,7 @@ import time
 from collections import deque
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
@@ -38,6 +38,9 @@ from vllm.v1.observability.level import (
     detailed_transfers,
     runtime_details,
 )
+
+if TYPE_CHECKING:
+    from .peer_staging import PeerPageExchange
 
 logger = init_logger(__name__)
 
@@ -679,6 +682,20 @@ class SingleDirectionOffloadingHandler:
             total += n * length
         return pos, total
 
+    def _borrow_peer_stager(
+        self, job_id: int, slots: np.ndarray, pages: int
+    ) -> MixedPageStager | None:
+        """Called on the submitter thread by the independent expedited stream."""
+        stager = self._stager
+        if stager is None or stager.peer is None or not stager.large_enough(pages):
+            return None
+        if self._transfers and not self._transfers[-1].end_event.query():
+            # Do not queue the required copy behind prefetch. Other ranks
+            # may be idle and staging their own stripes before the vote.
+            stager.peer.agree(job_id, np.ascontiguousarray(slots), False)
+            return None
+        return stager
+
     def transfer_async(
         self,
         job_id: int,
@@ -686,6 +703,7 @@ class SingleDirectionOffloadingHandler:
         dst_spec: LoadStoreSpec,
         *,
         priority: "SingleDirectionOffloadingHandler | None" = None,
+        borrow_from: "SingleDirectionOffloadingHandler | None" = None,
     ) -> bool:
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
         assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
@@ -865,10 +883,20 @@ class SingleDirectionOffloadingHandler:
         with current_platform.stream(stream):
             if start_event is not None:
                 start_event.record(stream)
+            stager = self._stager if gpu_spec.has_concurrent_compute else None
+            # Mixed pages have one group. Its size comes from the same
+            # scheduler broadcast on all ranks. Use only that and the
+            # certified common layout to skip the vote for small loads.
+            if stager is not None and not stager.large_enough(group_sizes[0]):
+                stager = None
+            if op_idx > 0 and borrow_from is not None:
+                # The expedited stream waits on its predecessor above.
+                # The next regular scratch user waits on our end event.
+                stager = borrow_from._borrow_peer_stager(
+                    job_id, src_blocks, group_sizes[0]
+                )
             if op_idx > 0 and not (
-                self._stager is not None
-                and gpu_spec.has_concurrent_compute
-                and self._stager.try_load(src_blocks, dst, job_id)
+                stager is not None and stager.try_load(src_blocks, dst, job_id)
             ):
                 self._swap_blocks_batch(
                     src,
@@ -955,26 +983,21 @@ class SingleDirectionOffloadingHandler:
         if self._timed_event_pool is not None:
             self._timed_event_pool.clear()
         self._buffer_pool.clear()
-        try:
-            if sync_error is not None:
-                # Preserve the original device error. Releasing IPC memory
-                # is unsafe when an outstanding transfer did not drain.
-                raise sync_error
-            if self._stager is not None and self._stager.peer is not None:
-                self._stager.peer.close()
-        finally:
-            self._stager = None
-            self.src_tensors.clear()
-            self.dst_tensors.clear()
+        self._stager = None
+        self.src_tensors.clear()
+        self.dst_tensors.clear()
+        if sync_error is not None:
+            raise sync_error
 
 
 class CPUOffloadingWorker(OffloadingWorker):
     """OffloadingWorker for CPU offloading.
 
-    Composes two SingleDirectionOffloadingHandler instances (one for each
-    direction) and exposes them through the explicit submit_store /
-    submit_load API.
+    Owns the store, regular load and expedited load handlers, as well
+    as the optional IPC staging area used by both load streams.
     """
+
+    _peer: "PeerPageExchange | None" = None
 
     def __init__(
         self,
@@ -1070,7 +1093,7 @@ class CPUOffloadingWorker(OffloadingWorker):
                 logger.warning("PCP peer staging unavailable, using local transfers")
             else:
                 assert stager is not None
-                stager.peer = peer
+                self._peer = stager.peer = peer
 
     def submit_store(
         self, job_id: int, src_spec: GPULoadStoreSpec, dst_spec: LoadStoreSpec
@@ -1088,7 +1111,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         """Async CPU -> GPU."""
         if expedited:
             return self._expedited_load_handler.transfer_async(
-                job_id, src_spec, dst_spec
+                job_id, src_spec, dst_spec, borrow_from=self._load_handler
             )
         return self._load_handler.transfer_async(
             job_id, src_spec, dst_spec, priority=self._expedited_load_handler
@@ -1120,6 +1143,16 @@ class CPUOffloadingWorker(OffloadingWorker):
             except Exception:
                 logger.exception("Failed to shut down load offloading handler")
                 handler_failed = True
+
+        # A failed drain cannot prove IPC memory is safe to release.
+        # In that case leave it to device/context teardown.
+        if self._peer is not None and not handler_failed:
+            try:
+                self._peer.close()
+            except Exception:
+                logger.exception("Failed to shut down PCP peer staging")
+                handler_failed = True
+        self._peer = None
 
         if self._mmap_region is not None:
             if handler_failed:

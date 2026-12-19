@@ -59,7 +59,8 @@ class MixedPageStager:
 
     The handler fences each transfer on its predecessor's completion event
     and keeps the registered host region alive until shutdown. Expedited
-    transfers run independently and never use this scratch tile.
+    transfers may borrow idle peer scratch. Regular scratch users must
+    then wait on the expedited stream as well.
     """
 
     def __init__(self, host: torch.Tensor, plan: tuple[tuple[int, int, int, int], ...]):
@@ -78,12 +79,15 @@ class MixedPageStager:
         self.offsets = tuple(f[2] // 8 for f in plan)
         self.lengths = tuple(f[3] // 8 for f in plan)
 
+    def large_enough(self, pages: int) -> bool:
+        return pages * self.host.size(1) >= _MIN_TRANSFER_BYTES
+
     def try_load(
         self, host_ids: np.ndarray, dst: torch.Tensor, job_id: int = -1
     ) -> bool:
         n = len(host_ids)
         peer = self.peer
-        large = n * self.host.size(1) >= _MIN_TRANSFER_BYTES
+        large = self.large_enough(n)
         if (peer is None and not large) or not self.capacity:
             return False
 

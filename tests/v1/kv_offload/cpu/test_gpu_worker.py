@@ -732,3 +732,56 @@ def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> No
                 torch.testing.assert_close(gpu_tensor[block_id].cpu(), expected)
     finally:
         worker.shutdown()
+
+
+@pytest.mark.parametrize("available", [True, False, None])
+def test_borrow_peer_stager_never_queues_behind_prefetch(available):
+    handler = object.__new__(gpu_worker.SingleDirectionOffloadingHandler)
+    slots = CPULoadStoreSpec([4, 3, 2]).block_ids
+    pending = MagicMock()
+    pending.end_event.query.return_value = available
+    handler._transfers = gpu_worker.deque([] if available is None else [pending])
+    stage = handler._stager = MagicMock()
+    stage.large_enough.return_value = False
+    assert handler._borrow_peer_stager(16, slots, 3) is None
+    stage.peer.agree.assert_not_called()
+    pending.end_event.query.assert_not_called()
+    stage.large_enough.return_value = True
+    loan = handler._borrow_peer_stager(17, slots, 3)
+    if available is False:
+        assert loan is None
+        stage.peer.agree.assert_called_once_with(17, slots, False)
+    else:
+        assert loan is stage
+        stage.peer.agree.assert_not_called()
+    pending.end_event.synchronize.assert_not_called()
+    stage.peer = None
+    assert handler._borrow_peer_stager(18, slots, 3) is None
+    handler._stager = None
+    assert handler._borrow_peer_stager(19, slots, 3) is None
+
+
+@pytest.mark.parametrize("failure", [None, "normal", "expedited"])
+def test_worker_closes_peer_only_after_both_load_queues_drain(monkeypatch, failure):
+    worker = object.__new__(CPUOffloadingWorker)
+    worker._store_handler = MagicMock()
+    handler = worker._load_handler = MagicMock()
+    expedited = worker._expedited_load_handler = MagicMock()
+    peer = worker._peer = MagicMock()
+    worker._mmap_region = MagicMock()
+    calls = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: calls.append("sync"))
+
+    def stop(which):
+        calls.append(which)
+        if which == failure:
+            raise RuntimeError("mock incomplete drain")
+
+    handler.shutdown.side_effect = lambda: stop("normal")
+    expedited.shutdown.side_effect = lambda: stop("expedited")
+    peer.close.side_effect = lambda: calls.append("peer")
+    worker._mmap_region.cleanup.side_effect = lambda: calls.append("cleanup")
+    worker.shutdown()
+    assert calls == ["normal", "expedited", "sync" if failure else "peer", "cleanup"]
+    assert worker._peer is None
+    assert worker._mmap_region is None
