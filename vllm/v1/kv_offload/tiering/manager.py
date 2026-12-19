@@ -220,11 +220,16 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
                 self._num_evictable_cache_chunks -= 1
                 self._free_chunk(chunk)
 
-    def can_reserve_admission(self, chunks: int) -> bool:
-        # Speculation cannot evict cache or spend the capacity needed for
-        # a foreground restore and a write-back to make progress together.
+    def can_reserve_admission(
+        self, chunks: int, *, reclaim_idle: bool = False
+    ) -> bool:
+        # Keep headroom for a foreground restore and concurrent write-back.
         reserve = max(chunks, self._num_chunks // 4, 1)
-        return 0 < chunks <= self._get_num_free_chunks() - reserve
+        available = self._get_num_free_chunks()
+        if reclaim_idle and not self.transfer_only:
+            # prepare_store still enforces policy and reference counts.
+            available += self._num_evictable_cache_chunks
+        return 0 < chunks <= available - reserve
 
     def prepare_read(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -585,9 +590,19 @@ class TieringOffloadingManager(OffloadingManager):
                 elif hit is not LookupResult.HIT:
                     break
             else:
-                if self.primary_tier.can_reserve_admission(
-                    len(missing)
-                ) and self._initiate_promotion(tier_idx, missing, context):
+                # A partial hit would leave the resident part of the prefix
+                # outside prepare_store's protected set. Never evict there.
+                primary = self.primary_tier
+                needs_idle = not primary.can_reserve_admission(len(missing))
+                if needs_idle and not (
+                    tier.reclaim_idle_for_admission
+                    and len(missing) == len(keys)
+                    and primary.can_reserve_admission(len(missing), reclaim_idle=True)
+                ):
+                    continue
+                if self._initiate_promotion(tier_idx, missing, context):
+                    if needs_idle:
+                        logger.info_once("EIC admission used idle Host KV capacity")
                     entry = self._pending_load_submissions[tier_idx].pop(context.req_id)
                     self._submit_promotion(tier_idx, tier, entry, speculative=True)
                     logger.info_once(

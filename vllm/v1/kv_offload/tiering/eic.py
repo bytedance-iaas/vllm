@@ -423,7 +423,7 @@ class EicTierManager(SecondaryTierManager):
             raise ValueError("EIC requires a bounded domain and model/layout digests")
         direct_pages = protocol_version == "v5"
         max_batch = 256 if direct_pages else 64
-        max_lanes = 4 if direct_pages else 2
+        max_lanes = 8 if direct_pages else 2
         if not 0 < ttl_seconds <= 259200 or not 0 < batch_chunks <= max_batch:
             raise ValueError("Invalid EIC TTL or batch size")
         if max_queued_jobs <= 0 or max_lookup_keys <= 0:
@@ -824,6 +824,10 @@ class EicTierManager(SecondaryTierManager):
             direct_pages
             and min(read_lanes, self._max_pending_reads) > 1
             and os.getenv("EIC_ADMISSION_PROMOTION") == "1"
+        )
+        self.reclaim_idle_for_admission = (
+            self.admission_promotion_enabled
+            and os.getenv("EIC_ADMISSION_RECLAIM_IDLE") == "1"
         )
         self._early_promotions: Queue[tuple[ReqContext, list[OffloadKey]]] | None = (
             Queue(maxsize=max(16, 2 * read_lanes))

@@ -2089,3 +2089,22 @@ def test_tiering_spec_rejects_a_tier_that_declares_the_reserved_tier_label():
         pytest.raises(AssertionError, match="reserved label 'tier'"),
     ):
         TieringOffloadingSpec.config_info_keys({"secondary_tiers": tier_configs})
+
+
+def test_admission_reuses_only_idle_slots_with_foreground_headroom():
+    cpu = CPUPrimaryTierOffloadingManager(8, _mock_mmap_region(8))
+    keys = to_keys(range(8))
+    assert cpu.prepare_write(keys, _CTX) is not None
+    cpu.complete_write(keys[:7], _CTX)
+    cpu.prepare_read(keys[:2], _CTX)
+    assert not cpu.can_reserve_admission(2)
+    assert not cpu.can_reserve_admission(3, reclaim_idle=True)
+    assert cpu.can_reserve_admission(2, reclaim_idle=True)
+    incoming = to_keys(range(8, 10))
+    write = cpu.prepare_write(incoming, _CTX)
+    assert write is not None
+    assert len(write.evicted_keys) == 2
+    assert set(write.evicted_keys) <= set(keys[2:7])
+    assert cpu.lookup(keys[-1], _CTX) is LookupResult.HIT_PENDING
+    cpu.complete_read(keys[:2], _CTX)
+    cpu.complete_write(keys[7:] + incoming, _CTX, success=False)

@@ -187,6 +187,7 @@ class SecondaryTierManager(ABC):
     # serve_external_requests() alone does not opt in: setting this asserts
     # the tier tolerates those calls off the scheduler thread.
     tolerates_off_thread_polling: ClassVar[bool] = False
+    reclaim_idle_for_admission: bool = False
 
     def __init__(
         self,
