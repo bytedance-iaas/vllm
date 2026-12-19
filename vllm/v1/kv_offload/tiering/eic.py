@@ -131,6 +131,13 @@ class _EicReadProgress:
     started_at: float = 0.0
     economic_deadline: float | None = None
     last_verified_at: float = 0.0
+    recovered_gap: float = 0.0
+
+    def mark_verified(self, now: float) -> None:
+        """Record progress under the job lock, excluding initial queue latency."""
+        if self.last_verified_at:
+            self.recovered_gap = max(self.recovered_gap, now - self.last_verified_at)
+        self.last_verified_at = now
 
     def retry_at(self, now: float, total: int, verified: int) -> float | None:
         """Allow a progressing large read to finish inside its original budget."""
@@ -138,15 +145,23 @@ class _EicReadProgress:
             self.economic_deadline is None
             or total < _V5_PROGRESS_MIN_KEYS
             or not verified
-            or now - self.last_verified_at >= _V5_PROGRESS_STALL_SECONDS
         ):
             return None
         remaining_seconds = (now - self.started_at) * (total - verified) / verified
         if now + remaining_seconds >= self.economic_deadline:
             return None
-        return min(
-            self.economic_deadline, self.last_verified_at + _V5_PROGRESS_STALL_SECONDS
-        )
+        stall = _V5_PROGRESS_STALL_SECONDS
+        if 2 * verified > total and self.recovered_gap > stall:
+            # A lagging lane can leave a hole before already resident pages.
+            # After a contiguous majority, allow a previously recovered gap,
+            # bounded by the unread suffix's share of the original budget
+            # and at most one additional stall interval. Polls cannot renew it.
+            marginal = (
+                (self.economic_deadline - self.started_at) * (total - verified) / total
+            )
+            stall = max(stall, min(self.recovered_gap, marginal, 2 * stall))
+        until = min(self.economic_deadline, self.last_verified_at + stall)
+        return until if now < until else None
 
 
 @dataclass
@@ -1863,7 +1878,7 @@ class EicTierManager(SecondaryTierManager):
                             with progress.lock:
                                 progress.keys.extend(accepted)
                                 if progress.economic_deadline is not None:
-                                    progress.last_verified_at = time.monotonic()
+                                    progress.mark_verified(time.monotonic())
                 else:
                     for page_batch in batched(pages, self._batch_chunks):
                         self._remaining_ms(deadline)

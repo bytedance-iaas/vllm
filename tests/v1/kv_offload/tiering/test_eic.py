@@ -884,6 +884,39 @@ def test_large_read_requires_contiguous_recent_and_economical_progress(
     assert result == (pytest.approx(expected) if expected is not None else None)
 
 
+def test_large_read_can_cover_a_repeated_gap_at_the_tail():
+    progress = _EicReadProgress(started_at=10.0, economic_deadline=15.0)
+    # The first batch only establishes the clock. A successful subsequent
+    # batch demonstrates that a longer gap can recover on this read.
+    progress.mark_verified(10.45)
+    assert progress.retry_at(10.80, 4096, 3072) is None
+    progress.mark_verified(10.92)
+    progress.mark_verified(10.98)
+    assert progress.retry_at(11.31, 4096, 3072) == pytest.approx(11.45)
+    # Repeated polling does not renew a deadline without fresh progress.
+    assert progress.retry_at(11.43, 4096, 3072) == pytest.approx(11.45)
+    assert progress.retry_at(11.46, 4096, 3072) is None
+
+
+@pytest.mark.parametrize(
+    ("verified", "limit", "expected"),
+    [
+        (0, 16.0, None),  # No contiguous prefix.
+        (2048, 16.0, None),  # No verified majority.
+        (4095, 16.0, None),  # The remaining token value is negligible.
+        (3072, 11.4, None),  # Estimated completion exceeds the hard limit.
+        (3072, 12.0, 11.50),  # At most the marginal recomputation budget.
+        (3072, 16.0, 11.60),  # At most one extra stall interval.
+    ],
+)
+def test_large_read_tail_wait_is_bounded(verified, limit, expected):
+    progress = _EicReadProgress(started_at=10.0, economic_deadline=limit)
+    progress.mark_verified(10.10)
+    progress.mark_verified(11.00)
+    result = progress.retry_at(11.35, 4096, verified)
+    assert result == (pytest.approx(expected) if expected is not None else None)
+
+
 @pytest.mark.parametrize(
     ("available", "confirmed", "cancelled", "expected"),
     [
