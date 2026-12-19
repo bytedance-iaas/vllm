@@ -29,7 +29,9 @@ from vllm.v1.kv_offload.config import OffloadingGroupConfig
 from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
 from vllm.v1.kv_offload.tiering.eic import (
     EicTierManager,
+    _EicAdmissionAnswers,
     _EicAdmissionMiss,
+    _EicLookup,
     _EicReadProgress,
     _is_certified_direct_page_group,
 )
@@ -937,27 +939,53 @@ def test_large_read_tail_wait_is_bounded(verified, limit, expected):
     assert result == (pytest.approx(expected) if expected is not None else None)
 
 
-@pytest.mark.parametrize(
-    ("available", "confirmed", "cancelled", "expected"),
-    [
-        (90, True, False, 90),
-        (90, False, False, 90),
-        (87, True, False, 0),
-        (90, True, True, 0),
-    ],
-)
-def test_admission_promotion_accepts_only_live_long_verified_prefixes(
-    available: int, confirmed: bool, cancelled: bool, expected: int
-) -> None:
+def _admission_tier() -> EicTierManager:
     from queue import Queue
 
     tier = EicTierManager.__new__(EicTierManager)
     tier.admission_promotion_enabled = True
     tier._early_promotions = Queue(maxsize=1)
+    tier._admission_owner = object()
+    tier._page_key = bytes.hex
+    tier._direct_pages = True
+    tier._batch_chunks = 64
+    tier._read_lane_count = 4
+    tier._pending_reads = 1
+    tier._observed_read_rate = 1_500_000_000
+    tier._read_recompute_tokens_per_second = 44_512
+    tier._bytes_per_rank = 117_216
+    tier._staging_stride = 113_920
+    tier._ranks = 8
+    tier._canonical_groups = (4,)
+    tier._host_rank_count = 1
+    tier._read_timeout_ms = 0
+    tier._pd_stage_timing = False
+    tier._allow_dp_schedule_wait = False
+    tier._foreground_early_enabled = False
+    tier._early_prompt_limit = 0
+    tier._read_min_prompt_tokens = 4096
+    return tier
+
+
+@pytest.mark.parametrize(
+    ("available", "confirmed", "cancelled", "expected"),
+    [
+        (90, True, False, 90),
+        (90, False, False, 90),
+        (87, True, False, 87),
+        (23, True, False, 23),
+        (1, True, False, 0),
+        (0, True, False, 0),
+        (90, True, True, 0),
+    ],
+)
+def test_admission_promotion_prices_only_live_verified_prefixes(
+    available: int, confirmed: bool, cancelled: bool, expected: int
+) -> None:
+    tier = _admission_tier()
     probes = []
     tier.submit_prefix_advisory = probes.append
     keys = [make_offload_key(bytes([i]) * 32, 4) for i in range(100)]
-    tier._page_key = bytes.hex
 
     def pages_exist(supplied, deadline, *, confirmed_absent):
         if confirmed:
@@ -982,6 +1010,84 @@ def test_admission_promotion_accepts_only_live_long_verified_prefixes(
         if expected and confirmed
         else None
     )
+    # Only the first negative was confirmed. This cannot skip all the
+    # remaining queries in the foreground batch.
+    assert context.get_state(_EicAdmissionAnswers) is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["match", "all", "different", "cancelled", "owner", "local", "expired", "full"],
+)
+def test_admission_can_replace_one_identical_foreground_probe(case):
+    tier = _admission_tier()
+    tier.submit_prefix_advisory = lambda fn: fn()
+    keys = [make_offload_key(bytes([i]) * 32, 4) for i in range(52)]
+    context = ReqContext(req_id="reuse", prompt_tokens=128 * len(keys) + 1)
+    prefix = len(keys) if case == "all" else 32
+    status = [i < prefix for i in range(len(keys))]
+
+    def pages_exist(supplied, deadline, *, confirmed_absent):
+        confirmed_absent.update(
+            (bytes([i]) * 32).hex() for i in range(prefix, len(keys))
+        )
+        return status
+
+    tier._pages_exist = pages_exist
+    if case == "full":
+        tier._early_promotions.put_nowait((context, keys))
+    tier.submit_admission_promotion(context, keys)
+    if case == "different":
+        keys = keys[::-1]
+    elif case == "cancelled":
+        context.request_finished = True
+    elif case == "owner":
+        tier._admission_owner = object()
+    elif case == "local":
+        context.local_cache_hit_tokens = 128
+    elif case == "expired":
+        answers = context.get_state(_EicAdmissionAnswers)
+        assert answers is not None
+        answers.expires_at = time.monotonic() - 1
+    lookup = _EicLookup.__new__(_EicLookup)
+    lookup._tier = tier
+    calls = []
+
+    def fetch(supplied, deadline, **kwargs):
+        calls.append(supplied)
+        return [False] * len(supplied)
+
+    tier.exists = fetch
+    first = list(lookup.batch_lookup(keys, context))
+    if case in ("match", "all"):
+        assert not calls
+        assert first == status
+        assert tier._early_promotions.qsize() == 1
+    else:
+        assert calls == [keys]
+        assert not any(first)
+    calls.clear()
+    assert not any(lookup.batch_lookup(keys, context))
+    assert calls == [keys]
+
+
+@pytest.mark.parametrize("constraint", ["queue", "recompute", "read_rate"])
+def test_admission_skips_uneconomic_even_on_full_hit(constraint):
+    tier = _admission_tier()
+    tier.submit_prefix_advisory = lambda fn: fn()
+    keys = [make_offload_key(bytes([i]) * 32, 4) for i in range(48)]
+    tier._pages_exist = lambda *args, **kwargs: [True] * len(keys)
+    if constraint == "queue":
+        tier._pending_reads = 8
+        tier._observed_read_rate = 110_000_000
+    elif constraint == "recompute":
+        tier._read_recompute_tokens_per_second = 3_000_000
+    else:
+        tier._observed_read_rate = 10_000_000
+    context = ReqContext(req_id="uneconomic")
+    tier.submit_admission_promotion(context, keys)
+    assert tier._early_promotions.empty()
+    assert context.get_state(_EicAdmissionAnswers) is None
 
 
 @pytest.mark.parametrize("capable", [False, True])

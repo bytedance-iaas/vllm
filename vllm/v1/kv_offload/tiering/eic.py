@@ -16,7 +16,7 @@ from _thread import LockType
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from itertools import batched
 from queue import Empty, Full, Queue, SimpleQueue
@@ -213,6 +213,26 @@ class _EicAdmissionMiss:
     last: OffloadKey
 
 
+@dataclass(slots=True)
+class _EicAdmissionAnswers:
+    """One foreground query can consume a complete advisory RPC result."""
+
+    owner: object
+    expires_at: float
+    batch: tuple[list[OffloadKey], list[bool]] | None
+
+    def take(self, owner: object, keys: list[OffloadKey]) -> list[bool] | None:
+        batch, self.batch = self.batch, None
+        if (
+            batch is not None
+            and owner is self.owner
+            and time.monotonic() < self.expires_at
+            and keys == batch[0]
+        ):
+            return batch[1]
+        return None
+
+
 class _EicLookup(AsyncLookupManager):
     def __init__(self, tier: EicTierManager, max_outstanding_keys: int):
         self._tier = tier
@@ -287,6 +307,27 @@ class _EicLookup(AsyncLookupManager):
                         req_context, "foreground", "read_budget", pages
                     )
                 return [False] * len(keys)
+            # Both paths run on this lookup worker. Reuse only the original
+            # request's first matching batch. Never publish a second promotion
+            # for it. The regular transfer still checks the actual page data.
+            advisory = req_context.get_state(_EicAdmissionAnswers)
+            if advisory is not None:
+                answers = advisory.take(tier._admission_owner, keys)
+                if (
+                    answers is not None
+                    and probe is None
+                    and not req_context.local_cache_hit_tokens
+                    and not req_context.request_finished
+                ):
+                    if _PROMOTION_PROBE_CAPABLE:
+                        tier._record_promotion_probe(
+                            req_context,
+                            "foreground",
+                            "reused_admission",
+                            pages,
+                            answers.index(False) if False in answers else pages,
+                        )
+                    return answers
             # The worker owns the probe budget. The resulting hits remain
             # usable when the scheduler observes them after a model step.
             early = tier._foreground_early_enabled and (
@@ -332,8 +373,11 @@ class _EicLookup(AsyncLookupManager):
                     except Full:
                         if _PROMOTION_PROBE_CAPABLE:
                             tier._record_promotion_probe(
-                                req_context, "foreground", "promotion_queue_full",
-                                pages, len(ready)
+                                req_context,
+                                "foreground",
+                                "promotion_queue_full",
+                                pages,
+                                len(ready),
                             )
                     else:
                         if _PROMOTION_PROBE_CAPABLE:
@@ -342,14 +386,19 @@ class _EicLookup(AsyncLookupManager):
                             )
                 elif _PROMOTION_PROBE_CAPABLE:
                     tier._record_promotion_probe(
-                        req_context, "foreground", "no_contiguous_prefix",
-                        pages, len(ready)
+                        req_context,
+                        "foreground",
+                        "no_contiguous_prefix",
+                        pages,
+                        len(ready),
                     )
             elif _PROMOTION_PROBE_CAPABLE:
                 tier._record_promotion_probe(
                     req_context,
                     "foreground",
-                    "discovery" if discovery else "early_promotion_disabled_or_above_limit",
+                    "discovery"
+                    if discovery
+                    else "early_promotion_disabled_or_above_limit",
                     pages,
                 )
             if tier._allow_dp_schedule_wait and tier._read_receipts:
@@ -856,6 +905,7 @@ class EicTierManager(SecondaryTierManager):
             if self._foreground_early_enabled or self.admission_promotion_enabled
             else None
         )
+        self._admission_owner = object()
         self._lookup = _EicLookup(self, max_lookup_keys)
         group_layout = tuple(
             (
@@ -2064,7 +2114,7 @@ class EicTierManager(SecondaryTierManager):
     def submit_admission_promotion(
         self, context: ReqContext, keys: list[OffloadKey]
     ) -> None:
-        """Place a verified large prefix on the existing background promotion queue."""
+        """Stage a contiguous prefix only when restoring it can beat recompute."""
         assert self.admission_promotion_enabled and self._early_promotions is not None
 
         def verify_prefix() -> None:
@@ -2078,25 +2128,35 @@ class EicTierManager(SecondaryTierManager):
             if span is not None:
                 span.mark_first(RequestStage.EIC_ADMISSION_LOOKUP_START)
             absent: set[str] = set()
-            hits = self._pages_exist(
-                keys, time.monotonic() + 0.25, confirmed_absent=absent
-            )
+            deadline = time.monotonic() + 0.25
+            hits = self._pages_exist(keys, deadline, confirmed_absent=absent)
             if span is not None:
                 span.mark_first(RequestStage.EIC_ADMISSION_LOOKUP_DONE)
             prefix = hits.index(False) if False in hits else len(hits)
-            # An advisory timeout or cold prefix must leave foreground lookup
-            # untouched. The trial is scoped to mostly cached large prompts.
-            if context.request_finished or 100 * prefix < 88 * len(keys):
+            # The connector only enables admission with an economic read
+            # model. Price the verified contiguous pages, independent of the
+            # uncached suffix. The actual job rechecks capacity and I/O cost.
+            worth_reading = (
+                prefix
+                and self._read_budgets_seconds(
+                    prefix, 128 * prefix, prefix * self._staging_stride
+                )[1]
+            )
+            if context.request_finished or not worth_reading:
                 if _PROMOTION_PROBE_CAPABLE:
                     self._record_promotion_probe(
                         context,
                         "admission",
-                        "finished_after_lookup" if context.request_finished
-                        else "below_prefix_threshold",
+                        "finished_after_lookup"
+                        if context.request_finished
+                        else "read_budget"
+                        if prefix
+                        else "no_contiguous_prefix",
                         len(keys),
                         prefix,
                         prefix < len(keys)
-                        and self._page_key(get_offload_block_hash(keys[prefix])) in absent,
+                        and self._page_key(get_offload_block_hash(keys[prefix]))
+                        in absent,
                     )
                 return
             assert self._early_promotions is not None
@@ -2112,11 +2172,25 @@ class EicTierManager(SecondaryTierManager):
             confirmed_miss = False
             if prefix < len(keys):
                 frontier = keys[prefix]
-                confirmed_miss = self._page_key(get_offload_block_hash(frontier)) in absent
+                confirmed_miss = (
+                    self._page_key(get_offload_block_hash(frontier)) in absent
+                )
                 if confirmed_miss:
                     context.set_state(
                         _EicAdmissionMiss(frontier, keys[0], keys[prefix - 1])
                     )
+            # A failed/partial probe also reports False. Only an explicit
+            # KEY_NOT_EXIST may be reused as a negative answer. Original order
+            # matters because the lookup owner associates hits positionally.
+            if all(
+                hit or self._page_key(get_offload_block_hash(key)) in absent
+                for key, hit in zip(keys, hits, strict=True)
+            ):
+                context.set_state(
+                    _EicAdmissionAnswers(
+                        self._admission_owner, deadline, (keys.copy(), hits)
+                    )
+                )
             logger.info_once("EIC admission lookup verified a prefix before scheduling")
             if _PROMOTION_PROBE_CAPABLE:
                 self._record_promotion_probe(
