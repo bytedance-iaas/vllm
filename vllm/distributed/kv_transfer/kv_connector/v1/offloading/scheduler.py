@@ -2328,6 +2328,14 @@ class OffloadingConnectorScheduler:
 
         partial_store_jobs = self._build_partial_tail_store_jobs(scheduler_output)
         normal_store_jobs = self._build_store_jobs(scheduler_output)
+        if (
+            self._current_batch_load_jobs
+            and scheduler_output.total_num_scheduled_tokens
+        ):
+            for load in self._current_batch_load_jobs.values():
+                assert isinstance(load.dst_spec, GPULoadStoreSpec)
+                load.dst_spec.has_concurrent_compute = not load.sync
+
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
             store_jobs=partial_store_jobs | normal_store_jobs,

@@ -851,7 +851,9 @@ class SingleDirectionOffloadingHandler:
             if start_event is not None:
                 start_event.record(stream)
             if op_idx > 0 and not (
-                self._stager is not None and self._stager.try_load(src_blocks, dst)
+                self._stager is not None
+                and gpu_spec.has_concurrent_compute
+                and self._stager.try_load(src_blocks, dst)
             ):
                 self._swap_blocks_batch(
                     src,

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import MagicMock, call
 
 import pytest
@@ -135,6 +135,8 @@ def test_swa_offload_window_covers_unaligned_hit(
     manager = CPUOffloadingManager(num_chunks=100)
     spec = SimpleNamespace(
         config=SimpleNamespace(
+            mixed_indexer_group_id=None,
+            mixed_page_plan=(),
             groups=tuple(
                 SimpleNamespace(
                     group_id=i,
@@ -472,7 +474,8 @@ def test_normal_store_excludes_align_mode_mamba_sources():
     assert src_spec.group_sizes == [1, 0]
 
 
-def test_partial_lookup_returns_exact_boundary_and_group_load_keys():
+@pytest.mark.parametrize("work", [0, 16])
+def test_partial_lookup_returns_exact_boundary_and_group_load_keys(work):
     scheduler = _make_partial_tail_scheduler()
     request = _make_partial_tail_request(scheduler)
     req_status = scheduler._req_status["req"]
@@ -501,6 +504,13 @@ def test_partial_lookup_returns_exact_boundary_and_group_load_keys():
     assert dst_spec.group_sizes == [2, 1]
     assert dst_spec.block_indices == [0, 1]
     assert req_status.partial_tail_boundary is None
+    output = SchedulerOutput.make_empty()
+    output.total_num_scheduled_tokens = work
+    metadata = scheduler.build_connector_meta(output)
+    assert isinstance(metadata, OffloadingConnectorMetadata)
+    [sent] = metadata.load_jobs.values()
+    assert sent.dst_spec is dst_spec
+    assert dst_spec.has_concurrent_compute is bool(work)
 
 
 def test_sync_partial_tail_load_targets_hashed_blocks():
@@ -3761,16 +3771,13 @@ def test_pending_transfer_defers_prefix_lookup():
     looking up offloaded chunks and later asserting when a load is queued while
     the store job is still tracked.
     """
-    scheduler = object.__new__(OffloadingConnectorScheduler)
-    scheduler.manager = MagicMock(spec=OffloadingManager)
-
-    request = SimpleNamespace(request_id="req-0")
-    group_state = SimpleNamespace(block_ids=[1, 2, 3])
-    req_status = cast(
-        RequestOffloadState,
-        SimpleNamespace(group_states=[group_state], transfer_jobs={123}),
-    )
-    scheduler._req_status = {request.request_id: req_status}
+    scheduler = _make_partial_tail_scheduler()
+    request = _make_partial_tail_request(scheduler)
+    status = scheduler._req_status[request.request_id]
+    group_state = status.group_states[0]
+    group_state.block_ids.extend([1, 2, 3])
+    group_state.indexer_ids.extend([4, 5, 6, 7, 8, 9])
+    status.transfer_jobs.add(123)
 
     matched_tokens, is_async = scheduler.get_num_new_matched_tokens(
         request,
@@ -3780,6 +3787,7 @@ def test_pending_transfer_defers_prefix_lookup():
     assert matched_tokens is None
     assert is_async is False
     assert group_state.block_ids == []
+    assert group_state.indexer_ids == []
     _as_mock(scheduler.manager.lookup).assert_not_called()
 
 

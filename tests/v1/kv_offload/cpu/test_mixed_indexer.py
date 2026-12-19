@@ -76,6 +76,7 @@ def test_mixed_indexer_large_load(pages, spacing):
     )
     try:
         for job in range(2):
+            target.has_concurrent_compute = bool(job)
             host.random_(-127, 127)
             # Two consecutive jobs share scratch space but have different
             # sources. Only the last job's values should be visible.
@@ -91,5 +92,9 @@ def test_mixed_indexer_large_load(pages, spacing):
                 src[:, offset:113920].reshape(-1, 4352).flip(0)
             )
             assert torch.equal(gpu.cpu(), expected)
+            if handler._stager is not None:
+                assert (handler._stager.buffer is not None) == (
+                    target.has_concurrent_compute and spacing == 1
+                )
     finally:
         handler.shutdown()

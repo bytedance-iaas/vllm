@@ -570,6 +570,9 @@ class GPULoadStoreSpec(BlockIDsLoadStoreSpec):
         assert sum(group_sizes) == len(block_ids)
         assert len(block_indices) == len(group_sizes)
         self.indexer_ids: list[int] = []
+        # Load hint only. Staging trades extra device traffic for fewer
+        # resource conflicts with independent model work in this step.
+        self.has_concurrent_compute = False
         self.group_sizes: Sequence[int] = group_sizes
         self.block_indices: Sequence[int] = block_indices
 
