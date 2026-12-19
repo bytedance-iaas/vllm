@@ -101,3 +101,17 @@ def test_load_before_forward_and_no_resubmit(tmp_path, dist_init, sync: bool):
         connector.clear_connector_metadata()
     finally:
         connector.shutdown()
+
+
+def test_required_loads_keep_stable_priority():
+    cpu = CPULoadStoreSpec([0])
+    jobs = {
+        i: TransferJob(str(i), cpu, GPULoadStoreSpec([i], [1], [0]), sync=i in (7, 5))
+        for i in (12, 7, 3, 5)
+    }
+    metadata = OffloadingConnectorMetadata(load_jobs=jobs, store_jobs={})
+    ordered = list(metadata.ordered_loads())
+    assert [job_id for job_id, _ in ordered] == [7, 5, 12, 3]
+    assert all(job is jobs[job_id] for job_id, job in ordered)
+    assert list(metadata.load_jobs) == [12, 7, 3, 5]
+    assert not list(OffloadingConnectorMetadata({}, {}).ordered_loads())

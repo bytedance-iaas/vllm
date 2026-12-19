@@ -680,7 +680,12 @@ class SingleDirectionOffloadingHandler:
         return pos, total
 
     def transfer_async(
-        self, job_id: int, src_spec: LoadStoreSpec, dst_spec: LoadStoreSpec
+        self,
+        job_id: int,
+        src_spec: LoadStoreSpec,
+        dst_spec: LoadStoreSpec,
+        *,
+        priority: "SingleDirectionOffloadingHandler | None" = None,
     ) -> bool:
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
         assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
@@ -835,6 +840,16 @@ class SingleDirectionOffloadingHandler:
         # shipped in an earlier step for a since-reallocated block; with async
         # scheduling nothing else orders that zeroing against this copy.
         stream.wait_stream(current_platform.current_stream())
+        if (
+            self._stager is not None
+            and gpu_spec.has_concurrent_compute
+            and priority is not None
+            and priority._transfers
+        ):
+            # Both paths pull from Host over the same link. The expedited
+            # stream gates this forward. Let the CPU prepare prefetches now,
+            # but queue their DMA behind the last required load on the GPU.
+            stream.wait_event(priority._transfers[-1].end_event)
         if self._transfers:
             last_transfer: Transfer = self._transfers[-1]
             last_event = last_transfer.end_event
@@ -1053,8 +1068,13 @@ class CPUOffloadingWorker(OffloadingWorker):
         expedited: bool = False,
     ) -> bool:
         """Async CPU -> GPU."""
-        handler = self._expedited_load_handler if expedited else self._load_handler
-        return handler.transfer_async(job_id, src_spec, dst_spec)
+        if expedited:
+            return self._expedited_load_handler.transfer_async(
+                job_id, src_spec, dst_spec
+            )
+        return self._load_handler.transfer_async(
+            job_id, src_spec, dst_spec, priority=self._expedited_load_handler
+        )
 
     def get_finished(self) -> list[TransferResult]:
         return (

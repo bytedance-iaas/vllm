@@ -256,7 +256,7 @@ class OffloadingConnectorWorker:
     def submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
         assert self.worker is not None
         sync_job_ids: set[int] = set()
-        for job_id, entry in metadata.load_jobs.items():
+        for job_id, entry in metadata.ordered_loads():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
             if entry.sync:
                 # Its request already runs this step: no finished_recving.

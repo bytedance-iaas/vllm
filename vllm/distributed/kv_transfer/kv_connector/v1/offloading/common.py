@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -73,6 +74,14 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
     load_jobs: dict[int, TransferJob]
     store_jobs: dict[int, TransferJob]
     jobs_to_flush: set[int] | None = None
+
+    def ordered_loads(self) -> Iterable[tuple[int, TransferJob]]:
+        """Issue loads on the forward's critical path before background work."""
+        jobs = self.load_jobs.items()
+        if len(self.load_jobs) < 2 or not any(job.sync for _, job in jobs):
+            return jobs
+        # Stable within each class. Keep job ids and completion ownership intact.
+        return sorted(jobs, key=lambda item: not item[1].sync)
 
 
 @dataclass

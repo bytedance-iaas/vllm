@@ -74,15 +74,33 @@ def test_mixed_indexer_large_load(pages, spacing):
         gpu_to_cpu=False,
         mixed_page_plan=tuple(plan),
     )
+    required = SingleDirectionOffloadingHandler(
+        [gpu],
+        [host[:, :113920]],
+        1,
+        [[CanonicalKVCacheRef(0, stride)]],
+        gpu_to_cpu=False,
+        mixed_page_plan=tuple(plan),
+        stage_mixed_loads=False,
+    )
     try:
         for job in range(2):
             target.has_concurrent_compute = bool(job)
             host.random_(-127, 127)
             # Two consecutive jobs share scratch space but have different
             # sources. Only the last job's values should be visible.
-            assert handler.transfer_async(job * 2, CPULoadStoreSpec(ids), target)
+            priority = required if job and handler._stager is not None else None
+            if priority is not None:
+                # Reuse the same destination to make stream ordering visible.
+                # A required load must never overwrite the final prefetch.
+                assert required.transfer_async(100, CPULoadStoreSpec(ids), target)
+            assert handler.transfer_async(
+                job * 2, CPULoadStoreSpec(ids), target, priority=priority
+            )
             assert handler.transfer_async(job * 2 + 1, chunks, target)
             handler.wait({job * 2 + 1})
+            if priority is not None:
+                assert [r.job_id for r in required.get_finished()] == [100]
             results = handler.get_finished()
             assert [r.job_id for r in results] == [job * 2, job * 2 + 1]
             assert all(r.success and r.transfer_size == pages * 113920 for r in results)
@@ -98,3 +116,4 @@ def test_mixed_indexer_large_load(pages, spacing):
                 )
     finally:
         handler.shutdown()
+        required.shutdown()
