@@ -23,12 +23,16 @@ from vllm.v1.outputs import (
 )
 
 if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
 class KVConnector:
     """KVConnector interface used by GPUModelRunner."""
+
+    def stage_loads_before_attn(self, scheduler_output: "SchedulerOutput") -> None:
+        pass
 
     def pre_forward(
         self,
@@ -71,6 +75,16 @@ class ActiveKVConnector(KVConnector):
 
         self._pending_load_kwargs: dict[str, Any] | None = None
         self._disabled = False
+        self._staged_metadata: KVConnectorMetadata | None = None
+
+    def stage_loads_before_attn(self, scheduler_output: "SchedulerOutput") -> None:
+        if self._disabled:
+            return
+        if self._staged_metadata is not None:
+            raise RuntimeError("Unbound KV loads from the previous batch")
+        metadata = scheduler_output.kv_connector_metadata
+        if metadata is not None and self.kv_connector.stage_loads_before_attn(metadata):
+            self._staged_metadata = metadata
 
     def pre_forward(
         self,
@@ -83,8 +97,12 @@ class ActiveKVConnector(KVConnector):
 
         kv_connector_metadata = scheduler_output.kv_connector_metadata
         assert kv_connector_metadata is not None
-        self.kv_connector.handle_preemptions(kv_connector_metadata)
+        if self._staged_metadata is None:
+            self.kv_connector.handle_preemptions(kv_connector_metadata)
+        elif self._staged_metadata is not kv_connector_metadata:
+            raise RuntimeError("Binding a different KV batch after staging")
         self.kv_connector.bind_connector_metadata(kv_connector_metadata)
+        self._staged_metadata = None
         self._pending_load_kwargs = self._build_load_kwargs(
             scheduler_output, input_batch, attn_metadata
         )

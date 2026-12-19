@@ -119,3 +119,44 @@ def test_deferred_finalize_collects_results_before_saving(
 
     connector.finalize_step()
     assert events == ["handle", "bind", "start", "results", "wait", "clear"]
+
+
+@pytest.mark.parametrize("stage", [False, True])
+@pytest.mark.parametrize("sync", [False, True])
+def test_stage_before_attn_once(
+    monkeypatch: pytest.MonkeyPatch, stage: bool, sync: bool
+):
+    events: list[str] = []
+    connector = _make_connector(monkeypatch, events)
+    output = _scheduler_output(sync)
+    connector.kv_connector.stage_loads_before_attn.return_value = stage
+    connector.stage_loads_before_attn(output)
+    connector.kv_connector.stage_loads_before_attn.assert_called_once_with(
+        output.kv_connector_metadata
+    )
+    assert not events
+    if stage:
+        with pytest.raises(RuntimeError, match="Unbound KV loads"):
+            connector.stage_loads_before_attn(output)
+        with pytest.raises(RuntimeError, match="different KV batch"):
+            connector.pre_forward(_scheduler_output(sync))
+    connector.pre_forward(output)
+    connector.post_forward(set())
+    assert events == ([] if stage else ["handle"]) + [
+        "bind",
+        "start",
+        "wait",
+        "results",
+        "clear",
+    ]
+    events.clear()
+    connector.no_forward(_scheduler_output(sync))
+    assert events[:2] == ["handle", "bind"]
+    connector.kv_connector.stage_loads_before_attn.assert_called_once()
+
+
+def test_skip_staging_if_disabled(monkeypatch: pytest.MonkeyPatch):
+    connector = _make_connector(monkeypatch, [])
+    connector._disabled = True
+    connector.stage_loads_before_attn(_scheduler_output(True))
+    connector.kv_connector.stage_loads_before_attn.assert_not_called()

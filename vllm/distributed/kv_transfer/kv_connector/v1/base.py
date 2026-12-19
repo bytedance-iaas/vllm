@@ -331,6 +331,15 @@ class KVConnectorBase_V1(ABC):
         """Reset worker state mutated while capturing CUDA graphs."""
         return
 
+    def stage_loads_before_attn(self, metadata: KVConnectorMetadata) -> bool:
+        """Optionally submit loads after block initialization in model runner V2.
+
+        Return True only after handling all preemptions. The same metadata
+        will be bound once at the usual pre-forward point. A connector must
+        join any required loads by then, before model execution.
+        """
+        return False
+
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata):
         """Handle preempted requests or evicted blocks BEFORE they are overwritten.
         Needed for connectors which use async saves (e.g., OffloadingConnector)

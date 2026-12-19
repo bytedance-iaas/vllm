@@ -2112,6 +2112,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.observability_config.cudagraph_metrics:
                 cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
             assert batch_req_state is not None
+            if self.pcp_manager is not None:
+                # update_requests enqueued block zeroing and copy-on-write.
+                # Constructing attention metadata does not consume KV values.
+                self.kv_connector.stage_loads_before_attn(scheduler_output)
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )

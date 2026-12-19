@@ -62,6 +62,7 @@ class OffloadingConnectorWorker:
         )
 
         # job_id -> req_id for in-flight loads (None for sync loads).
+        self._staged_loads: tuple[OffloadingConnectorMetadata, set[int]] | None = None
         self._load_jobs: dict[int, ReqId | None] = {}
         self._unsubmitted_store_jobs: list[
             tuple[int, GPULoadStoreSpec, LoadStoreSpec]
@@ -253,7 +254,25 @@ class OffloadingConnectorWorker:
             assert success
         self._unsubmitted_store_jobs.clear()
 
+    def stage_loads(self, metadata: OffloadingConnectorMetadata) -> None:
+        """Issue once, keeping the synchronous join at metadata bind."""
+        if self._staged_loads is not None:
+            raise RuntimeError("Offload loads are already staged")
+        self._staged_loads = (metadata, self._enqueue_loads(metadata))
+
     def submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
+        assert self.worker is not None
+        if self._staged_loads is None:
+            sync_job_ids = self._enqueue_loads(metadata)
+        else:
+            staged, sync_job_ids = self._staged_loads
+            if staged is not metadata:
+                raise RuntimeError("Binding a different offload batch after staging")
+        if sync_job_ids:
+            self.worker.wait(sync_job_ids)
+        self._staged_loads = None
+
+    def _enqueue_loads(self, metadata: OffloadingConnectorMetadata) -> set[int]:
         assert self.worker is not None
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.ordered_loads():
@@ -280,8 +299,7 @@ class OffloadingConnectorWorker:
                     time.monotonic_ns(),
                     entry.sync,
                 )
-        if sync_job_ids:
-            self.worker.wait(sync_job_ids)
+        return sync_job_ids
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for job_id, entry in metadata.store_jobs.items():
@@ -352,6 +370,7 @@ class OffloadingConnectorWorker:
 
     def shutdown(self) -> None:
         self._unsubmitted_store_jobs.clear()
+        self._staged_loads = None
         self._load_jobs.clear()
         self._connector_worker_meta = OffloadingWorkerMetadata()
         if self.worker is not None:

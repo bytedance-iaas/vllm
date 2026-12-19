@@ -514,6 +514,34 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             c.set_host_xfer_buffer_ops(copy_operation)
 
+    def stage_loads_before_attn(self, metadata: KVConnectorMetadata) -> bool:
+        # Only the composite PCP producer guarantees that the offloader is
+        # the sole reader and the other connector only publishes sends.
+        if not self._split_pcp_completions:
+            return False
+        assert isinstance(metadata, MultiKVConnectorMetadata)
+        offload = metadata.metadata[self._offloader]
+        if (
+            not isinstance(offload, OffloadingConnectorMetadata)
+            or not offload.load_jobs
+        ):
+            return False
+
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+            OffloadingConnector,
+        )
+
+        connector = self._connectors[self._offloader]
+        if not isinstance(connector, OffloadingConnector):
+            return False
+        worker = connector.connector_worker
+        assert worker is not None
+        # Fence stale saves on every child before touching any destination.
+        # Keep the sender's bind/publish at its original point.
+        self.handle_preemptions(metadata)
+        worker.stage_loads(offload)
+        return True
+
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata):
         """Handle preempted requests for all sub-connectors."""
         assert isinstance(kv_connector_metadata, MultiKVConnectorMetadata)

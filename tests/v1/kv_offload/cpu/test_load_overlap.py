@@ -2,12 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Exercise both phases of offloading with real host and device buffers."""
 
+from unittest.mock import Mock, patch
+
 import pytest
 import torch
 from transformers import OPTConfig
 
 from tests.v1.kv_connector.unit.utils import create_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+    MultiConnector,
+    MultiKVConnectorMetadata,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     TransferJob,
@@ -28,7 +34,10 @@ from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 
 
 @pytest.mark.parametrize("sync", [False, True])
-def test_load_before_forward_and_no_resubmit(tmp_path, dist_init, sync: bool):
+@pytest.mark.parametrize("stage", [False, True])
+def test_load_before_forward_and_no_resubmit(
+    tmp_path, dist_init, sync: bool, stage: bool
+):
     # Avoid downloading model weights or tokenizer files.
     OPTConfig(
         num_hidden_layers=1, hidden_size=64, num_attention_heads=1
@@ -78,11 +87,43 @@ def test_load_before_forward_and_no_resubmit(tmp_path, dist_init, sync: bool):
             store_jobs={},
             jobs_to_flush={1},
         )
-        connector.handle_preemptions(load)
-        connector.bind_connector_metadata(load)
-        assert connector.connector_worker is not None
-        worker = connector.connector_worker.worker
+        backend = connector.connector_worker
+        assert backend is not None
+        worker = backend.worker
         assert worker is not None
+        if stage:
+            # Use a real offloader. The sender has no involvement in the
+            # restore, but its preemption hook must precede the transfer.
+            multi = object.__new__(MultiConnector)
+            sender = Mock()
+            multi._connectors = [sender, connector]
+            multi._split_pcp_completions = True
+            multi._completion_epoch = "test"
+            multi._local_offload_jobs = {}
+            multi._offloader = 1
+            meta = MultiKVConnectorMetadata((store, load))
+            with (
+                patch.object(worker, "submit_load", wraps=worker.submit_load) as issue,
+                patch.object(worker, "wait", wraps=worker.wait) as wait,
+            ):
+                assert multi.stage_loads_before_attn(meta)
+                sender.handle_preemptions.assert_called_once_with(store)
+                sender.bind_connector_metadata.assert_not_called()
+                issue.assert_called_once()
+                wait.assert_called_once_with({1})
+                with pytest.raises(RuntimeError, match="already staged"):
+                    backend.stage_loads(load)
+                with pytest.raises(RuntimeError, match="different offload batch"):
+                    backend.submit_loads(store)
+                multi.bind_connector_metadata(meta)
+                sender.bind_connector_metadata.assert_called_once_with(store)
+                assert wait.call_count == 1 + int(sync)
+                if sync:
+                    wait.assert_called_with({2})
+                issue.assert_called_once()
+        else:
+            connector.handle_preemptions(load)
+            connector.bind_connector_metadata(load)
         if not sync:
             # Wait only for work already enqueued before forward.
             worker.wait({2})
@@ -115,3 +156,16 @@ def test_required_loads_keep_stable_priority():
     assert all(job is jobs[job_id] for job_id, job in ordered)
     assert list(metadata.load_jobs) == [12, 7, 3, 5]
     assert not list(OffloadingConnectorMetadata({}, {}).ordered_loads())
+
+
+def test_only_composite_pcp_with_loads_can_stage():
+    connector = object.__new__(MultiConnector)
+    connector._connectors = [Mock(), Mock()]
+    connector._offloader = 1
+    empty = OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
+    meta = MultiKVConnectorMetadata((empty, empty))
+    for supported in (False, True):
+        connector._split_pcp_completions = supported
+        assert not connector.stage_loads_before_attn(meta)
+    for child in connector._connectors:
+        child.handle_preemptions.assert_not_called()
