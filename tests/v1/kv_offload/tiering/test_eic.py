@@ -388,6 +388,10 @@ def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
             manager.on_schedule_end(_SCHEDULE_END)
         assert started[0].wait(2) and started[1].wait(2)
         assert not started[2].is_set()
+        # Only the owner of this submitted prefix can defer the rest of its scan.
+        with manager.lock:
+            assert context.pending_prefix_key == keys[0]
+            assert other.pending_prefix_key is None
         if saturate_queue:
             tier = manager.secondary_tiers[0]
             assert isinstance(tier, EicTierManager)
@@ -407,6 +411,8 @@ def test_v5_prefetch_submits_confirmed_prefix_without_a_second_step(
             assert started[4].wait(2) and started[5].wait(2)
         else:
             _wait_for(completed)
+            with manager.lock:
+                assert context.pending_prefix_key is None
     finally:
         release.set()
         manager.shutdown()

@@ -103,6 +103,8 @@ class ReqContext:
     # A downstream lookup must confirm its first page before this bulk scan
     # can issue more work. The prefix scanner clears this before each key.
     lookup_prefix_blocked: bool = field(default=False, init=False)
+    # First page of a submitted prefix job owned by this request.
+    pending_prefix_key: OffloadKey | None = field(default=None, init=False, repr=False)
     # Known external pages that could not be restored. Bounds are prompt-token
     # positions; the scheduler consumes their intersection with new work.
     eic_recompute_span: tuple[int, int] | None = field(default=None, init=False)

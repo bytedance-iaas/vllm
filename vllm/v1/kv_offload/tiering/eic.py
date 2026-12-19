@@ -2443,6 +2443,8 @@ class EicTierManager(SecondaryTierManager):
             self._write_probe = job.job_id
         if state is not None:
             state.active_job = job.job_id
+            if job.speculative_admission:
+                job.req_context.pending_prefix_key = next(iter(job.keys), None)
         if not load and self._write_receipts:
             logger.info(
                 "EIC write epoch=%s job=%d stage=enqueued chunks=%d bytes=%d "
@@ -2688,6 +2690,8 @@ class EicTierManager(SecondaryTierManager):
         state = context.get_state(_EicReadState)
         if state is not None and state.active_job == job.job_id:
             state.active_job = None
+            if job.speculative_admission:
+                context.pending_prefix_key = None
         if (
             isinstance(result, _EicDirectReadResult)
             and result.transfer_bytes

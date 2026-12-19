@@ -833,7 +833,12 @@ class OffloadingConnectorScheduler:
                         key,
                     )
                     hit_count += 1
-                    defer_lookup |= result is LookupResult.HIT_PENDING
+                    if result is LookupResult.HIT_PENDING:
+                        # This request already submitted the prefix as one job.
+                        # Retry from the start once it settles, including partial hits.
+                        if req_context.pending_prefix_key == key:
+                            return None
+                        defer_lookup = True
                 case LookupResult.RETRY:
                     if req_context.lookup_prefix_blocked:
                         return None
