@@ -66,7 +66,8 @@ def test_v5_single_batch_uses_the_assigned_read_worker(count, monkeypatch):
         assert threading.get_ident() == caller
         return [], count
 
-    def window(assigned, rows, limit, observed_job):
+    def window(assigned, rows, limit, observed_job, progress):
+        assert progress is None
         assert count > 128 and assigned is lane and rows == pages
         assert limit == deadline and observed_job is job
         yield [], count
@@ -660,7 +661,7 @@ def test_input_prefetch_respects_abort_and_a_local_prefix(cancel, resident):
 
 
 @pytest.fixture
-def transfer_only_manager(fake_eic_transport, tmp_path):
+def transfer_only_manager(fake_eic_transport, tmp_path, request):
     eic = {
         "type": "eic",
         "endpoint": "localhost:1",
@@ -679,6 +680,7 @@ def transfer_only_manager(fake_eic_transport, tmp_path):
         "store_min_prompt_tokens": 4096,
         "host_byte_budget_bytes": 1 << 20,
     }
+    eic.update(getattr(request, "param", {}))
     config = replace(
         make_offloading_config(
             spec_name="TieringOffloadingSpec",
@@ -814,6 +816,112 @@ def test_transfer_only_store_preserves_eic_write_and_skips_ineligible_d2h(
     with manager.lock:
         assert primary.lookup(key, ctx) is LookupResult.MISS
         assert len(writes) == int(eligible)
+
+
+@pytest.mark.parametrize(
+    "transfer_only_manager",
+    [{"read_lanes": 2, "batch_chunks": 1, "read_recompute_tokens_per_second": 120}],
+    indirect=True,
+)
+@pytest.mark.parametrize("end", ["complete", "expired", "cancel", "miss", "error"])
+def test_parallel_read_recovery_preserves_prefix_and_slot_lifetime(
+    transfer_only_manager, end, monkeypatch
+):
+    from vllm.v1.kv_offload.tiering import eic
+
+    manager = transfer_only_manager
+    tier = manager.secondary_tiers[0]
+    ctx = ReqContext(req_id="lag", prompt_tokens=768)
+    keys = [make_offload_key(bytes([i]), 4) for i in range(5)]
+    for i, key in enumerate(keys, start=1):
+        ctx.set_offload_key_position(key, i * 128)
+    job = TransferJob(1, keys, np.arange(5), True, ctx)
+    now = 10.0
+    clock = SimpleNamespace(**vars(time))
+    clock.monotonic = lambda: now
+    monkeypatch.setattr(eic, "time", clock)
+    release = threading.Event()
+
+    def load(lane, pages, deadline, *, observed_job):
+        nonlocal now
+        (page,) = pages
+        key, index = page[1][4]
+        if index == 0:
+            now += 0.02
+        elif index == 1 and end == "miss":
+            return [], 0
+        elif index == 1 and end == "error":
+            raise TimeoutError
+        else:
+            assert release.wait(5)
+        return [key], 8
+
+    monkeypatch.setattr(tier, "_load_page_batch", load)
+    failed = end in ("miss", "error")
+    with manager.lock:
+        try:
+            tier._submit(job, load=True)
+            progress = tier._read_progress[1]
+            _, future, soft = tier._pending[1]
+
+            def ready():
+                with progress.lock:
+                    return progress.keys == keys[:1] and (
+                        not failed or progress.recovery_window is None
+                    )
+
+            _wait_for(ready)
+            now = soft + 0.01
+            if not failed:
+                assert not list(tier.get_finished_jobs())
+                until = tier._pending[1][2]
+                assert now < until <= soft + 0.30
+                if end == "complete":
+                    release.set()
+                    future.result(timeout=3)
+                    (result,) = tier.get_finished_jobs()
+                    # Complete parallel reads return batches in completion
+                    # order. Check every key exactly once.
+                    assert result.success and result.successful_keys
+                    assert sorted(result.successful_keys) == sorted(keys)
+                    assert tier._pending_reads == 0
+                    return
+                if end == "cancel":
+                    ctx.request_finished = True
+                else:
+                    now = until + 0.01
+            (result,) = tier.get_finished_jobs()
+            assert result.successful_keys == (
+                () if end == "cancel" else tuple(keys[:1])
+            )
+            assert not result.deferred_release.is_set()
+            assert tier._pending_reads == 1
+            release.set()
+            future.result(timeout=3)
+            assert not list(tier.get_finished_jobs())
+            assert result.deferred_release.is_set()
+            assert tier._pending_reads == 0
+        finally:
+            release.set()
+
+
+def test_parallel_read_recovery_charges_elapsed_service_and_remaining_value():
+    progress = _EicReadProgress(started_at=10.0, recovery_window=(10.4, 12.0))
+    progress.keys.extend(make_offload_key(bytes([i]), 4) for i in range(8))
+    progress.mark_verified(10.10)
+    # Later batches can be staged but are unusable without a contiguous prefix.
+    assert progress.retry_at(10.41, 16, 0) is None
+    for now in (10.41, 10.65):
+        assert progress.retry_at(now, 16, 4) == pytest.approx(10.7)
+    assert progress.retry_at(10.71, 16, 4) is None
+    progress.recovery_window = 10.4, 11.0
+    # Less than 800 ms left in saved work. Do not spend 700 ms waiting
+    # plus the remaining 100 ms of projected service.
+    assert progress.retry_at(10.41, 16, 4) is None
+    progress.recovery_window = 10.4, 12.0
+    assert progress.retry_at(10.41, 128, 4) is None
+    progress.recovery_window = 10.1, 12.0
+    assert progress.retry_at(10.11, 16, 4) == pytest.approx(10.2)
 
 
 @pytest.mark.parametrize("finished", [False, True])

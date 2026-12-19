@@ -132,6 +132,8 @@ class _EicReadProgress:
     economic_deadline: float | None = None
     last_verified_at: float = 0.0
     recovered_gap: float = 0.0
+    # Only for a budgeted parallel window with no known failed batches.
+    recovery_window: tuple[float, float] | None = None
 
     def mark_verified(self, now: float) -> None:
         """Record progress under the job lock, excluding initial queue latency."""
@@ -140,7 +142,24 @@ class _EicReadProgress:
         self.last_verified_at = now
 
     def retry_at(self, now: float, total: int, verified: int) -> float | None:
-        """Allow a progressing large read to finish inside its original budget."""
+        """Keep useful in-flight reads inside their original economic budget."""
+        if self.recovery_window is not None and 0 < 2 * verified <= total:
+            # Only a minority is usable. A retrying SDK batch can block an
+            # otherwise fast read. Reserve the projected service time of
+            # missing pages at the verified rate, using only observations
+            # from this job. Charge the whole wait to the remaining prefix.
+            soft, hard = self.recovery_window
+            staged = len(self.keys)
+            if verified <= staged < total and self.last_verified_at > self.started_at:
+                elapsed = self.last_verified_at - self.started_at
+                remaining = elapsed * (total - staged) / staged
+                marginal = (hard - self.started_at) * (total - verified) / total
+                # Anchor at the original soft limit. Neither another poll
+                # nor another successful batch can reset this window.
+                until = soft + min(soft - self.started_at, _V5_PROGRESS_STALL_SECONDS)
+                if now < until and until + remaining <= self.started_at + marginal:
+                    return until
+
         if (
             self.economic_deadline is None
             or total < _V5_PROGRESS_MIN_KEYS
@@ -1785,6 +1804,7 @@ class EicTierManager(SecondaryTierManager):
         lane: _EicLane,
         pages: list[tuple[bytes, EicPageChunks]],
         deadline: float | None,
+        progress: _EicReadProgress | None = None,
     ) -> Iterable[tuple[list[OffloadKey], int]]:
         observe = self._read_receipts or (
             _PROMOTION_PROBE_CAPABLE and runtime_allows(ObsLevel.L2_STAGE)
@@ -1793,7 +1813,7 @@ class EicTierManager(SecondaryTierManager):
         # The outer read worker already owns this lane. Only fan out when
         # a second batch could use a spare lane before the deadline.
         if self._read_batch_executor is not None and len(pages) > self._batch_chunks:
-            yield from self._load_page_window(lane, pages, deadline, observed)
+            yield from self._load_page_window(lane, pages, deadline, observed, progress)
             return
         batches = iter(batched(pages, self._batch_chunks))
         current = next(batches, None)
@@ -1839,11 +1859,12 @@ class EicTierManager(SecondaryTierManager):
         pages: list[tuple[bytes, EicPageChunks]],
         deadline: float | None,
         observed_job: TransferJob | None,
+        progress: _EicReadProgress | None,
     ) -> Iterable[tuple[list[OffloadKey], int]]:
         executor = self._read_batch_executor
         assert executor is not None
         batches = iter(batched(pages, self._batch_chunks))
-        pending: dict[Future[tuple[list[OffloadKey], int]], _EicLane] = {}
+        pending: dict[Future[tuple[list[OffloadKey], int]], tuple[_EicLane, int]] = {}
         batch = next(batches, None)
 
         def schedule(lane: _EicLane) -> None:
@@ -1857,7 +1878,7 @@ class EicTierManager(SecondaryTierManager):
                     deadline,
                     observed_job=observed_job,
                 )
-            ] = lane
+            ] = lane, len(batch)
             batch = next(batches, None)
 
         try:
@@ -1868,7 +1889,7 @@ class EicTierManager(SecondaryTierManager):
                     except TimeoutError:
                         batch = None
                 if batch is not None:
-                    if all(lane is not primary_lane for lane in pending.values()):
+                    if all(lane is not primary_lane for lane, _ in pending.values()):
                         schedule(primary_lane)
                     while batch is not None and (lane := self._borrow_read_lane()):
                         try:
@@ -1878,20 +1899,28 @@ class EicTierManager(SecondaryTierManager):
                             raise
                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
-                    lane = pending.pop(future)
+                    lane, expected = pending.pop(future)
                     if lane is not primary_lane:
                         self._return_borrowed_read_lane(lane)
                     try:
                         result = future.result()
                     except Exception as exc:
                         logger.warning("EIC v5 read batch failed: %s", exc)
+                        if progress is not None:
+                            with progress.lock:
+                                progress.recovery_window = None
                         continue
+                    if progress is not None and len(result[0]) != expected:
+                        # Direct v5 has one canonical key per page. A miss
+                        # cannot be repaired by later, disjoint batches.
+                        with progress.lock:
+                            progress.recovery_window = None
                     yield result
         finally:
             # Promotion cancellation may already have retired the failed slots.
             # Keep the enclosing job alive until neither staging nor L2 is in use.
             wait(pending)
-            for lane in pending.values():
+            for lane, _ in pending.values():
                 if lane is not primary_lane:
                     self._return_borrowed_read_lane(lane)
 
@@ -1927,14 +1956,14 @@ class EicTierManager(SecondaryTierManager):
             if pages is not None:
                 if load:
                     for accepted, count in self._load_page_batches(
-                        job, lane, pages, deadline
+                        job, lane, pages, deadline, progress
                     ):
                         successful.extend(accepted)
                         bytes_transferred += count
                         if progress is not None and accepted:
                             with progress.lock:
                                 progress.keys.extend(accepted)
-                                if progress.economic_deadline is not None:
+                                if progress.started_at:
                                     progress.mark_verified(time.monotonic())
                 else:
                     for page_batch in batched(pages, self._batch_chunks):
@@ -2469,6 +2498,7 @@ class EicTierManager(SecondaryTierManager):
             load and self._read_recompute_tokens_per_second
         )
         transfer_bytes = self._job_transfer_bytes(job) if track_bytes else 0
+        progress = _EicReadProgress() if load and self._direct_pages else None
         if (
             load
             and self._read_recompute_tokens_per_second
@@ -2492,6 +2522,14 @@ class EicTierManager(SecondaryTierManager):
             now = time.monotonic()
             decision_deadline = now + patience
             deadline = now + budget
+            if (
+                progress is not None
+                and self._read_batch_executor is not None
+                and pages > self._batch_chunks
+                and budget > patience
+            ):
+                progress.started_at = now
+                progress.recovery_window = decision_deadline, deadline
         elif load:
             decision_deadline = deadline = self._fixed_read_deadline(job.req_context)
         else:
@@ -2514,12 +2552,13 @@ class EicTierManager(SecondaryTierManager):
             if self._edge_stats is not None:
                 self._edge_reserved_bytes += lease.nbytes
         executor = self._read_executor if load else self._write_executor
-        progress = None
-        if load and self._direct_pages:
-            progress = _EicReadProgress()
-            if deadline is not None and len(job.keys) >= _V5_PROGRESS_MIN_KEYS:
-                progress.started_at = time.monotonic()
-                progress.economic_deadline = deadline
+        if (
+            progress is not None
+            and deadline is not None
+            and len(job.keys) >= _V5_PROGRESS_MIN_KEYS
+        ):
+            progress.started_at = progress.started_at or time.monotonic()
+            progress.economic_deadline = deadline
         with self._read_admission_lock:
             self._pending_reads += int(load)
             if load and (span := job.req_context.stage_span) is not None:
