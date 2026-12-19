@@ -531,6 +531,20 @@ class KVConnectorBase_V1(ABC):
         """Limit local reuse when a P/D load can restore replayed KV groups."""
         return None
 
+    def get_num_new_matched_tokens_for_step(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        max_sync_compute_tokens: int | None,
+    ) -> tuple[int | None, bool]:
+        """Match a prefix when independent work is already scheduled.
+
+        The optional bound applies only to computing the uncached suffix
+        alongside the load. It must never truncate a cache hit. Connectors
+        without a choice of load mode retain their usual behavior.
+        """
+        return self.get_num_new_matched_tokens(request, num_computed_tokens)
+
     @abstractmethod
     def get_num_new_matched_tokens(
         self,

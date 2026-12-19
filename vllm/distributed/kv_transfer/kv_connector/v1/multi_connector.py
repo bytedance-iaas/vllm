@@ -590,11 +590,26 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
+        return self.get_num_new_matched_tokens_for_step(
+            request, num_computed_tokens, None
+        )
+
+    def get_num_new_matched_tokens_for_step(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        max_sync_compute_tokens: int | None,
+    ) -> tuple[int | None, bool]:
         to_return = (0, False)
         for i, c in enumerate(self._connectors):
-            toks, load_async = c.get_num_new_matched_tokens(
-                request, num_computed_tokens
-            )
+            if max_sync_compute_tokens is None:
+                toks, load_async = c.get_num_new_matched_tokens(
+                    request, num_computed_tokens
+                )
+            else:
+                toks, load_async = c.get_num_new_matched_tokens_for_step(
+                    request, num_computed_tokens, max_sync_compute_tokens
+                )
             # If there is a connector still looking up the matches,
             # we return None to indicate that we are not done yet.
             if toks is None:

@@ -1219,11 +1219,21 @@ class Scheduler(SchedulerInterface):
                         block_aligned_local = (
                             num_new_local_computed_tokens - partial_tail
                         )
-                        ext_tokens, load_kv_async = (
-                            self.connector.get_num_new_matched_tokens(
-                                request, block_aligned_local
+                        if self.eic_serial_load_when_full and num_scheduled_tokens:
+                            # Only defer a sync hit if independent work already
+                            # occupies the step and the suffix would be split.
+                            remaining = min(token_budget, input_budget - draft_slots)
+                            ext_tokens, load_kv_async = (
+                                self.connector.get_num_new_matched_tokens_for_step(
+                                    request, block_aligned_local, max(0, remaining)
+                                )
                             )
-                        )
+                        else:
+                            ext_tokens, load_kv_async = (
+                                self.connector.get_num_new_matched_tokens(
+                                    request, block_aligned_local
+                                )
+                            )
                         if request.skip_reading_prefix_cache:
                             ext_tokens, load_kv_async = 0, False
 
