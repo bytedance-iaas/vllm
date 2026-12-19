@@ -529,6 +529,31 @@ def test_prepare_load_preserves_key_order():
     manager.complete_load([key_a, key_b, key_c], _EMPTY_REQ_CTX)  # order irrelevant
 
 
+def test_lru_bulk_release_preserves_pin_counts_and_tail_order():
+    manager = make_cpu_manager(num_chunks=128, cache_policy="lru")
+    keys = to_keys(list(range(128)))
+    ctx = make_req_context("prefix")
+    for i, key in enumerate(keys):
+        ctx.set_offload_key_position(key, 128 * (i + 1))
+    assert manager.prepare_store(keys, ctx) is not None
+    manager.complete_store(keys[::-1], ctx)
+    manager.prepare_load(keys, ctx)
+    manager.prepare_load(keys[1::2], ctx)
+    manager.on_request_finished(ctx)
+    manager.complete_load(keys, ctx)
+
+    # Half the rows are still pinned by the second load.
+    extra = to_keys(list(range(128, 193)))
+    assert manager.prepare_store(extra, make_req_context("blocked")) is None
+    stored = manager.prepare_store(extra[:-1], make_req_context("first"))
+    assert stored is not None
+    assert stored.evicted_keys == keys[::2][::-1]
+    manager.complete_load(keys[1::2], ctx)
+    stored = manager.prepare_store(extra[-1:], make_req_context("second"))
+    assert stored is not None
+    assert stored.evicted_keys == keys[-1:]
+
+
 def test_lru_batch_eviction_failure_is_atomic():
     manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
     policy = manager._policy

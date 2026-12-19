@@ -1255,7 +1255,9 @@ class OffloadingConnectorScheduler:
         self._req_status[request.request_id] = req_status
         return req_status
 
-    def has_ready_serial_eic_load(self, request: Request, tier: "EicTierManager") -> bool:
+    def has_ready_serial_eic_load(
+        self, request: Request, tier: "EicTierManager"
+    ) -> bool:
         if (
             self._chunks_being_loaded is None
             or self._chunks_being_loaded
@@ -1271,7 +1273,9 @@ class OffloadingConnectorScheduler:
         # They still validate all interior keys and retain transfer ownership.
         self._acquire_step()
         primary = cast("TieringOffloadingManager", self.manager).primary_tier
-        return all(primary.lookup(key, context) is LookupResult.HIT for key in endpoints)
+        return all(
+            primary.lookup(key, context) is LookupResult.HIT for key in endpoints
+        )
 
     def get_num_new_matched_tokens(
         self,
@@ -1368,8 +1372,11 @@ class OffloadingConnectorScheduler:
             logger.info(
                 "KV sync-load budget request=%s at_ns=%d hit_tokens=%d "
                 "charged_bytes_per_token=%d charged_bytes=%d remaining_bytes=%d",
-                req_id, time.monotonic_ns(), num_hit_tokens,
-                self.config.kv_bytes_per_token, num_bytes,
+                req_id,
+                time.monotonic_ns(),
+                num_hit_tokens,
+                self.config.kv_bytes_per_token,
+                num_bytes,
                 budget - self._current_batch_sync_load_bytes,
             )
         if self._current_batch_sync_load_bytes + num_bytes > budget:
@@ -1400,14 +1407,31 @@ class OffloadingConnectorScheduler:
         events: list[tuple[int, int, CacheHitSource]] = [
             (end, 0, CacheHitSource.EXTERNAL_UNSPECIFIED)
         ]
+        # Attention typically supplies a long ordered run of adjacent chunks.
+        # Coalesce only touching ranges from the same tier. This preserves
+        # coverage even if a later group overlaps or starts earlier.
+        get_source = self.manager.get_load_source
+        context = req_status.req_context
+        previous: CacheHitSource | None = None
+        right = start
         for lo, hi, key in req_status.load_key_ranges:
-            lo, hi = max(start, lo), min(end, hi)
+            if lo < start:
+                lo = start
+            if hi > end:
+                hi = end
             if lo >= hi:
                 continue
-            source = CacheHitSource(
-                self.manager.get_load_source(key, req_status.req_context)
-            )
-            events.extend(((lo, 1, source), (hi, -1, source)))
+            raw = get_source(key, context)
+            if previous is not None and lo == right and raw == previous:
+                right = hi
+                continue
+            if previous is not None:
+                events.append((right, -1, previous))
+            previous = CacheHitSource(raw)
+            events.append((lo, 1, previous))
+            right = hi
+        if previous is not None:
+            events.append((right, -1, previous))
 
         # Sweep endpoints instead of rescanning every range for each interval.
         active: Counter[CacheHitSource] = Counter()
@@ -1577,9 +1601,14 @@ class OffloadingConnectorScheduler:
                 "KV scheduled load request=%s job=%d at_ns=%d sync=%s "
                 "charged_bytes_per_token=%d host_chunks=%d "
                 "gpu_blocks_by_group=%s block_start_by_group=%s",
-                request.request_id, load_job_id, time.monotonic_ns(), sync_load,
-                self.config.kv_bytes_per_token, len(keys_to_load),
-                group_sizes, block_indices,
+                request.request_id,
+                load_job_id,
+                time.monotonic_ns(),
+                sync_load,
+                self.config.kv_bytes_per_token,
+                len(keys_to_load),
+                group_sizes,
+                block_indices,
             )
         if (span := req_status.req_context.stage_span) is not None:
             span.mark_first(RequestStage.HOST_TO_DEVICE_SCHEDULED)
@@ -1609,9 +1638,10 @@ class OffloadingConnectorScheduler:
         for req_id, block_id_groups, is_full_table in yield_req_data(scheduler_output):
             req_status = self._req_status[req_id]
             req_status.update_offload_keys()
-            if _EDGE_COUNTERS and (
-                span := req_status.req_context.eic_recompute_span
-            ) is not None:
+            if (
+                _EDGE_COUNTERS
+                and (span := req_status.req_context.eic_recompute_span) is not None
+            ):
                 start = req_status.req.num_computed_tokens
                 end = start + scheduler_output.num_scheduled_tokens.get(req_id, 0)
                 tokens = min(span[1], end) - max(span[0], start)

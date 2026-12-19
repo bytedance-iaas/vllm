@@ -785,6 +785,18 @@ def test_external_cache_hit_sources_reconcile_different_group_chunk_sizes(
     ("ranges", "expected"),
     [
         pytest.param(
+            [
+                (3, 6, "host"),
+                (6, 8, "host"),
+                (8, 10, "host"),
+                (10, 13, "disk"),
+                (13, 16, "disk"),
+                (5, 7, "p2p"),
+            ],
+            {CacheHitSource.HOST: 4, CacheHitSource.P2P: 2, CacheHitSource.DISK: 6},
+            id="touching-ranges-with-later-overlap",
+        ),
+        pytest.param(
             [(8, 12, "host"), (0, 8, "host"), (4, 10, "host")],
             {CacheHitSource.HOST: 8, CacheHitSource.EXTERNAL_UNSPECIFIED: 4},
             id="overlapping-same-source-and-adjacent-endpoints",

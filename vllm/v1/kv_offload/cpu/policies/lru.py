@@ -228,6 +228,13 @@ class LRUCachePolicy(CachePolicy):
         self._maybe_compact_heap()
 
     @override
+    def mark_evictable_many(self, keys: Sequence[OffloadKey]) -> None:
+        # The transfer pins all these chunks until completion. Preserve their
+        # request ranks and update the eviction index once for the batch.
+        self._evictable.update(keys)
+        self._update_heap(keys)
+
+    @override
     def mark_non_evictable(self, key: OffloadKey) -> None:
         # key must have been evictable before it was pinned.
         self._evictable.remove(key)

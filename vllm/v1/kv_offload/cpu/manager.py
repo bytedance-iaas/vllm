@@ -248,14 +248,17 @@ class CPUOffloadingManager(OffloadingManager):
     def complete_load(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> None:
+        released: list[OffloadKey] = []
         for key in keys:
             chunk = self._policy.get(key)
             assert chunk is not None, f"Chunk {key!r} not found"
             assert chunk.ref_cnt > 0, f"Chunk {key!r} ref_cnt is already 0"
             chunk.ref_cnt -= 1
             if chunk.ref_cnt == 0:
-                self._num_evictable_cache_chunks += 1  # ref_cnt 1 -> 0
-                self._policy.mark_evictable(key)
+                released.append(key)
+        if released:
+            self._num_evictable_cache_chunks += len(released)
+            self._policy.mark_evictable_many(released)
 
     @override
     def prepare_store(
@@ -387,9 +390,10 @@ class CPUOffloadingManager(OffloadingManager):
                 if chunk is not None and not chunk.is_ready:
                     chunk.ref_cnt = 0
                     self._num_write_pending_chunks -= 1
-                    self._num_evictable_cache_chunks += 1
-                    self._policy.mark_evictable(key)
                     stored_keys.append(key)
+            if stored_keys:
+                self._num_evictable_cache_chunks += len(stored_keys)
+                self._policy.mark_evictable_many(stored_keys)
         else:
             for key in keys:
                 chunk = self._policy.get(key)
