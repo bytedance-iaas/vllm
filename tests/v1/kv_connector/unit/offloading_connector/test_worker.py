@@ -151,10 +151,6 @@ def _load_metadata(job_id: int, sync: bool = False) -> OffloadingConnectorMetada
     )
 
 
-def _empty_metadata() -> OffloadingConnectorMetadata:
-    return OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
-
-
 def _offloading_config(rank: int = 0) -> OffloadingConfig:
     return OffloadingConfig(
         groups=(),
@@ -200,7 +196,7 @@ def test_prepare_store_kv_non_writer_marks_completed_without_submit():
     )
 
     worker.prepare_store_kv(_store_metadata(7))
-    worker.start_kv_transfers(_empty_metadata())
+    worker.submit_deferred_stores()
 
     assert worker._unsubmitted_store_jobs == []
     assert worker.worker is not None
@@ -221,7 +217,7 @@ def test_prepare_store_kv_writer_submits_store(rank, canonical_layout):
 
     worker.prepare_store_kv(_store_metadata(8))
     assert worker.build_connector_worker_meta() is None
-    worker.start_kv_transfers(_empty_metadata())
+    worker.submit_deferred_stores()
 
     assert worker.worker is not None
     worker.worker.submit_store.assert_called_once()
@@ -238,7 +234,7 @@ def test_prepare_store_kv_non_replicated_rank_gt_zero_queues_store():
     assert worker.build_connector_worker_meta() is None
     assert len(worker._unsubmitted_store_jobs) == 1
 
-    worker.start_kv_transfers(_empty_metadata())
+    worker.submit_deferred_stores()
 
     assert worker.worker is not None
     worker.worker.submit_store.assert_called_once()
@@ -265,14 +261,14 @@ def test_handle_preemptions_non_writer_acks_flushed_store():
     assert meta.completed_jobs == {10: 1}
 
 
-def test_start_kv_transfers_non_writer_still_submits_load():
+def test_submit_loads_non_writer_still_submits_load():
     worker, _ = _make_worker(
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
         replicated_layout=True,
         rank=1,
     )
 
-    worker.start_kv_transfers(_load_metadata(10))
+    worker.submit_loads(_load_metadata(10))
 
     assert worker.worker is not None
     worker.worker.submit_load.assert_called_once()
@@ -287,7 +283,7 @@ def test_load_completion(sync: bool):
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
     )
 
-    worker.start_kv_transfers(_load_metadata(11, sync=sync))
+    worker.submit_loads(_load_metadata(11, sync=sync))
 
     assert worker.worker is not None
     worker.worker.submit_load.assert_called_once()
@@ -556,7 +552,34 @@ def test_register_kv_caches(backend):
             assert actual.mapping is not None
 
 
-def test_register_packed_kv_caches_skips_scratch_group():
+def test_register_packed_kv_caches_skips_scratch_group(tmp_path, dist_init):
+    from transformers import OPTConfig
+
+    from tests.v1.kv_connector.unit.utils import create_vllm_config
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        OffloadingConnectorWorker,
+    )
+    from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+
+    class InspectableSpec(CPUOffloadingSpec):
+        def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
+            self.registered = kv_caches
+            return super().create_worker(kv_caches)
+
+    OPTConfig(
+        num_hidden_layers=2, hidden_size=256, num_attention_heads=4
+    ).save_pretrained(tmp_path)
+    config = create_vllm_config(
+        model=str(tmp_path),
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
+    )
+
     attn_spec = FullAttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=NUM_KV_HEADS,
@@ -588,10 +611,15 @@ def test_register_packed_kv_caches_skips_scratch_group():
     kv_caches = _allocate_kv_caches(
         kv_cache_config, [], device=torch.device(f"{DEVICE_TYPE}:0")
     )
-    worker, spec = _make_worker(kv_cache_config)
-    worker.register_kv_caches(kv_caches)
-
-    canonical = spec.get_worker.call_args[0][0]
+    # Packed caches use the offloading groups, which may coalesce multiple
+    # physical groups. Exercise config translation as well as registration.
+    spec = InspectableSpec(build_offloading_config(config, kv_cache_config))
+    worker = OffloadingConnectorWorker(spec, config, kv_cache_config)
+    try:
+        worker.register_kv_caches(kv_caches)
+        canonical = spec.registered
+    finally:
+        worker.shutdown()
     assert len(canonical.tensors) == 1
     assert canonical.tensors[0].tensor.shape == (NUM_BLOCKS, 2 * page)
     assert canonical.group_data_refs == [[CanonicalKVCacheRef(0, 2 * page)]]

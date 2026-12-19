@@ -35,7 +35,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
 )
-
 from vllm.v1.observability.level import ENGINE_LEVEL, ObsLevel, runtime_allows
 
 logger = init_logger(__name__)
@@ -241,22 +240,21 @@ class OffloadingConnectorWorker:
                     )
 
         # Submit deferred stores from previous step (and jobs_to_flush above).
+        self.submit_deferred_stores()
+
+        if kv_connector_metadata.jobs_to_flush:
+            self.worker.wait(kv_connector_metadata.jobs_to_flush)
+
+    def submit_deferred_stores(self) -> None:
+        assert self.worker is not None
         for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
             assert isinstance(src_spec, GPULoadStoreSpec)
             success = self.worker.submit_store(job_id, src_spec, dst_spec)
             assert success
         self._unsubmitted_store_jobs.clear()
 
-        if kv_connector_metadata.jobs_to_flush:
-            self.worker.wait(kv_connector_metadata.jobs_to_flush)
-
-    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
+    def submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
         assert self.worker is not None
-        for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
-            success = self.worker.submit_store(job_id, src_spec, dst_spec)
-            assert success
-        self._unsubmitted_store_jobs.clear()
-
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
@@ -316,10 +314,7 @@ class OffloadingConnectorWorker:
             job_id = transfer_result.job_id
             assert transfer_result.success
             is_load = job_id in self._load_jobs
-            if (
-                _LOAD_STAGE_CAPABLE and is_load
-                and runtime_allows(ObsLevel.L2_STAGE)
-            ):
+            if _LOAD_STAGE_CAPABLE and is_load and runtime_allows(ObsLevel.L2_STAGE):
                 logger.info(
                     "KV H2D observed complete job=%d rank=%d at_ns=%d sync=%s "
                     "bytes=%s gpu_elapsed_s=%s",

@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Exercise both phases of offloading with real host and device buffers."""
+
+import pytest
+import torch
+from transformers import OPTConfig
+
+from tests.v1.kv_connector.unit.utils import create_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingConnectorMetadata,
+    TransferJob,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
+from vllm.forward_context import ForwardContext
+from vllm.platforms import current_platform
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    KVCacheTensor,
+)
+from vllm.v1.kv_offload.base import GPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_load_before_forward_and_no_resubmit(tmp_path, dist_init, sync: bool):
+    # Avoid downloading model weights or tokenizer files.
+    OPTConfig(
+        num_hidden_layers=1, hidden_size=64, num_attention_heads=1
+    ).save_pretrained(tmp_path)
+    config = create_vllm_config(
+        model=str(tmp_path),
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
+    )
+    layer = "model.layers.0.self_attn"
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
+    page = spec.page_size_bytes
+    cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_groups=[KVCacheGroupSpec([layer], spec)],
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=4 * page, layers=[layer], block_stride=page, layer_stride=4 * page
+            )
+        ],
+    )
+    connector = OffloadingConnector(config, KVConnectorRole.WORKER, cache_config)
+    ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    cache = torch.zeros(
+        (4, page), dtype=torch.int8, device=current_platform.device_type
+    )
+    cache[1].fill_(37)
+    try:
+        connector.register_kv_caches({layer: cache})
+        cpu = CPULoadStoreSpec([0])
+        src = GPULoadStoreSpec([1], [1], [0])
+        dst = GPULoadStoreSpec([2], [1], [0])
+        store = OffloadingConnectorMetadata(
+            load_jobs={}, store_jobs={1: TransferJob("save", src, cpu)}
+        )
+        connector.handle_preemptions(store)
+        connector.bind_connector_metadata(store)
+        connector.start_load_kv(ctx)
+        connector.wait_for_save()
+        connector.clear_connector_metadata()
+
+        load = OffloadingConnectorMetadata(
+            load_jobs={2: TransferJob("load", cpu, dst, sync=sync)},
+            store_jobs={},
+            jobs_to_flush={1},
+        )
+        connector.handle_preemptions(load)
+        connector.bind_connector_metadata(load)
+        assert connector.connector_worker is not None
+        worker = connector.connector_worker.worker
+        assert worker is not None
+        if not sync:
+            # Wait only for work already enqueued before forward.
+            worker.wait({2})
+        assert torch.equal(cache[2], cache[1])
+        assert connector.get_finished(set()) == (set(), set() if sync else {"load"})
+
+        # A second submission in start_load_kv would overwrite the new contents.
+        cache[2].fill_(19)
+        connector.start_load_kv(ctx)
+        worker.wait({2})
+        assert connector.get_finished(set()) == (set(), set())
+        assert torch.all(cache[2] == 19)
+        result = connector.build_connector_worker_meta()
+        assert result is not None
+        assert result.completed_jobs == {1: 1, 2: 1}
+        connector.clear_connector_metadata()
+    finally:
+        connector.shutdown()
