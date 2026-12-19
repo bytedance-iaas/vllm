@@ -27,6 +27,7 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.cpu.host_register import host_register, host_unregister
+from vllm.v1.kv_offload.cpu.mixed_page_staging import MixedPageStager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.swap_blocks_triton import (
     THRESHOLD_BYTES,
@@ -323,6 +324,8 @@ class SingleDirectionOffloadingHandler:
         host_memory_is_pinned: bool = True,
         skip_store_copies: bool = False,
         mixed_page_plan: tuple[tuple[int, int, int, int], ...] = (),
+        *,
+        stage_mixed_loads: bool = True,
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -341,6 +344,7 @@ class SingleDirectionOffloadingHandler:
                 kernels may dereference them directly.
             skip_store_copies: record the completion event without copying when
                 another rank owns the shared packed Host L2 slot.
+            stage_mixed_loads: stage large async mixed-page loads on SM120.
             mixed_page_plan: gather and scatter independent device rows for
                 one complete logical host page. Empty for equal-sized pages.
 
@@ -371,7 +375,11 @@ class SingleDirectionOffloadingHandler:
                     or len(gpu_tensors) != 1
                     or sum(p[3] for p in mixed_page_plan) != cpu_page_size
                     or any(
-                        p[1] + p[3] > gpu_page_size or p[2] + p[3] > cpu_page_size
+                        p[0] not in (0, 1, 2)
+                        or min(p[1], p[2]) < 0
+                        or p[3] <= 0
+                        or p[1] + p[3] > gpu_page_size
+                        or p[2] + p[3] > cpu_page_size
                         for p in mixed_page_plan
                     )
                 ):
@@ -410,6 +418,24 @@ class SingleDirectionOffloadingHandler:
             host_memory_is_pinned,
             mixed_page_plan=mixed_page_plan,
         )
+
+        self._stager: MixedPageStager | None = None
+        if (
+            mixed_page_plan
+            and not gpu_to_cpu
+            and stage_mixed_loads
+            and self._swap_blocks_batch is not ops.swap_blocks_batch
+            and current_platform.is_device_capability(120)
+        ):
+            host = cpu_tensors[0]
+            # The only gap allowed between host rows is page alignment,
+            # never a different worker's slot or a different tensor.
+            payload = host.size(1)
+            if host.stride(1) == 1 and host.stride(0) in (
+                payload,
+                cdiv(payload, 4096) * 4096,
+            ):
+                self._stager = MixedPageStager(host, mixed_page_plan)
 
         # GPU blocks may be smaller
         # cpu_page_size = gpu_page_size * blocks_per_chunk.
@@ -824,7 +850,9 @@ class SingleDirectionOffloadingHandler:
         with current_platform.stream(stream):
             if start_event is not None:
                 start_event.record(stream)
-            if op_idx > 0:
+            if op_idx > 0 and not (
+                self._stager is not None and self._stager.try_load(src_blocks, dst)
+            ):
                 self._swap_blocks_batch(
                     src,
                     dst,
@@ -910,6 +938,7 @@ class SingleDirectionOffloadingHandler:
         if self._timed_event_pool is not None:
             self._timed_event_pool.clear()
         self._buffer_pool.clear()
+        self._stager = None
         self.src_tensors.clear()
         self.dst_tensors.clear()
         if sync_error is not None:
@@ -1004,7 +1033,9 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._store_handler = make_handler(gpu_to_cpu=True)
         self._load_handler = make_handler(gpu_to_cpu=False)
         # Own stream, so expedited loads do not queue behind regular loads.
-        self._expedited_load_handler = make_handler(gpu_to_cpu=False)
+        self._expedited_load_handler = make_handler(
+            gpu_to_cpu=False, stage_mixed_loads=False
+        )
 
     def submit_store(
         self, job_id: int, src_spec: GPULoadStoreSpec, dst_spec: LoadStoreSpec

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from contextlib import ExitStack
 
+import pytest
 import torch
 
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef, GPULoadStoreSpec
@@ -42,9 +43,9 @@ def test_mixed_indexer_round_trip():
     assert torch.equal(gpu.cpu(), expected)
 
 
-def test_mixed_indexer_large_load():
-    """Check a 90K hit including strided host slots and reused descriptors."""
-    pages = 703
+@pytest.mark.parametrize("pages, spacing", [(703, 1), (1051, 1), (257, 2)])
+def test_mixed_indexer_large_load(pages, spacing):
+    """Cover one tile, a tile boundary with a hole, and fragmented loads."""
     stride = 107712
     # Seven fragments of the 128-token row, then two independent 64-token rows.
     plan = []
@@ -53,12 +54,16 @@ def test_mixed_indexer_large_load():
         plan.append((0, offset, offset, size))
         offset += size
     plan.extend(((1, 0, offset, 4352), (2, 0, offset + 4352, 4352)))
-    host = torch.empty((pages, 114688), dtype=torch.int8, pin_memory=True)
+    ids = [i * spacing + (i >= 500 and pages > 1024) for i in range(pages)]
+    # Include a nonzero storage offset and omit the final row's padding.
+    nbytes = ids[-1] * 114688 + 113920
+    storage = torch.empty(nbytes + 16, dtype=torch.int8, pin_memory=True)
+    host = storage[16:].as_strided((ids[-1] + 1, 113920), (114688, 1))
     gpu = torch.full((3 * pages + 1, stride), -1, device="cuda", dtype=torch.int8)
     torch.cuda.current_stream().synchronize()  # loads use their own stream
     # No writer may touch the sentinel row, unrelated layers or host padding.
     expected = torch.full_like(gpu, -1, device="cpu")
-    chunks = CPULoadStoreSpec(list(reversed(range(pages))))
+    chunks = CPULoadStoreSpec(ids[::-1])
     target = GPULoadStoreSpec(list(range(1, pages + 1)), [pages], [0])
     target.indexer_ids = list(reversed(range(pages + 1, 3 * pages + 1)))
     handler = SingleDirectionOffloadingHandler(
@@ -72,11 +77,15 @@ def test_mixed_indexer_large_load():
     try:
         for job in range(2):
             host.random_(-127, 127)
-            assert handler.transfer_async(job, chunks, target)
-            handler.wait({job})
-            (result,) = handler.get_finished()
-            assert result.success and result.transfer_size == pages * 113920
-            src = host.flip(0)
+            # Two consecutive jobs share scratch space but have different
+            # sources. Only the last job's values should be visible.
+            assert handler.transfer_async(job * 2, CPULoadStoreSpec(ids), target)
+            assert handler.transfer_async(job * 2 + 1, chunks, target)
+            handler.wait({job * 2 + 1})
+            results = handler.get_finished()
+            assert [r.job_id for r in results] == [job * 2, job * 2 + 1]
+            assert all(r.success and r.transfer_size == pages * 113920 for r in results)
+            src = host[ids[::-1]]
             expected[1 : pages + 1, :offset] = src[:, :offset]
             expected[pages + 1 :, :4352] = (
                 src[:, offset:113920].reshape(-1, 4352).flip(0)
