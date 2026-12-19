@@ -868,7 +868,7 @@ class SingleDirectionOffloadingHandler:
             if op_idx > 0 and not (
                 self._stager is not None
                 and gpu_spec.has_concurrent_compute
-                and self._stager.try_load(src_blocks, dst)
+                and self._stager.try_load(src_blocks, dst, job_id)
             ):
                 self._swap_blocks_batch(
                     src,
@@ -955,11 +955,17 @@ class SingleDirectionOffloadingHandler:
         if self._timed_event_pool is not None:
             self._timed_event_pool.clear()
         self._buffer_pool.clear()
-        self._stager = None
-        self.src_tensors.clear()
-        self.dst_tensors.clear()
-        if sync_error is not None:
-            raise sync_error
+        try:
+            if sync_error is not None:
+                # Preserve the original device error. Releasing IPC memory
+                # is unsafe when an outstanding transfer did not drain.
+                raise sync_error
+            if self._stager is not None and self._stager.peer is not None:
+                self._stager.peer.close()
+        finally:
+            self._stager = None
+            self.src_tensors.clear()
+            self.dst_tensors.clear()
 
 
 class CPUOffloadingWorker(OffloadingWorker):
@@ -979,6 +985,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         canonical_layout: bool = False,
         skip_store_copies: bool = False,
         mixed_page_plan: tuple[tuple[int, int, int, int], ...] = (),
+        pcp_peer_staging: bool = False,
     ):
         assert not canonical_layout or mmap_region is not None
         # The caller owns mmap_region until this constructor returns. After a
@@ -1053,6 +1060,17 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._expedited_load_handler = make_handler(
             gpu_to_cpu=False, stage_mixed_loads=False
         )
+
+        if pcp_peer_staging:
+            from .peer_staging import PeerPageExchange
+
+            stager = self._load_handler._stager
+            peer = PeerPageExchange.connect(stager, mmap_region, host_memory_is_pinned)
+            if peer is None:
+                logger.warning("PCP peer staging unavailable, using local transfers")
+            else:
+                assert stager is not None
+                stager.peer = peer
 
     def submit_store(
         self, job_id: int, src_spec: GPULoadStoreSpec, dst_spec: LoadStoreSpec

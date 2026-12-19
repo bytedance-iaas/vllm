@@ -117,3 +117,32 @@ def test_mixed_indexer_large_load(pages, spacing):
     finally:
         handler.shutdown()
         required.shutdown()
+
+
+def test_peer_staging_requires_disjoint_and_symmetric_switch_groups():
+    """An asymmetric map can leave a gap or overwrite another sender's rows."""
+    from vllm.v1.kv_offload.cpu.peer_staging import _partitioned
+
+    # Peer membership need not follow visible CUDA ordinals.
+    assert _partitioned([(0, 2), (1, 3), (0, 2), (1, 3)])
+    assert not _partitioned([(0,), (1,)])
+    assert not _partitioned([(0, 2), (1, 3), (2, 3), (1, 3)])
+    assert not _partitioned([(0, 1), (0, 1), (2,)])
+    assert not _partitioned([(0, 0), (1, 1)])
+    assert not _partitioned([(0, 1), (1, 0)])
+
+
+@pytest.mark.parametrize("pages", [1, 2, 3, 4, 5, 63, 1023, 1024])
+def test_peer_staging_writes_the_exact_tail_once(pages):
+    """A tail may leave several peers idle, even in a multi-tile job."""
+    from vllm.v1.kv_offload.cpu.peer_staging import stripe_rows
+
+    begin = 1024
+    for width in (2, 4, 8):
+        owners = [
+            list(range(*stripe_rows(begin, pages, i, width))) for i in range(width)
+        ]
+        assert [row for rows in owners for row in rows] == list(
+            range(begin, begin + pages)
+        )
+        assert max(map(len, owners)) - min(map(len, owners)) <= 1

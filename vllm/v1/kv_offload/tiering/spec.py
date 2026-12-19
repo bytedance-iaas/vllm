@@ -15,6 +15,8 @@ Configuration via kv_connector_extra_config:
   - cache_policy_module_path: (optional) Python import path to load
     eviction_policy from when it names an out-of-tree CachePolicy not
     registered via CachePolicyFactory
+  - pcp_peer_staging: (optional) Split asynchronous loads of replicated
+    mixed pages across PCIe switch peers. Requires a single-copy host region.
   - secondary_tiers: (optional) List of secondary tier configurations
     Each secondary tier config is a dict with:
       - type: (required) Type of secondary tier (e.g., "example", "fs",
@@ -576,6 +578,11 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 num_cpu_chunks=self.num_chunks,
                 mmap_region=worker_mmap,
                 mixed_page_plan=self.config.mixed_page_plan,
+                pcp_peer_staging=(
+                    self.extra_config.get("pcp_peer_staging") is True
+                    and self.config.packed_pcp_single_copy_host
+                    and bool(self.config.mixed_page_plan)
+                ),
                 canonical_layout=self.config.canonical_layout,
                 skip_store_copies=(
                     self.config.packed_pcp_single_copy_host
