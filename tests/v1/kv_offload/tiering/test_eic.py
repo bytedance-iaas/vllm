@@ -884,6 +884,26 @@ def test_large_read_requires_contiguous_recent_and_economical_progress(
     assert result == (pytest.approx(expected) if expected is not None else None)
 
 
+def test_large_read_waits_for_gap_only_when_later_pages_are_staged():
+    progress = _EicReadProgress(started_at=10.0, economic_deadline=16.0)
+    # Seven of eight parts are resident. The sixth part is still missing.
+    keys = [make_offload_key(i.to_bytes(4, "little"), 4) for i in range(4096)]
+    progress.keys.extend(keys[:2560])
+    progress.mark_verified(10.60)
+    progress.keys.extend(keys[3072:])
+    progress.mark_verified(10.70)
+    # At the measured rate the remaining eighth needs another 100 ms.
+    for now in (11.02, 11.08):
+        assert progress.retry_at(now, 4096, 2560) == pytest.approx(11.10)
+    assert progress.retry_at(11.11, 4096, 2560) is None
+    # Same last progress, but no already staged work beyond the prefix.
+    assert progress.retry_at(11.02, 4096, 3584) is None
+    assert progress.retry_at(11.02, 4096, 2048) is None
+    assert progress.retry_at(11.02, 4096, 0) is None
+    progress.economic_deadline = 11.20
+    assert progress.retry_at(11.02, 4096, 2560) is None
+
+
 def test_large_read_can_cover_a_repeated_gap_at_the_tail():
     progress = _EicReadProgress(started_at=10.0, economic_deadline=15.0)
     # The first batch only establishes the clock. A successful subsequent

@@ -151,15 +151,22 @@ class _EicReadProgress:
         if now + remaining_seconds >= self.economic_deadline:
             return None
         stall = _V5_PROGRESS_STALL_SECONDS
-        if 2 * verified > total and self.recovered_gap > stall:
-            # A lagging lane can leave a hole before already resident pages.
-            # After a contiguous majority, allow a previously recovered gap,
-            # bounded by the unread suffix's share of the original budget
-            # and at most one additional stall interval. Polls cannot renew it.
+        if 2 * verified > total:
+            allowance = self.recovered_gap
+            staged = len(self.keys)
+            if verified < staged < total:
+                # Parallel lanes have already verified pages behind a gap.
+                # Allow one remaining service time at the observed rate,
+                # anchored at the last successful batch, never at poll time.
+                elapsed = self.last_verified_at - self.started_at
+                service = elapsed * (total - staged) / staged
+                allowance = max(allowance, stall + service)
+            # Never expose pages beyond the contiguous prefix. Bound the
+            # wait by its remaining value and one extra stall interval.
             marginal = (
                 (self.economic_deadline - self.started_at) * (total - verified) / total
             )
-            stall = max(stall, min(self.recovered_gap, marginal, 2 * stall))
+            stall = max(stall, min(allowance, marginal, 2 * stall))
         until = min(self.economic_deadline, self.last_verified_at + stall)
         return until if now < until else None
 
