@@ -96,14 +96,11 @@ class MixedPageStager:
         breaks[tile - 1 :: tile] = True
         boundaries = np.flatnonzero(breaks) + 1
         eligible = large and len(boundaries) <= 2 * (n // tile + 1) + 8
-        if peer is not None:
-            # Unanimous before any peer write. A disagreement returns to
-            # the per-rank descriptor kernel and never allocates a second tile.
-            if not peer.agree(job_id, chunks, eligible):
-                return False
-        elif not eligible:
+        if not eligible:
+            if peer is not None:
+                peer.agree(job_id, chunks, False)
             return False
-        elif self.buffer is None:
+        if peer is None and self.buffer is None:
             try:
                 self.buffer = torch.empty(
                     tile * self.stride, device="cuda", dtype=torch.int8
@@ -126,6 +123,11 @@ class MixedPageStager:
         targets = compact.to("cuda", non_blocking=True)
         if peer is not None:
             stream = torch.cuda.current_stream()
+            peer.stage_local(self.host, chunks, boundaries, 0, min(n, tile), stream)
+            if not peer.agree(job_id, chunks, True):
+                # The local stripe is discarded. No scatter or peer copy
+                # has touched a destination, so the direct path is safe.
+                return False
             for begin in range(0, n, tile):
                 count = min(tile, n - begin)
                 peer.copy_tile(self.host, chunks, boundaries, begin, count, stream)

@@ -146,3 +146,27 @@ def test_peer_staging_writes_the_exact_tail_once(pages):
             range(begin, begin + pages)
         )
         assert max(map(len, owners)) - min(map(len, owners)) <= 1
+
+
+def test_peer_tile_event_phase_wrap_and_next_publication(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.v1.kv_offload.cpu import peer_staging as peer
+
+    ring = peer.ShmRingBuffer(2, peer._TileFence._LINE, 3)
+    fence = peer._TileFence(ring, 0, (1, 2))
+    buf = ring.shared_memory.buf
+    assert buf is not None
+    # A faster peer can post one, but never two, additional events
+    # before the last reader finishes the current phase.
+    ticks = iter(range(0, 9000, 11))
+    monkeypatch.setattr(peer, "time", SimpleNamespace(monotonic=ticks.__next__))
+    for i in range(1, 780):
+        next_phase = (i + 1) & 255
+        buf[64] = i & 255
+        buf[128] = next_phase
+        fence.publish()
+        assert buf[0] == (i & 255)
+    # The phase from a missing peer must not release any new work.
+    with pytest.raises(TimeoutError, match="publication stalled"):
+        fence.publish()
