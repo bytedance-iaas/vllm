@@ -53,7 +53,12 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from .async_worker import start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
-from .policy import EPLB_POLICIES, AbstractEplbPolicy, DefaultEplbPolicy
+from .policy import (
+    EPLB_POLICIES,
+    AbstractEplbPolicy,
+    CovarianceEplbPolicy,
+    DefaultEplbPolicy,
+)
 from .rebalance_execute import (
     AsyncEplbLayerResult,
     move_from_buffer,
@@ -247,7 +252,8 @@ class EplbState:
         Current step in the sliding window.
 
         Different from `expert_rearrangement_step`, 
-        each EP rank may have its own `expert_load_window_step`.
+        each EP rank may have its own `expert_load_window_step` unless
+        the policy needs time-aligned observations.
         """
         self.expert_load_window_size: int = 0
         """
@@ -650,7 +656,9 @@ class EplbState:
                     )
 
         # Update the expert load sliding window
-        if not is_dummy:
+        # Keep zero rows for dummy passes so that the same slot always
+        # corresponds to the same step on all ranks for covariance planning.
+        if not is_dummy or self.policy is CovarianceEplbPolicy:
             should_record = self._should_record_current_step(log_stats=log_stats)
             for eplb_model_state in self.model_states.values():
                 if should_record:
@@ -852,6 +860,16 @@ class EplbState:
             num_nodes = get_node_count()
             num_gpus = ep_group.size()
 
+        plan_window = (
+            self.policy is CovarianceEplbPolicy
+            and not is_profile
+            and not use_last_expert_load
+            and rank_mapping is None
+            and not self.parallel_config.enable_elastic_ep
+            and num_nodes == 1
+            and num_gpus > 1
+        )
+
         if num_gpus % num_nodes != 0:
             num_nodes = 1
             logger.warning_once(
@@ -873,14 +891,27 @@ class EplbState:
                     physical_to_logical_cpu = (
                         eplb_model_state.physical_to_logical_map.cpu()
                     )
-                    new_physical_to_logical_map = self.policy.rebalance_experts(
-                        global_expert_load_window.cpu(),
-                        num_replicas,
-                        num_groups,
-                        num_nodes,
-                        num_gpus,
-                        physical_to_logical_cpu,
-                    )
+                    new_physical_to_logical_map = None
+                    if (
+                        plan_window
+                        and num_replicas > 0
+                        and global_expert_load_window.size(-1) == num_replicas
+                        and num_replicas % num_gpus == 0
+                    ):
+                        new_physical_to_logical_map = CovarianceEplbPolicy.plan_window(
+                            eplb_model_state.expert_load_window,
+                            physical_to_logical_cpu,
+                            get_ep_group().cpu_group,
+                        )
+                    if new_physical_to_logical_map is None:
+                        new_physical_to_logical_map = self.policy.rebalance_experts(
+                            global_expert_load_window.cpu(),
+                            num_replicas,
+                            num_groups,
+                            num_nodes,
+                            num_gpus,
+                            physical_to_logical_cpu,
+                        )
 
                 skip_rearrange = False
                 if (
@@ -995,6 +1026,12 @@ class EplbState:
                     num_gpus=num_gpus,
                 )
                 eplb_model_state.rebalanced = True
+        if self.policy is CovarianceEplbPolicy and not is_profile:
+            # Physical IDs refer to the previous placement. This also
+            # handles windows longer than the rearrangement interval.
+            for state in self.model_states.values():
+                state.expert_load_window.zero_()
+            self.expert_load_window_step = 0
         # Signal async thread to start transferring layers
         if self.is_async and (not is_profile):
             self.rearrange_event.record()
