@@ -424,6 +424,33 @@ def test_flashinfer_autotune_buckets_cover_drafter_tokens():
     ]
 
 
+@pytest.mark.parametrize(
+    "num_tokens,num_reqs,decode_len,window,expected",
+    [
+        (24576, 32, 6, 128, 4096),  # draft context dominates
+        (24576, 32, 6, 64, 3328),  # replicated query rows plus GEMM padding
+        (13129, 8, 1, 32, 1664),
+        (300, 8, 1, 128, 384),  # bound the context by the actual pass
+        (24576, 32, 6, None, 24576),  # unbounded context
+    ],
+)
+def test_flashinfer_pcp_tuning_rows(num_tokens, num_reqs, decode_len, window, expected):
+    import torch
+
+    from vllm.model_executor.warmup.kernel_warmup import _pcp_tuning_rows
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
+
+    manager = PCPManager(
+        pcp_world_size=8,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=False,
+    )
+    assert (
+        _pcp_tuning_rows(manager, num_tokens, num_reqs, decode_len, window) == expected
+    )
+
+
 class _AutotuneGroup:
     def __init__(self, run, ranks):
         self.run = run
