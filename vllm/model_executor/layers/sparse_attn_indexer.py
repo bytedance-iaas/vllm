@@ -61,6 +61,7 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
     DeepseekV32IndexerPrefillChunkMetadata,
+    DeepseekV32IndexerPrefillMetadata,
     tp_prefill_row_sharding_supported,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
@@ -86,6 +87,38 @@ def _has_flashinfer_candidate_indexer(use_fp4_cache: bool = False) -> bool:
     return "candidate_scratch" in parameters and (
         not use_fp4_cache or "q_scale" in parameters
     )
+
+
+def _select_fp4_prefill_chunks(
+    metadata: DeepseekV32IndexerPrefillMetadata,
+    q: torch.Tensor,
+    top_k: int,
+    budget_bytes: int,
+) -> list[DeepseekV32IndexerPrefillChunkMetadata]:
+    """Use full query views only if the fused scorer fits the profiled budget."""
+    full = metadata.fused_chunks
+    if not full or metadata.row_shard_sizes is not None:
+        return metadata.chunks
+    if not current_platform.is_device_capability_family(120):
+        return metadata.chunks
+    try:
+        from flashinfer.experimental.sm120_dsa_indexer import ragged_scratch_bytes
+    except ImportError:
+        return metadata.chunks
+
+    rows = 0
+    for chunk in full:
+        if (
+            chunk.flashinfer_cu_seqlens_q is None
+            or chunk.flashinfer_q_causal_offsets is None
+        ):
+            return metadata.chunks
+        rows = max(rows, chunk.token_end - chunk.token_start)
+    # The bound includes both resident and scan scratch. KV gather and the
+    # caller-owned top-k output were already allocated for the whole step.
+    if ragged_scratch_bytes(rows, top_k, q.shape[1], q.device) > budget_bytes:
+        return metadata.chunks
+    return full
 
 
 def _try_paged_fp4_candidate_consumer(
@@ -816,6 +849,20 @@ def sparse_attn_indexer(
         prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None
         prefill_chunks = prefill_metadata.chunks
+        if (
+            prefill_metadata.fused_chunks
+            and use_fp4_cache
+            and topk_backend == "flashinfer"
+            and dcp_world_size == 1
+            and candidate_blocks is None
+            and not candidate_write
+        ):
+            prefill_chunks = _select_fp4_prefill_chunks(
+                prefill_metadata,
+                q_quant,
+                topk_tokens,
+                envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024,
+            )
         if (
             envs.VLLM_DSV41_PAGED_FP4_INDEXER
             and use_fp4_cache

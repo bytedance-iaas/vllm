@@ -771,6 +771,9 @@ class DeepseekV32IndexerPrefillMetadata:
     max_prefill_seq_len: int = -1
     # Per-TP-rank contiguous row counts, or None for the replicated path.
     row_shard_sizes: list[int] | None = None
+    # Original views before a single request was split for dense logits.
+    # A fused scorer may share the KV layout and score all rows together.
+    fused_chunks: list[DeepseekV32IndexerPrefillChunkMetadata] | None = None
 
 
 @dataclass
@@ -1688,6 +1691,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             else:
                 ranges = [(req, [q]) for req, q in chunk_specs]
             chunks = []
+            fused_chunks = (
+                []
+                if self.indexer_uses_fp4
+                and self.dcp_world_size == 1
+                and len(ranges) < len(chunk_specs)
+                else None
+            )
             for req_slice, queries in ranges:
                 query_slice = queries[0] if len(queries) == 1 else None
                 pcp_plan = None
@@ -1720,6 +1730,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 # Skip when total_seq_lens is 0 (i.e., no compressed token).
                 if metadata is None:
                     continue
+                if fused_chunks is not None:
+                    fused_chunks.append(metadata)
                 if query_slice is None:
                     chunks.extend(_split_prefill_chunk_queries(metadata, queries))
                 else:
@@ -1743,6 +1755,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     else 0
                 ),
                 row_shard_sizes=row_shard_sizes,
+                fused_chunks=fused_chunks,
             )
 
         decode_metadata = None

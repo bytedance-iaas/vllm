@@ -1088,3 +1088,47 @@ def test_prefill_query_subchunks_match_direct_metadata(dcp_world_size, compress_
                 torch.testing.assert_close(result, expected, rtol=0, atol=0)
             else:
                 assert result == expected, field.name
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(120),
+    reason="The FlashInfer MXFP4 ragged path requires SM120",
+)
+def test_prefill_fused_query_window_budget():
+    from dataclasses import replace
+
+    from flashinfer.experimental.sm120_dsa_indexer import ragged_scratch_bytes
+
+    from vllm.model_executor.layers.sparse_attn_indexer import (
+        _select_fp4_prefill_chunks,
+    )
+    from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerPrefillMetadata
+
+    q = torch.empty((257, 32, 64), dtype=torch.int8, device="cuda")
+    loc = torch.tensor([0, len(q)], dtype=torch.int32)
+    lens = torch.tensor([524288], dtype=torch.int32)
+    chunk = build_prefill_chunk_metadata(
+        start_idx=0,
+        end_idx=1,
+        query_start_loc=loc.cuda(),
+        query_start_loc_cpu=loc,
+        uncompressed_seq_lens=lens.cuda(),
+        compressed_seq_lens=(lens // 2).cuda(),
+        compressed_seq_lens_cpu=lens // 2,
+        block_table=torch.arange(2048, dtype=torch.int32, device="cuda")[None],
+        compress_ratio=2,
+    )
+    assert chunk is not None
+    split = _split_prefill_chunk_queries(chunk, [slice(0, 256), slice(256, 257)])
+    full = [chunk]
+    meta = DeepseekV32IndexerPrefillMetadata(split, fused_chunks=full)
+    budget = ragged_scratch_bytes(len(q), 512, 32, q.device)
+    assert _select_fp4_prefill_chunks(meta, q, 512, budget) is full
+    assert _select_fp4_prefill_chunks(meta, q, 512, budget - 1) is split
+    sharded = replace(meta, row_shard_sizes=[128, 129])
+    assert _select_fp4_prefill_chunks(sharded, q, 512, budget) is split
+    partial = replace(
+        meta, fused_chunks=[replace(chunk, flashinfer_q_causal_offsets=None)]
+    )
+    assert _select_fp4_prefill_chunks(partial, q, 512, budget) is split
