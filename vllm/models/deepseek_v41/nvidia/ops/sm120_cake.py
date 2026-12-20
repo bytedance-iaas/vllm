@@ -3,6 +3,7 @@
 """Specialize FlashInfer's SM120 V4.1 mixed Cake decode in its own JIT module."""
 
 import hashlib
+import os
 from functools import cache
 from pathlib import Path
 
@@ -33,9 +34,35 @@ _SPLIT_BINDING_SHA256 = (
 _HOST_CHECKS = "cake_sparse_mla_sm120_host_checks.h"
 _HOST_CHECKS_SHA256 = "9eaf43c4ed169f9d6b6d750eec70b1deba921c1f4f5ee7df724e670d92cba311"
 
-# The low/high byte tables produce the same prescaled BF16 as the CUDA
-# 13.0 F16 conversion, including signed zero. Both halves share selectors.
+# Match the compiler guard on FlashInfer's cvt_bf16x2_e4m3x2_p112 exactly.
+# With PTX 9.2 neither fragment needs the paired -112/+112 prescale. Check
+# the compiler here since a JIT launcher can differ from the CUDA runtime.
 _UNPACK = r"""
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 13 || \
+    (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)) && \
+    defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+template<bool QK>
+__device__ __forceinline__ void unpack_word(uint32_t x, uint32_t &a,
+                                            uint32_t &b, uint32_t &c, uint32_t &d) {
+    uint32_t p0, p1, p2, p3;
+    asm("{.reg .b8 f0,f1,f2,f3;\n\t"
+        "mov.b32 {f0,f1,f2,f3},%4;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %0,f0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %1,f1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %2,f2;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %3,f3;}"
+        : "=r"(p0), "=r"(p1), "=r"(p2), "=r"(p3):"r"(x));
+    if constexpr (QK) {
+        a = p0; b = p1; c = p2; d = p3;
+    } else {
+        a = __byte_perm(p0, p1, 0x5410);
+        b = __byte_perm(p0, p1, 0x7632);
+        c = __byte_perm(p2, p3, 0x5410);
+        d = __byte_perm(p2, p3, 0x7632);
+    }
+}
+#else
+// Byte tables produce the prescaled BF16, including signed zero.
 template<bool QK>
 __device__ __forceinline__ void unpack_word(uint32_t x, uint32_t &a,
                                             uint32_t &b, uint32_t &c, uint32_t &d) {
@@ -55,6 +82,7 @@ __device__ __forceinline__ void unpack_word(uint32_t x, uint32_t &a,
         if (h == 0) { a = v0; b = v1; } else { c = v0; d = v1; }
     }
 }
+#endif
 """
 
 # Each set of four lanes converts a distinct pair of footer bytes.
@@ -210,13 +238,22 @@ def _load_kernel():
 
     version = get_cuda_version()
     source = _source_dir()
-    if (version.major, version.minor) != (13, 0) or source is None:
-        logger.warning_once("SM120 Cake tuning requires CUDA 13.0 and Cake sources.")
+    if (version.major, version.minor) not in ((13, 0), (13, 2)) or source is None:
+        logger.warning_once(
+            "SM120 Cake tuning requires CUDA 13.0 or 13.2 and Cake sources."
+        )
         return None
     files = _read_sources(source)
     if files is None:
         return None
-    identity = hashlib.sha256("".join(files.values()).encode()).hexdigest()[:20]
+    # Keep compiled variants separate across toolchains sharing a JIT cache.
+    toolchain = (
+        str(version),
+        os.environ.get("FLASHINFER_NVCC", ""),
+        os.environ.get("FLASHINFER_NVCC_LAUNCHER", ""),
+    )
+    key = repr(toolchain) + "".join(files.values())
+    identity = hashlib.sha256(key.encode()).hexdigest()[:20]
     name = f"vllm_cake_dsv41_sm120_{identity}"
     root = jit_env.FLASHINFER_GEN_SRC_DIR / name
     root.mkdir(parents=True, exist_ok=True)
