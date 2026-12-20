@@ -105,13 +105,9 @@ class CPUOffloadingManager(OffloadingManager):
         num_reused = len(keys) - num_fresh
         assert len(self._free_list) >= num_reused
 
-        # allocate fresh chunks
-        chunks: list[ChunkStatus] = []
-        for _ in range(num_fresh):
-            chunks.append(ChunkStatus(self._num_allocated_chunks))
-            self._num_allocated_chunks += 1
-
-        # allocate reused chunks
+        first = self._num_allocated_chunks
+        chunks = [ChunkStatus(i) for i in range(first, first + num_fresh)]
+        self._num_allocated_chunks += num_fresh
         for _ in range(num_reused):
             chunks.append(ChunkStatus(self._free_list.pop()))
         return chunks
@@ -303,12 +299,17 @@ class CPUOffloadingManager(OffloadingManager):
             self._policy.on_store_miss(new_store_misses, req_context)
             state.store_miss_keys.update(new_store_misses)
 
-        recorded_keys = set(keys_to_store)
-        recorded_keys.update(ready_existing_keys)
+        # Every offered key is recorded unless admission skipped it
+        # or its store is still pending. Preserve the original access order.
+        accesses: Iterable[OffloadKey] = keys
+        if len(keys_to_store) + len(ready_existing_keys) != len(keys):
+            recorded_keys = set(keys_to_store)
+            recorded_keys.update(ready_existing_keys)
+            accesses = (key for key in keys if key in recorded_keys)
         # Record once before any allocation-related early return. Store
         # candidates are classified as insertions only after allocation succeeds.
         self._record_request_cache_access(
-            (key for key in keys if key in recorded_keys),
+            accesses,
             req_context,
             reused_keys=ready_existing_keys,
         )

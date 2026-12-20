@@ -571,7 +571,55 @@ def test_lru_batch_eviction_failure_is_atomic():
     assert [key for key, _ in evicted] == [keys[0]]
 
 
-def test_lru_repeated_pin_cycles_compact_lazy_heap_entries():
+def test_lru_merge_released_prefix_with_newer_chunks():
+    # Finish an older transfer after later ranks are already evictable.
+    # Release enough keys in two passes to split the sorted run.
+    keys = to_keys(list(range(2100)))
+    manager = make_cpu_manager(num_chunks=len(keys))
+    policy = manager._policy
+    assert isinstance(policy, LRUCachePolicy)
+    old = make_req_context("old")
+    new = make_req_context("new")
+    older, newer = keys[:-2], keys[-2:]
+    assert manager.prepare_store(older, old) is not None
+    assert manager.prepare_store(newer, new) is not None
+    manager.complete_store(newer, new)
+    manager.complete_store(older[::2], old)
+    manager.complete_store(older[1::2], old)
+
+    keep = older[1::11]
+    manager.prepare_load(keep, old)
+    protected = set(older[::7])
+    excluded = protected.union(keep)
+    expected = [key for key in keys if key not in excluded]
+    assert policy.evict(len(expected) + 1, protected) is None
+    selected = policy.evict(len(expected), protected)
+    assert selected is not None
+    assert [key for key, _ in selected] == expected
+    manager.complete_load(keep, old)
+    rest = policy.evict(len(excluded), set())
+    assert rest is not None
+    assert [key for key, _ in rest] == [key for key in keys if key in excluded]
+    assert not list(policy._index)
+
+
+def test_lru_order_equal_positions_by_key_on_out_of_order_completion():
+    keys = to_keys([9, 8, 5, 6, 7])
+    manager = make_cpu_manager(num_chunks=len(keys))
+    policy = manager._policy
+    assert isinstance(policy, LRUCachePolicy)
+    ctx = make_req_context("shared-rank")
+    for key in keys:
+        ctx.set_offload_key_position(key, 128)
+    assert manager.prepare_store(keys, ctx) is not None
+    manager.complete_store(keys[:2], ctx)
+    manager.complete_store(keys[2:], ctx)
+    result = policy.evict(len(keys), set())
+    assert result is not None
+    assert [key for key, _ in result] == sorted(keys)
+
+
+def test_lru_repeated_pin_cycles_keep_one_index_entry():
     manager = make_cpu_manager(num_chunks=1, cache_policy="lru")
     policy = manager._policy
     assert isinstance(policy, LRUCachePolicy)
@@ -583,7 +631,7 @@ def test_lru_repeated_pin_cycles_compact_lazy_heap_entries():
         manager.prepare_load([key], _EMPTY_REQ_CTX)
         manager.complete_load([key], _EMPTY_REQ_CTX)
 
-    assert len(policy._heap) < 64
+    assert list(policy._index) == [(policy._ranks[key], key)]
     evicted = policy.evict(1, set())
     assert evicted is not None
     assert [evicted_key for evicted_key, _ in evicted] == [key]
