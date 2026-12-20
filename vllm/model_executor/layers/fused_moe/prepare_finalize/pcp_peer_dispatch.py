@@ -31,7 +31,7 @@ def _destinations(ids, key, src, SLOTS: tl.constexpr):
     return mask, relay, (mask & (15 << other)) != 0
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rank", "rows", "start"])
 def _dispatch(
     values,
     scales,
@@ -41,10 +41,33 @@ def _dispatch(
     rows,
     FORWARD: tl.constexpr,
     SLOTS: tl.constexpr = 48,
+    start=0,
+    relay_values=None,
+    relay_scales=None,
+    relay_ids=None,
 ):
     i = tl.program_id(0)
-    if FORWARD:
+    if relay_ids is not None:
+        # Per input row, five direct destinations in the second stripe
+        # interleaved with twelve possible relay destinations in the first.
+        # The second stripe has the extra row for odd sizes.
+        lane = i % 17
+        bundle = i // 17
+        forward = lane >= 5
+        i = tl.where(forward, bundle * 12 + lane - 5, bundle * 5 + lane)
+    else:
+        forward = FORWARD
+
+    if forward:
         n = i // 12
+        if relay_ids is not None:
+            if n >= start:
+                return
+            values = relay_values
+            scales = relay_scales
+            ids = relay_ids
+        else:
+            n += start
         # Four sources on the opposite switch, three local neighbours each.
         src = ((rank ^ 4) & 4) | ((i // 3) & 3)
         key = src * rows + n
@@ -52,7 +75,7 @@ def _dispatch(
         mask, relay, _ = _destinations(ids, key, src, SLOTS)
         active = (relay == rank) & ((mask & (1 << dst)) != 0)
     else:
-        n = i // 5
+        n = start + i // 5
         src = rank
         key = n
         mask, relay, remote = _destinations(ids, key, src, SLOTS)
@@ -122,7 +145,10 @@ class DispatchRelayCombine(RelayCombine):
         sc = self.region[split : 8 * m * _BYTES].view(torch.int32).view(8 * m, 40)
         all_ids = ids.new_empty((8 * m, 6))
         all_weights = weights.new_empty((8 * m, 6))
-        _dispatch[(5 * m,)](
+        # Independent of the local token distribution. Use two stripes
+        # once each has at least 256 rows (two warps per SM per target).
+        split = m // 2 if m >= 512 else 0
+        _dispatch[(5 * (split or m),)](
             x.view(torch.int32),
             scales,
             ids,
@@ -133,15 +159,35 @@ class DispatchRelayCombine(RelayCombine):
             self.slots,
             num_warps=1,
         )
-        # The two metadata gathers fence the initial peer writes. The second
-        # phase only reads rows assigned to its own rank by the same rule.
-        comm.group_start()
-        try:
-            comm.all_gather(all_weights, weights)
+        if split:
+            # Publish the first stripe and its routes. Relay reads are
+            # confined to [0, split), so the second stripe can be sent at
+            # the same time. The weight gather publishes that stripe.
             comm.all_gather(all_ids, ids)
-        finally:
-            comm.group_end()
-        _dispatch[(12 * m,)](
+            _dispatch[(17 * (m - split),)](
+                x.view(torch.int32),
+                scales,
+                ids,
+                self.dispatch_pointers,
+                self.rank,
+                m,
+                False,
+                self.slots,
+                split,
+                data.view(torch.int32),
+                sc,
+                all_ids,
+                num_warps=1,
+            )
+            comm.all_gather(all_weights, weights)
+        else:
+            comm.group_start()
+            try:
+                comm.all_gather(all_weights, weights)
+                comm.all_gather(all_ids, ids)
+            finally:
+                comm.group_end()
+        _dispatch[(12 * (m - split),)](
             data.view(torch.int32),
             sc,
             all_ids,
@@ -150,6 +196,7 @@ class DispatchRelayCombine(RelayCombine):
             m,
             True,
             self.slots,
+            split,
             num_warps=1,
         )
         if comm.all_reduce(self.token, self.token) is None:
