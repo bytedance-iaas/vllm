@@ -1022,3 +1022,73 @@ def test_eplb_map_num_unpadded_tokens(
 
     exp_load = torch.tensor(expected_load, dtype=torch.int32, device=DEVICE)
     torch.testing.assert_close(load, exp_load)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="PCP replica planning is CUDA only"
+)
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("record", [True, False])
+def test_eplb_map_pcp_local_load(dtype: torch.dtype, record: bool):
+    # Expert 0 lives on ranks 0 and 1. Expert 1 is its co-activated singleton.
+    # Padded rows favor the opposite rank and must not influence the solution.
+    layout = torch.tensor([0, 1, 2, 3, 0, *range(4, 24), *range(10, 17)], device=DEVICE)
+    mapping = torch.full((24, 2), -1, dtype=torch.long, device=DEVICE)
+    copies = torch.bincount(layout)
+    for logical in range(24):
+        slots = torch.where(layout == logical)[0]
+        mapping[logical, : slots.numel()] = slots
+    ids = torch.tensor([[0, 1, -1, 24]], device=DEVICE, dtype=dtype).repeat(521, 1)
+    ids[257:, 1] = 4
+    unpadded = torch.tensor(257, device=DEVICE, dtype=torch.int32)
+    enabled = torch.tensor(record, device=DEVICE)
+    load = torch.zeros(32, device=DEVICE, dtype=torch.int32)
+    args = (ids, load, mapping, copies, enabled, unpadded)
+    default = eplb_map_to_physical_and_record(*args)
+    if record:
+        assert load[0] > 0 and load[4] > 0
+    assert default.dtype == dtype
+    for expected in (4, 0):
+        load.zero_()
+        routed = eplb_map_to_physical_and_record(*args, pcp_replica_layout=layout)
+        assert routed.dtype == dtype
+        assert (routed[:, 0] == expected).all()
+        assert (routed[:, 2:] == -1).all()
+        assert torch.equal(layout[routed[:, :2].long()], ids[:, :2].long())
+        assert load.sum() == (514 if record else 0)
+        assert load[expected] == (257 if record else 0)
+        # In-place EPLB migration must change the next decision.
+        layout[[1, 5]] = layout[[5, 1]]
+        mapping[[1, 4]] = mapping[[4, 1]]
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="PCP replica planning is CUDA only"
+)
+@pytest.mark.parametrize("rows,extra", [(15, 8), (513, 8), (513, 40)])
+def test_eplb_map_pcp_fallback_and_colocation(rows: int, extra: int):
+    # A nine-way replica cannot be assigned to distinct peers. The other
+    # replicated expert has two copies on the same card.
+    labels = [0] * 9 + [1, 1] + list(range(2, 23)) + [0] * (extra - 8)
+    layout = torch.tensor(labels, device=DEVICE)
+    copies = torch.bincount(layout)
+    mapping = torch.full((23, extra + 1), -1, dtype=torch.long, device=DEVICE)
+    for logical in range(23):
+        slots = torch.where(layout == logical)[0]
+        mapping[logical, : slots.numel()] = slots
+    ids = torch.tensor([[0, 1, 4]], dtype=torch.int32, device=DEVICE).repeat(rows, 1)
+    enabled = torch.tensor(True, device=DEVICE)
+    load = torch.zeros(len(labels), dtype=torch.int32, device=DEVICE)
+    args = (ids, load, mapping, copies, enabled)
+    default = eplb_map_to_physical_and_record(*args)
+    load.zero_()
+    routed = eplb_map_to_physical_and_record(*args, pcp_replica_layout=layout)
+    assert torch.equal(default[:, 0], routed[:, 0])
+    assert torch.equal(layout[routed.long()], ids.long())
+    assert torch.equal(
+        load.long(), torch.bincount(routed.flatten(), minlength=len(labels))
+    )
+    if rows == 15 or extra == 40:
+        assert torch.equal(default, routed)
+    else:
+        assert abs(load[9] - load[10]) <= 3

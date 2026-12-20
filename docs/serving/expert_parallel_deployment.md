@@ -220,6 +220,22 @@ vllm serve Qwen/Qwen3-30B-A3B \
             --eplb-config.log_balancedness true
     ```
 
+### Local replica balancing for prefill context parallelism
+
+Set `--eplb-config.balance_pcp_replicas true` to split traffic among existing
+replicas using the source rank's current top-k counts. The default is `false`.
+Each source estimates the work that it sends to each peer without exchanging
+histograms. This changes physical routing and may affect floating-point
+reduction order. The placement policy, logical experts and gate weights stay
+the same.
+
+This path supports synchronous EPLB (`use_async=false`) on eight CUDA PCP
+ranks with TP, DP and PP each set to one. It requires 1–32 redundant slots
+and at most 512 physical slots. Elastic EP, microbatch interleaving, and
+batches averaging less than one 128-row tile per slot use the existing hash.
+Experts with more than eight copies also keep the hash. Compare end-to-end
+performance and output quality for your workload before enabling this option.
+
 ### Expert Distribution Formula
 
 - **Default**: Each EP rank has `NUM_TOTAL_EXPERTS ÷ NUM_EP_RANKS` experts

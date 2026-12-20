@@ -77,6 +77,13 @@ class EPLBConfig:
     num_redundant_experts: int = Field(default=0, ge=0)
     """Number of redundant experts to use for expert parallelism."""
 
+    balance_pcp_replicas: bool = False
+    """Use each PCP source's current expert counts to split work between
+    existing replicas. Only used for sufficiently large batches on eight
+    CUDA PCP peers with synchronous placement, TP=DP=PP=1, and no elastic EP.
+    This leaves the placement policy and logical routing decisions unchanged.
+    """
+
     log_balancedness: bool = False
     """
     Log the balancedness each step of expert parallelism.
