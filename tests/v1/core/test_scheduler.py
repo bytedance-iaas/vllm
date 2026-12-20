@@ -7972,6 +7972,61 @@ def test_eic_lookahead_keeps_small_load_with_consumer(
     assert connector.update_state_after_alloc.call_count == 2
 
 
+@pytest.mark.parametrize(
+    ("first_len", "suffix", "limit", "take"),
+    [
+        (48, 32, 64, 16),  # Two forwards, one synchronous prefix load.
+        (32, 64, 64, 32),
+        (48, 65, 64, 0),  # Still more than a full batch after the hit.
+        (49, 32, 15, 0),  # Less than one allocation block remains.
+        (48, 16, 64, 16),  # Exactly fits.
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_eic_pack_sync_first_chunk(first_len, suffix, limit, take):
+    scheduler = create_scheduler(
+        skip_tokenizer_init=True,
+        max_num_batched_tokens=64,
+        block_size=16,
+        num_blocks=80,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        async_scheduling=True,
+    )
+    scheduler.eic_serial_load_when_full = True
+    scheduler.eic_pack_sync_loads = True
+    connector = scheduler.connector
+    assert connector is not None
+    (first,) = create_requests(1, first_len, max_tokens=1, req_ids=["first"])
+    (head,) = create_requests(1, 16 + suffix, max_tokens=1, req_ids=["head"])
+    connector.get_num_new_matched_tokens = Mock(return_value=(0, False))
+    connector.get_num_new_matched_tokens_for_step = Mock(
+        side_effect=lambda req, local, cap: (16, suffix > cap)
+    )
+    connector.fits_fresh_sync_load = Mock(return_value=True)
+    connector.update_state_after_alloc = Mock()
+    scheduler.add_request(first)
+    scheduler.add_request(head)
+    step = scheduler.schedule()
+    connector.get_num_new_matched_tokens_for_step.assert_called_once_with(
+        head, 0, limit
+    )
+    assert step.num_scheduled_tokens.get("head", 0) == take
+    assert step.total_num_scheduled_tokens == first_len + take
+    if not take:
+        assert head.status == (
+            RequestStatus.WAITING
+            if suffix <= 64
+            else RequestStatus.WAITING_FOR_REMOTE_KVS
+        )
+        return
+    assert head.num_computed_tokens == 16 + take
+    if take < suffix:
+        step2 = scheduler.schedule()
+        assert step2.num_scheduled_tokens == {"head": suffix - take}
+        assert head.num_computed_tokens == 16 + suffix
+        connector.get_num_new_matched_tokens_for_step.assert_called_once()
+
+
 def test_async_load_reservation_prevents_wedge_e2e():
     """Same wedge scenario as PR #40968's lateral-preemption e2e test, but
     resolved by reservation-based admission control instead of preemption.

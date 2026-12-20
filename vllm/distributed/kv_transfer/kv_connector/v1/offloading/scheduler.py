@@ -1294,8 +1294,9 @@ class OffloadingConnectorScheduler:
                 computed tokens for this request
             max_num_new_tokens (int | None): cap on the number of tokens that
                 may be loaded beyond `num_computed_tokens`, if any.
-            max_sync_compute_tokens: optional space for the whole remaining
-                suffix in a step with other work. Larger suffixes load async.
+            max_sync_compute_tokens: optional upper bound on the remaining
+                suffix for a sync load. The scheduler may chunk that suffix.
+                Larger suffixes use async loads.
 
         Returns:
             A tuple with the following elements:

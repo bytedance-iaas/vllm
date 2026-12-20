@@ -537,3 +537,19 @@ with no GPU-local prefix, or with a chunk-aligned prefix, can still reuse CPU KV
 ## Further Reading
 
 - [vLLM blog: KV Offloading Connector](https://vllm.ai/blog/2026-01-08-kv-offloading-connector) — motivation, architecture (DMA-based async transfer), and benchmarks (TTFT and throughput).
+
+## Packing synchronous EIC loads on an asynchronous PCP producer
+
+A DeepSeek V4.1 Mooncake prefill producer can set
+`VLLM_DSV41_PCP_PACK_SYNC_LOADS=1` together with
+`VLLM_DSV41_EIC_SERIAL_LOAD_WHEN_FULL=1` to use a partial first chunk
+for a ready prefix. The producer needs chunked prefill, FCFS scheduling
+and two batches in flight. The option is off by default.
+
+The suffix must fit a fresh batch. The current batch must have room for
+at least one allocation block and one replay window per PCP rank on
+average. The connector still enforces its cumulative
+`sync_load_budget_bytes`. Set that budget with the measured transfer
+time and available compute overlap in mind. A larger budget can delay
+the first request if the synchronous copy is exposed. No extra requests
+are held to form a batch.

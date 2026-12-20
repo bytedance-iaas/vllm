@@ -373,6 +373,14 @@ class Scheduler(SchedulerInterface):
         )
         self.prefix_replay_tokens = replay_windows.pop() if replay_windows else 0
         self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
+        self.eic_pack_sync_loads = (
+            self.eic_serial_load_when_full
+            and os.getenv("VLLM_DSV41_PCP_PACK_SYNC_LOADS") == "1"
+            and vllm_config.max_concurrent_batches == 2
+            and self.scheduler_config.enable_chunked_prefill
+            and self.policy == SchedulingPolicy.FCFS
+        )
+
         self.defer_pcp_replay = (
             os.getenv("DSV41_PCP_DEFER_INTERMEDIATE_REPLAY") == "1"
             and vllm_config.is_dsv41_full_prefill_pcp_mooncake
@@ -776,6 +784,36 @@ class Scheduler(SchedulerInterface):
         if 0 < remaining < self.num_prefill_lookahead:
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
+
+    def _eic_sync_suffix_limit(
+        self, request: Request, remaining: int, draft_slots: int
+    ) -> int:
+        """Bound the suffix eligible to share a load with its first chunk.
+
+        With a forward already in flight, the next batch can consume a
+        prefix as soon as its own copy completes. Fill unused rows only if
+        each PCP rank can process at least a replay window on average.
+        Longer suffixes still use the async path. This bound changes neither
+        the actual compute budget nor the connector's aggregate byte limit.
+        """
+        min_chunk = max(
+            self.block_size, self.pcp_world_size * self.prefix_replay_tokens
+        )
+        if (
+            not self.eic_pack_sync_loads
+            or remaining < min_chunk
+            or request.num_preemptions
+            or request.resumable
+            or request.has_encoder_inputs
+            or self.aux_output_connector is not None
+        ):
+            return max(0, remaining)
+        limit = self.scheduler_config.long_prefill_token_threshold
+        capacity = min(
+            self.max_num_scheduled_tokens,
+            self.scheduler_config.max_num_batched_tokens - draft_slots,
+        )
+        return max(remaining, min(limit, capacity) if limit > 0 else capacity)
 
     def _prefer_next_eic_batch(
         self,
@@ -1338,12 +1376,15 @@ class Scheduler(SchedulerInterface):
                             num_new_local_computed_tokens - partial_tail
                         )
                         if self.eic_serial_load_when_full and num_scheduled_tokens:
-                            # Only defer a sync hit if independent work already
-                            # occupies the step and the suffix would be split.
                             remaining = min(token_budget, input_budget - draft_slots)
+                            sync_limit = max(0, remaining)
+                            if request_queue is self.waiting:
+                                sync_limit = self._eic_sync_suffix_limit(
+                                    request, remaining, draft_slots
+                                )
                             ext_tokens, load_kv_async = (
                                 self.connector.get_num_new_matched_tokens_for_step(
-                                    request, block_aligned_local, max(0, remaining)
+                                    request, block_aligned_local, sync_limit
                                 )
                             )
                         else:
