@@ -33,6 +33,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4SparseMLABackend,
     DeepseekV4SparseMLAMetadataBuilder,
     DeepseekV41SparseSWAMetadataBuilder,
+    PCPCachePositions,
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -373,15 +374,23 @@ class DeepseekSparseSWAFlashInferMetadataBuilder(DeepseekV41SparseSWAMetadataBui
         )
         self._decode_seq_lens = torch.empty_like(self._decode_topk_lens)
 
+    supports_shared_pcp_positions: ClassVar[bool] = True
+
     def build(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
         replay_start: torch.Tensor | None = None,
+        *,
+        pcp_positions: PCPCachePositions | None = None,
     ) -> "DeepseekSparseSWAMetadata":
         metadata = super().build(
-            common_prefix_len, common_attn_metadata, fast_build, replay_start
+            common_prefix_len,
+            common_attn_metadata,
+            fast_build,
+            replay_start,
+            pcp_positions=pcp_positions,
         )
         if not common_attn_metadata.causal and metadata.num_decode_tokens > 0:
             self._fill_noncausal_decode_lens(metadata)

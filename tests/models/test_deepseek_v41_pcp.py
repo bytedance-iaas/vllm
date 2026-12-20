@@ -246,3 +246,71 @@ def test_pcp_replay_gathers_compacted_routing_ids(monkeypatch):
     values = torch.tensor([3, 7])
     model_module.DeepseekV4Model._run_replay_layers(model, *([values] * 7))
     torch.testing.assert_close(run_layers.call_args.args[3], values.repeat(2))
+
+
+def test_pcp_swa_groups_share_only_the_batch_positions(monkeypatch):
+    from vllm.models.deepseek_v41 import sparse_mla
+    from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
+        DeepseekSparseSWAFlashInferMetadataBuilder as Builder,
+    )
+    from vllm.models.deepseek_v41.nvidia.model_state import ReplayAttnMetadata
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.attention.backends.mla.sparse_swa import (
+        DeepseekSparseSWAMetadataBuilder,
+    )
+
+    gathered = []
+
+    def gather(x, dim):
+        gathered.append(x)
+        return torch.cat([x, x + 8], dim=dim)
+
+    def local_build(self, prefix, cm, fast, replay_start):
+        return SimpleNamespace(slot_mapping=cm.slot_mapping, start=replay_start)
+
+    monkeypatch.setattr(
+        sparse_mla, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather)
+    )
+    monkeypatch.setattr(DeepseekSparseSWAMetadataBuilder, "build", local_build)
+    builder = Builder.__new__(Builder)
+    builder.pcp_size, builder.pcp_rank = 2, 1
+    query = torch.tensor([0, 2], dtype=torch.int32)
+    pos = torch.tensor([1, 2])
+    slots = torch.tensor([-1, 4, 7, 10])
+    cm = CommonAttentionMetadata(
+        query_start_loc=query,
+        query_start_loc_cpu=query,
+        seq_lens=query[1:],
+        num_reqs=1,
+        num_actual_tokens=2,
+        max_query_len=2,
+        max_seq_len=3,
+        block_table_tensor=torch.zeros(1, 1, dtype=torch.int32),
+        slot_mapping=slots,
+        positions=pos,
+    )
+
+    def build(common, shared, start=0):
+        extras = ReplayAttnMetadata(torch.tensor([start]), pcp_positions=shared)
+        return builder.build(0, common, **extras.get_extra_attn_kwargs(builder, 1))
+
+    shared = sparse_mla.PCPCachePositions()
+    a = build(cm, shared)
+    b = build(cm.replace(slot_mapping=slots + 3), shared, 1)
+    assert len(gathered) == 1
+    assert a.cache_positions is b.cache_positions
+    assert a.cache_positions.tolist() == [1, 2, 9, 10]
+    assert a.slot_mapping.tolist() == [7, 10] and b.slot_mapping.tolist() == [10, 13]
+    assert a.cache_slot_mapping is slots and b.cache_slot_mapping.tolist() == [
+        2,
+        7,
+        10,
+        13,
+    ]
+    assert a.start.item() == 0 and b.start.item() == 1
+
+    retained = cm.replace(positions=pos + 40)
+    fresh = build(retained, sparse_mla.PCPCachePositions())
+    assert fresh.cache_positions.tolist() == [41, 42, 49, 50]
+    assert build(retained, None).cache_positions is not fresh.cache_positions
+    assert len(gathered) == 3

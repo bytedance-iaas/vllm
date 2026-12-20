@@ -52,6 +52,23 @@ def deepseek_v41_layer_type(compress_ratio: int) -> str:
     return layer_type
 
 
+@dataclass
+class PCPCachePositions:
+    """All SWA builders of one PCP batch read identical rank-major positions."""
+
+    local: torch.Tensor | None = None
+    gathered: torch.Tensor | None = None
+
+    def get(self, positions: torch.Tensor) -> torch.Tensor:
+        if self.gathered is None:
+            self.local = positions
+            self.gathered = get_pcp_group().all_gather(positions, dim=0)
+        # Never decide to issue a collective based on a local pointer match.
+        # The full batch and the retained replay rows need separate owners.
+        assert self.local is positions
+        return self.gathered
+
+
 class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
     """SWA metadata builder base for v4.1.
 
@@ -81,6 +98,8 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
         replay_start: torch.Tensor | None = None,
+        *,
+        pcp_positions: PCPCachePositions | None = None,
     ) -> DeepseekSparseSWAMetadata:
         cm = common_attn_metadata
         if self.pcp_size > 1:
@@ -90,7 +109,11 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         if self.pcp_size > 1:
             metadata.cache_slot_mapping = common_attn_metadata.slot_mapping
             assert cm.positions is not None
-            metadata.cache_positions = get_pcp_group().all_gather(cm.positions, dim=0)
+            metadata.cache_positions = (
+                pcp_positions.get(cm.positions)
+                if pcp_positions is not None
+                else get_pcp_group().all_gather(cm.positions, dim=0)
+            )
         return metadata
 
 

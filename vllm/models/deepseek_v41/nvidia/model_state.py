@@ -24,6 +24,7 @@ from vllm.models.deepseek_v41.decoder_replay_layers import (
 from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
+from vllm.models.deepseek_v41.sparse_mla import PCPCachePositions
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.mla.sparse_swa import (
@@ -276,16 +277,26 @@ class ReplayAttnMetadata(ModelSpecificAttnMetadata):
     """Pass replay starts and the common PCP segment bound to their builders."""
 
     def __init__(
-        self, replay_start: torch.Tensor, max_segments_per_rank: int | None = None
+        self,
+        replay_start: torch.Tensor,
+        max_segments_per_rank: int | None = None,
+        *,
+        pcp_positions: PCPCachePositions | None = None,
     ) -> None:
         self.replay_start = replay_start
         self.max_segments_per_rank = max_segments_per_rank
+        self.pcp_positions = pcp_positions
 
     def get_extra_attn_kwargs(
         self, attn_metadata_builder: Any, num_reqs: int
     ) -> dict[str, Any]:
         if isinstance(attn_metadata_builder, DeepseekSparseSWAMetadataBuilder):
-            return {"replay_start": self.replay_start[:num_reqs]}
+            kwargs: dict[str, Any] = {"replay_start": self.replay_start[:num_reqs]}
+            if self.pcp_positions is not None and getattr(
+                attn_metadata_builder, "supports_shared_pcp_positions", False
+            ):
+                kwargs["pcp_positions"] = self.pcp_positions
+            return kwargs
         if self.max_segments_per_rank is not None and isinstance(
             attn_metadata_builder, CompressorMetadataBuilder
         ):
@@ -615,6 +626,11 @@ class DeepseekV41ModelState(DefaultModelState):
                 pcp.max_segments_per_rank
                 if pcp is not None and not for_capture
                 else None,
+                pcp_positions=PCPCachePositions()
+                if pcp is not None
+                and not for_capture
+                and cudagraph_mode == CUDAGraphMode.NONE
+                else None,
             )
         max_query_len = input_batch.max_query_len
         if max_query_len is None:
@@ -893,6 +909,9 @@ class DeepseekV41ModelState(DefaultModelState):
                 self._copy_attn_groups(attn_groups, {layers.first_swa_prefix}),
             )
         replay_groups, first_swa_groups = self._replay_attn_groups
+        # Replay has a different row layout from the full prompt. Both
+        # replay builds use the same kept_batch even if their windows differ.
+        replay_positions = PCPCachePositions() if pcp is not None else None
         attn_metadata = super().prepare_attn(
             kept_batch,
             CUDAGraphMode.NONE,
@@ -901,7 +920,7 @@ class DeepseekV41ModelState(DefaultModelState):
             replay_groups,
             kv_cache_config,
             model_specific_attn_metadata=ReplayAttnMetadata(
-                self._kept_kv_start[:num_reqs]
+                self._kept_kv_start[:num_reqs], pcp_positions=replay_positions
             ),
         )
         # The first replay layer wrote every row's window KV: its window starts
@@ -915,7 +934,9 @@ class DeepseekV41ModelState(DefaultModelState):
                 kept_slot_mappings,
                 first_swa_groups,
                 kv_cache_config,
-                model_specific_attn_metadata=ReplayAttnMetadata(replay_start),
+                model_specific_attn_metadata=ReplayAttnMetadata(
+                    replay_start, pcp_positions=replay_positions
+                ),
             )[first_swa]
         owner = None
         replay_context_len = None
