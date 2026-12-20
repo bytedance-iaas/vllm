@@ -50,6 +50,20 @@ class DSparkSpeculator(DFlashSpeculator):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
+        # Memory profiling runs before set_attn. Size only the projection
+        # workspace here, never the context itself. Use the same bound after
+        # KV allocation even if the attention groups require full context.
+        if vllm_config.is_dsv41_full_prefill_pcp_mooncake:
+            window = getattr(
+                vllm_config.model_config.hf_text_config, "sliding_window", None
+            )
+            if isinstance(window, int) and window > 0:
+                self._context_projection_chunk_size = self.max_num_reqs * window
+                logger.info_once(
+                    "PCP DSpark projection workspace: at most %d rows per chunk.",
+                    self._context_projection_chunk_size,
+                )
+
         # Whether to sample from the anchor position. When True, uses anchor-as-first
         # (N slots, each position predicts the next token). When False, uses 1+N
         # fill-in block (anchor is a bonus token).
@@ -159,11 +173,14 @@ class DSparkSpeculator(DFlashSpeculator):
         # PCP restores global rows for the draft. Dummy runs and untrimmed
         # requests can greatly exceed the usual trailing-window batch. Keep
         # every row, but reuse its projection workspace a window batch at a time.
-        self._context_projection_chunk_size = (
-            self.max_num_reqs * self.context_window
-            if self.pcp_manager is not None and self.context_window
-            else None
-        )
+        if (
+            self._context_projection_chunk_size is None
+            and self.pcp_manager is not None
+            and self.context_window
+        ):
+            self._context_projection_chunk_size = (
+                self.max_num_reqs * self.context_window
+            )
         # Rows of each request's trailing window (see _context_rows).
         self._context_row_pool = UvaBufferPool(self.max_num_tokens, torch.int64)
 
