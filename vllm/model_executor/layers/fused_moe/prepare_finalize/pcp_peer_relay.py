@@ -298,10 +298,10 @@ def _send_first(
     inv_perm=None,
     end=None,
     PREFIX_SENT: tl.constexpr = False,
-    RELAY_ONLY: tl.constexpr = False,
+    CROSS_ONLY: tl.constexpr = False,
 ):
     i = tl.program_id(0)
-    if RELAY_ONLY:
+    if CROSS_ONLY:
         n = i // 4
         dest = ((rank & 4) ^ 4) | ((rank + i % 4 + 1) & 3)
     elif permuted is not None:
@@ -315,8 +315,8 @@ def _send_first(
     # Relayed contributions go to the same lane in the source group.
     relay = ((rank ^ dest) >= 4) & ((bits & 256) != 0)
     target = tl.where(relay, dest ^ 4, dest)
-    if RELAY_ONLY:  # noqa: SIM102 - eliminate at compile time
-        if (not relay) | (rank == target):
+    if CROSS_ONLY:  # noqa: SIM102 - eliminate at compile time
+        if rank == target:
             return
     if PREFIX_SENT:  # noqa: SIM102 - eliminate this branch at Triton compile time
         # Local stores still run here. Their workspace may alias W2 inputs.
@@ -358,10 +358,10 @@ def _relay(
 ):
     i = tl.program_id(0)
     if permuted is not None:
-        # Only relay inputs need the first fence. Interleave direct rows
-        # and mirror sums so that the two switches can progress together.
-        n = i // 8
-        dest = (rank + i % 8 + 4) & 7
+        # One mirror across the switch, plus the four local ranks.
+        n = i // 5
+        lane = i % 5
+        dest = tl.where(lane == 4, rank ^ 4, (rank & 4) | ((rank + lane) & 3))
     else:
         n = i
         dest = rank ^ 4
@@ -369,8 +369,8 @@ def _relay(
     bits = tl.load(plan + row)
     has = (bits & (1 << rank)) != 0
     lin = tl.arange(0, BLOCK)
-    if ((dest ^ rank) >= 4) & ((bits & 256) != 0):
-        if rank != (dest ^ 4):
+    if (dest ^ rank) >= 4:
+        if ((bits & 256) == 0) | (rank != (dest ^ 4)):
             return
         if permuted is not None:
             x = tl.full((BLOCK,), 0.0, tl.float32)
@@ -623,6 +623,8 @@ class RelayCombine(PeerCombine):
             end = offsets[-1:]
         else:
             down = weights = inv_perm = end = None
+        # Overlap the last direct cross-switch sends with relay inputs.
+        # Only local rows and the reduced mirror message need the second phase.
         stagger = prefix_sent and permuted is not None and self._pipeline_tiles(m)
         destinations = 4 if stagger else (7 if permuted is None else 8)
         _send_first[(m * destinations,)](
@@ -640,12 +642,12 @@ class RelayCombine(PeerCombine):
             inv_perm,
             end,
             PREFIX_SENT=prefix_sent,
-            RELAY_ONLY=stagger,
+            CROSS_ONLY=stagger,
             num_warps=8,
         )
         # Always execute both fences, even on ranks with no local expert.
         fence(self.token)
-        _relay[(8 * m if stagger else m,)](
+        _relay[(5 * m if stagger else m,)](
             src,
             self.plan,
             ptr,

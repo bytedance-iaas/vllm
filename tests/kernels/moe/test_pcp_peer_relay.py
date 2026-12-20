@@ -404,6 +404,10 @@ def test_staggered_relay_matches_two_fence_reference(width, grids):
         )
         data.append((inv, offsets, down))
 
+    dest = torch.arange(8, device=device)[:, None]
+    sender = (dest + torch.arange(1, 8, device=device)) % 8
+    cross = (sender ^ dest) >= 4
+
     def step(stagger: bool, bank: int):
         inbox.fill_(255)
         stages = []
@@ -464,12 +468,22 @@ def test_staggered_relay_matches_two_fence_reference(width, grids):
                 *args,
                 *projected,
                 PREFIX_SENT=stagger,
-                RELAY_ONLY=stagger,
+                CROSS_ONLY=stagger,
                 num_warps=8,
             )
             stages.append((src, args, projected))
+        # All direct cross-switch records must already match the unpipelined
+        # send at the first fence, including rows missing from both prefixes.
+        # Late local messages still belong to the second phase.
+        records = inbox[:, bank : bank + scratch // 2].view(8, 7, m, _ROW_BYTES)
+        at_fence = records[cross]
+        if stagger:
+            plans = torch.stack([args[0] for _, args, _ in stages]).view(8, 8, m)
+            pending = (plans[sender, dest] & 512) == 0
+            assert torch.equal(at_fence, reference)
+            assert (records[pending & ~cross[:, :, None]] == 255).all()
         for src, args, projected in stages:
-            _relay[(rows if stagger else m,)](
+            _relay[(5 * m if stagger else m,)](
                 src, *args, *(projected if stagger else ()), num_warps=8
             )
         outputs = torch.empty((8, m, 5120), device=device, dtype=torch.bfloat16)
@@ -486,9 +500,9 @@ def test_staggered_relay_matches_two_fence_reference(width, grids):
                 1024,
                 num_warps=4,
             )
-        return outputs
+        return outputs, at_fence
 
-    expected = step(False, 0)
+    expected, reference = step(False, 0)
     assert torch.isfinite(expected).all()
     for bank in (scratch // 2, 0):
-        assert torch.equal(step(True, bank), expected)
+        assert torch.equal(step(True, bank)[0], expected)
