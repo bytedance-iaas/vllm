@@ -14,6 +14,8 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.pcp_peer_relay import
     _relay,
     _route_plan,
     _send_first,
+    _send_prefix,
+    _split_tiles,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import triton
@@ -291,3 +293,138 @@ def test_early_relay_stream_handoff(monkeypatch, fail_at):
         assert waits == [(aux, main), (aux, main)]
         reduction.wait_for_prefix()
         assert waits[-1] == (main, aux)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(120), reason="SM120 routed PCP"
+)
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_tile_boundaries_preserve_partial_and_empty_experts(dtype: torch.dtype):
+    for counts in ([0] * 48, [0] * 47 + [1], [641] + [0] * 47, [1, 128, 257, 0] * 12):
+        offsets = torch.tensor([0, *counts], dtype=dtype, device="cuda").cumsum(
+            0, dtype=dtype
+        )
+        ends = []
+        total = 0
+        for count in counts:
+            ends.extend(total + min(count, j + 128) for j in range(0, count, 128))
+            total += count
+        cuts = [0, *[([0] + ends)[(len(ends) * i + 3) // 7] for i in (4, 6)], total]
+        pieces = [torch.empty_like(offsets) for _ in range(3)]
+        _split_tiles[(1,)](offsets, *pieces, num_warps=1)
+        for piece, left, right in zip(pieces, cuts[:-1], cuts[1:]):
+            assert torch.equal(piece, offsets.clamp(left, right))
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(120), reason="SM120 routed PCP"
+)
+def test_staggered_relay_matches_two_fence_reference():
+    # Stage all eight senders before each visibility fence. Leave rows on
+    # both sides of a tile cut and poison all uncomputed projections.
+    device = torch.device("cuda")
+    m = 141
+    rows = 8 * m
+    rng = torch.Generator(device=device).manual_seed(925)
+    scratch = m * 14 * _ROW_BYTES
+    inbox = torch.empty(
+        (8, RelayCombine.buffer_size(m)), dtype=torch.uint8, device=device
+    )
+    pointers = torch.tensor([p.data_ptr() for p in inbox], device=device)
+    ids = torch.randint(7 * 48, (rows, 6), device=device, generator=rng)
+    ids[::9] = -1
+    ids[1::9, :2] = 0
+    ids[2::9] = torch.tensor([0, 49, 98, 147, 193, 194], device=device)
+    weights = torch.rand((rows, 6), device=device, generator=rng)
+    policy = torch.tensor([2], dtype=torch.int32, device=device)
+    data = []
+    for rank in range(8):
+        local = ids // 48 == rank
+        slots = ids[local] % 48
+        inv = torch.full_like(ids, slots.numel(), dtype=torch.int32)
+        inv[local] = slots.argsort().argsort().int()
+        offsets = torch.nn.functional.pad(
+            torch.bincount(slots, minlength=48).cumsum(0), (1, 0)
+        )
+        down = torch.randn(
+            (max(1, slots.numel()), 5120),
+            device=device,
+            generator=rng,
+            dtype=torch.bfloat16,
+        )
+        data.append((inv, offsets, down))
+
+    def step(stagger: bool, bank: int):
+        inbox.fill_(255)
+        stages = []
+        for rank, (inv, offsets, down) in enumerate(data):
+            src = torch.full(
+                (rows, 5120), float("nan"), dtype=down.dtype, device=device
+            )
+            plan = torch.empty(rows, dtype=torch.int32, device=device)
+            args = (plan, pointers, rank, m, bank, scratch, _ROW_BYTES, 8192)
+            if stagger:
+                first, middle, last = (torch.empty_like(offsets) for _ in range(3))
+                _split_tiles[(1,)](offsets, first, middle, last, num_warps=1)
+                _route_plan[(triton.cdiv(rows, 256),)](
+                    ids, plan, m, policy, 256, rank, 24, inv, middle[-1:], first[-1:]
+                )
+                partial = torch.full_like(down, float("nan"))
+                for bit, cut in ((10, first), (9, middle)):
+                    end = int(cut[-1])
+                    partial[:end].copy_(down[:end])
+                    ready = ~((ids // 48 == rank) & (inv >= end)).any(1)
+                    assert torch.equal((plan & (1 << bit)) != 0, ready)
+                    _send_prefix[(8,)](
+                        pointers,
+                        plan,
+                        rank,
+                        m,
+                        bank,
+                        scratch,
+                        partial,
+                        weights,
+                        inv,
+                        offsets[-1:],
+                        _ROW_BYTES,
+                        8192,
+                        EARLY=bit == 10,
+                        num_warps=8,
+                    )
+                partial.copy_(down)
+            else:
+                _route_plan[(triton.cdiv(rows, 256),)](ids, plan, m, policy, 256)
+            projected = (down, weights, inv, offsets[-1:])
+            _send_first[(m * (4 if stagger else 8),)](
+                src,
+                *args,
+                *projected,
+                PREFIX_SENT=stagger,
+                RELAY_ONLY=stagger,
+                num_warps=8,
+            )
+            stages.append((src, args, projected))
+        for src, args, projected in stages:
+            _relay[(rows if stagger else m,)](
+                src, *args, *(projected if stagger else ()), num_warps=8
+            )
+        outputs = torch.empty((8, m, 5120), device=device, dtype=torch.bfloat16)
+        for rank, (src, args, _) in enumerate(stages):
+            _final_sum[(m, 5)](
+                src,
+                args[0],
+                pointers,
+                outputs[rank],
+                rank,
+                m,
+                bank,
+                _ROW_BYTES,
+                1024,
+                num_warps=4,
+            )
+        return outputs
+
+    expected = step(False, 0)
+    assert torch.isfinite(expected).all()
+    for bank in (scratch // 2, 0):
+        assert torch.equal(step(True, bank), expected)
