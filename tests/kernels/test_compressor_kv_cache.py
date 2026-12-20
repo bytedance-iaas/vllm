@@ -191,7 +191,9 @@ def test_v41_cake_source_guard(tmp_path):
     or torch.version.cuda not in ("13.0", "13.2"),
     reason="SM120 Cake CUDA 13.0/13.2 specialization",
 )
-@pytest.mark.parametrize("tokens", [32, 40, 128, 236, 257, 511, 1024, 2048])
+@pytest.mark.parametrize(
+    "tokens", [32, 40, 128, 236, 257, 511, 1024, 2048, 2049, 2176, 4097]
+)
 def test_v41_cake_word_decode_matches_flashinfer(tokens, monkeypatch):
     """Check both split and direct paths with independent adjacent FP4 scales."""
     from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
@@ -237,8 +239,9 @@ def test_v41_cake_word_decode_matches_flashinfer(tokens, monkeypatch):
     expected = output.clone()
     output.fill_(float("nan"))
     monkeypatch.setenv(flag, "1")
-    assert try_tuned_cake_decode(*args, prefill=prefill)
-    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    if tokens <= 2048:
+        assert try_tuned_cake_decode(*args, prefill=prefill)
+        torch.testing.assert_close(output, expected, atol=0, rtol=0)
     if prefill:
         output.fill_(float("nan"))
         _run_nvfp4_cake_attention(*args, expand_prefill_chunks=True)

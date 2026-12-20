@@ -189,22 +189,32 @@ def _run_nvfp4_cake_attention(
     logger.info_once("Using FlashInfer V4.1 mixed FP4 attention with Cake.")
     swa_view = _as_single_row_pages(swa, swa_span)
     extra_view = _as_single_row_pages(extra, extra_span)
-    if (is_decode or expand_prefill_chunks) and (
-        envs.VLLM_ENABLE_DSV41_SM120_SPARSE_MLA_TUNING
-    ):
+    chunk_rows = 128
+    if expand_prefill_chunks:
+        chunk_rows = _cake_prefill_chunk_rows(
+            query.device, query.shape[1], extra_indices.shape[1], swa_indices.shape[1]
+        )
+    # Dispatch against the same slices as FlashInfer. A long prefill can
+    # contain several supported tiles followed by an unsupported tail.
+    tune = envs.VLLM_ENABLE_DSV41_SM120_SPARSE_MLA_TUNING and (
+        query.shape[0] <= chunk_rows if is_decode else expand_prefill_chunks
+    )
+    if tune:
         from vllm.models.deepseek_v41.nvidia.ops.sm120_cake import (
             try_tuned_cake_decode,
         )
 
-        if try_tuned_cake_decode(
-            query,
+    for start in range(0, query.shape[0], chunk_rows):
+        chunk = slice(start, start + chunk_rows)
+        if tune and try_tuned_cake_decode(
+            query[chunk],
             swa_view,
             extra_view,
-            swa_indices,
-            extra_indices,
-            swa_lengths,
-            extra_lengths,
-            output,
+            swa_indices[chunk],
+            extra_indices[chunk],
+            swa_lengths[chunk],
+            extra_lengths[chunk],
+            output[chunk],
             workspace,
             sink,
             scale,
@@ -212,14 +222,7 @@ def _run_nvfp4_cake_attention(
         ):
             if not is_decode:
                 logger.info_once("Using tuned SM120 Cake for V4.1 prefill.")
-            return
-    chunk_rows = 128
-    if expand_prefill_chunks:
-        chunk_rows = _cake_prefill_chunk_rows(
-            query.device, query.shape[1], extra_indices.shape[1], swa_indices.shape[1]
-        )
-    for start in range(0, query.shape[0], chunk_rows):
-        chunk = slice(start, start + chunk_rows)
+            continue
         flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
             query=query[chunk],
             swa_kv_cache=swa_view,
