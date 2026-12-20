@@ -991,3 +991,41 @@ def test_parallel_config_manages_decode_sharding(
     )
 
     assert parallel_config.pcp_shard_decode_requests is expected
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="CUDA sync detection required",
+)
+@pytest.mark.parametrize("indices", [[], [2], [5, 0, 3]])
+def test_pcp_invalidate_drafts_without_host_sync(indices: list[int]):
+    from vllm.v1.worker.gpu.states import RequestState
+
+    device = torch.device("cuda")
+    state = RequestState(
+        max_num_reqs=6,
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        num_speculative_steps=5,
+        vocab_size=256,
+        device=device,
+    )
+    seed = torch.arange(30, device=device).reshape(6, 5)
+    mapping = torch.tensor(indices, dtype=torch.long, device=device)
+    expected = torch.arange(30).reshape(6, 5)
+    expected[indices] = -1
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    previous = torch.cuda.get_sync_debug_mode()
+    with torch.cuda.stream(stream):
+        state.draft_tokens.copy_(seed)
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            state.invalidate_drafts(mapping)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+        observed = state.draft_tokens.clone()
+        state.draft_tokens.copy_(seed)
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.testing.assert_close(observed.cpu(), expected)
+    torch.testing.assert_close(state.draft_tokens, seed)

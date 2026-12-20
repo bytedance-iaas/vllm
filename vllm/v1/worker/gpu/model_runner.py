@@ -2687,7 +2687,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         if skip_restore:
-            self.req_states.draft_tokens[input_batch.idx_mapping] = -1
+            self.req_states.invalidate_drafts(input_batch.idx_mapping)
         elif self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):

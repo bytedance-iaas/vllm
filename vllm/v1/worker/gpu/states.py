@@ -84,6 +84,12 @@ class RequestState:
             num_prefill_lookahead, self.max_num_reqs, dtype=torch.int32, device=device
         )
 
+    def invalidate_drafts(self, idx_mapping: torch.Tensor) -> None:
+        """Clear selected rows on the request stream without waiting on the host."""
+        # A scalar assignment through advanced indexing copies a CPU tensor
+        # and synchronizes the stream. index_fill_ passes the scalar by value.
+        self.draft_tokens.index_fill_(0, idx_mapping, -1)
+
     @property
     def num_reqs(self) -> int:
         return len(self.req_id_to_index)
