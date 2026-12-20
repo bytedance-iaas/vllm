@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -35,7 +36,23 @@ from vllm.v1.worker.utils import AttentionGroup
 logger = init_logger(__name__)
 
 
+def _project_aux_hidden_states(
+    project: Callable[[torch.Tensor], torch.Tensor],
+    aux: list[torch.Tensor],
+    output: torch.Tensor,
+    start: int,
+    stop: int,
+    max_rows: int | None,
+) -> None:
+    """Project only the unstaged rows, bounding both cat and GEMM workspace."""
+    rows = max_rows or stop
+    for begin in range(start, stop, rows):
+        end = min(begin + rows, stop)
+        output[begin:end].copy_(project(torch.cat([h[begin:end] for h in aux], dim=-1)))
+
+
 class DFlashSpeculator(DraftModelSpeculator):
+    _context_projection_chunk_size: int | None = None
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
@@ -465,12 +482,18 @@ class DFlashSpeculator(DraftModelSpeculator):
         if start == num_tokens:
             return
         if aux_hidden_states:
-            hidden_states = self.model.combine_hidden_states(
-                torch.cat([h[start:num_tokens] for h in aux_hidden_states], dim=-1)
+            _project_aux_hidden_states(
+                self.model.combine_hidden_states,
+                aux_hidden_states,
+                self.hidden_states,
+                start,
+                num_tokens,
+                self._context_projection_chunk_size,
             )
         else:
-            hidden_states = last_hidden_states[start:num_tokens]
-        self.hidden_states[start:num_tokens].copy_(hidden_states)
+            self.hidden_states[start:num_tokens].copy_(
+                last_hidden_states[start:num_tokens]
+            )
 
     def prepare_context_anchor(
         self,

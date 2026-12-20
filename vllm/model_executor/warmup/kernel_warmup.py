@@ -463,7 +463,10 @@ def _tune_sm120_inline_fp4_prefill_mxfp8(runner: "GPUModelRunner") -> None:
     context_window = getattr(speculator, "context_window", None)
     if pcp_manager is not None and context_window:
         draft = getattr(speculator, "model", None)
-        projection = getattr(getattr(draft, "model", None), "fc", None)
+        draft_model = getattr(draft, "model", None)
+        projection = getattr(draft_model, "main_proj", None)
+        if projection is None:
+            projection = getattr(draft_model, "fc", None)
         if projection is not None:
             # The bounded-context producer now combines only trailing rows.
             # The draft projection is not part of the target model's modules.

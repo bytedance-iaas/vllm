@@ -156,6 +156,14 @@ class DSparkSpeculator(DFlashSpeculator):
             and self.vllm_config.cache_config.swa_bounded_replay
         ):
             self.context_window = windows[0]
+        # PCP restores global rows for the draft. Dummy runs and untrimmed
+        # requests can greatly exceed the usual trailing-window batch. Keep
+        # every row, but reuse its projection workspace a window batch at a time.
+        self._context_projection_chunk_size = (
+            self.max_num_reqs * self.context_window
+            if self.pcp_manager is not None and self.context_window
+            else None
+        )
         # Rows of each request's trailing window (see _context_rows).
         self._context_row_pool = UvaBufferPool(self.max_num_tokens, torch.int64)
 
