@@ -770,6 +770,7 @@ class DeepseekV41ModelState(DefaultModelState):
         layers = self.decoder_replay_layers
         assert layers is not None
         layers.replay_batch = None
+        layers.write_only = False
         force_replay_batch = capture_desc is not None or (
             cudagraph_mode == CUDAGraphMode.PIECEWISE
             and layers.graph_uses_replay_batch(input_batch.num_tokens_after_padding)
@@ -786,6 +787,18 @@ class DeepseekV41ModelState(DefaultModelState):
         kv_start: np.ndarray | None = None
         num_padded: int | None = None
         if pcp is not None:
+            if (
+                input_batch.pcp_next_chunk_window == layers.window
+                and layers.window > 0
+                and layers.write_batch_kv is not None
+                and not keeps_rows.any()
+                and cudagraph_mode == CUDAGraphMode.NONE
+                and capture_desc is None
+            ):
+                # The next trimmed chunk will anchor its decoder-only SWA
+                # at its own suffix. Only the cut layer needs older rows.
+                layers.write_only = True
+                return
             # Every trimmed request spans all ranks, so each rank can derive
             # the same global kept count from its local request segments.
             global_dropped_lens = np.where(

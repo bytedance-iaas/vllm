@@ -358,6 +358,10 @@ class SchedulerOutput:
     # drafter can skip proposing them.
     skip_drafts: bool = False
 
+    # Nonzero only for an intermediate PCP batch whose next running chunk
+    # will strictly exceed this SWA window. The worker checks output use.
+    pcp_next_chunk_window: int = 0
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

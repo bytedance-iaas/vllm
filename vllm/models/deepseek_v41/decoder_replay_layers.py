@@ -63,6 +63,9 @@ class DecoderReplayLayers:
         self.first_swa_prefix = first_swa_prefix
         # Set by the model state every step; None runs the layers on the batch.
         self.replay_batch: ReplayBatch | None = None
+        # Eager intermediate PCP only. Reset by every metadata build and
+        # consumed by the same forward, never used in a graph.
+        self.write_only = False
         # Set by the model state with replay graphs: PIECEWISE model graphs of
         # this many tokens or more break out to the replay batch.
         self.trim_threshold: int | None = None

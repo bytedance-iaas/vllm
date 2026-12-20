@@ -122,6 +122,9 @@ class InputBatch:
     # Set only on a PCP rank-local batch.
     pcp: "PCPBatchMetadata | None" = None
 
+    # Set after checking the global batch can discard all sampler outputs.
+    pcp_next_chunk_window: int = 0
+
     # [num_reqs] prefilling rows that schedule one new prompt token (excluding
     # drafts) over existing context and so compute exactly like decodes.
     # None if there are no prefills.

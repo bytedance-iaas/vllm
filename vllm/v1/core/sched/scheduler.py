@@ -93,6 +93,18 @@ logger = init_logger(__name__)
 _LOAD_STAGE_CAPABLE = ENGINE_LEVEL == ObsLevel.L2_STAGE
 
 
+def _pcp_guarantees_trim(chunk: int, window: int, budget: int, pcp_size: int) -> bool:
+    """Bound both sides of the PCP replay-batch dispatch rule.
+
+    With x other rows the replay batch keeps at most window + x global
+    rows. The padded main batch has at least ceil((chunk + x) / pcp_size)
+    rows per rank. The hardest case is x = budget - chunk, even if all
+    those rows must be kept (e.g. prompt logprobs). Equality runs the
+    untrimmed path, which can still read the preceding chunk.
+    """
+    return (window + budget - chunk) * pcp_size < budget
+
+
 class Scheduler(SchedulerInterface):
     request_stage_ring: RequestStageRing | None = None
 
@@ -361,6 +373,14 @@ class Scheduler(SchedulerInterface):
         )
         self.prefix_replay_tokens = replay_windows.pop() if replay_windows else 0
         self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
+        self.defer_pcp_replay = (
+            os.getenv("DSV41_PCP_DEFER_INTERMEDIATE_REPLAY") == "1"
+            and vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            and self.policy == SchedulingPolicy.FCFS
+            and self.prefix_replay_tokens > 0
+            and self.num_prefill_lookahead <= 1
+            and self.lora_config is None
+        )
         # The V2 model runner skips drafting in steps where no scheduled request
         # can use the drafts. Only drafters with their own forward pass reserve
         # lookahead slots.
@@ -756,6 +776,51 @@ class Scheduler(SchedulerInterface):
         if 0 < remaining < self.num_prefill_lookahead:
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
+
+    def _pcp_next_chunk_window(
+        self, scheduled: dict[str, int], draft_slots: int
+    ) -> int:
+        """Certify that the next chunk can rebuild all decoder-only SWA.
+
+        An unfinished FCFS head has first use of both budgets. Waiting
+        admissions append after it. A paused step writes no new rows, and
+        preemption abandons the window (prefix hits rewind it on resume).
+        Even a single request must respect the cap that can become active
+        when another request arrives. Equal-to-window chunks read prior KV.
+        """
+        if (
+            len(scheduled) != 1
+            or not self.running
+            or self.need_mamba_block_aligned_split
+        ):
+            return 0
+        req = self.running[0]
+        window = self.prefix_replay_tokens
+        count = scheduled.get(req.request_id, 0)
+        if (
+            count <= window
+            or req.has_encoder_inputs
+            or req.resumable
+            or req.use_structured_output
+            or req.num_output_tokens
+            or req.num_output_placeholders
+        ):
+            return 0
+        end = req.num_computed_tokens + count
+        limit = self.scheduler_config.long_prefill_token_threshold
+        budget = min(
+            self.max_num_scheduled_tokens,
+            self.scheduler_config.max_num_batched_tokens - draft_slots,
+        )
+        next_chunk = min(
+            req.num_prompt_tokens - end,
+            self.max_model_len - self.num_sampled_tokens_per_step - end,
+            budget,
+            limit if limit > 0 else budget,
+        )
+        if not _pcp_guarantees_trim(next_chunk, window, budget, self.pcp_world_size):
+            return 0
+        return window
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
@@ -1885,6 +1950,11 @@ class Scheduler(SchedulerInterface):
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
+            pcp_next_chunk_window=(
+                self._pcp_next_chunk_window(num_scheduled_tokens, draft_slots)
+                if self.defer_pcp_replay and not drafts_needed
+                else 0
+            ),
             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
         )
 

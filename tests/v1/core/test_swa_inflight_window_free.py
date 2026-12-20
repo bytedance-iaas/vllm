@@ -9,6 +9,7 @@ back), so `allocate_slots` frees on the processed-token basis:
 `num_computed_tokens - num_in_flight_tokens`.
 """
 
+import pytest
 import torch
 
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -257,3 +258,56 @@ def test_connector_finish_frees_on_settled_basis():
     scheduler.update_from_output(out0, _make_model_runner_output(out0))
     scheduler._connector_finished(request)
     assert _num_null_blocks(scheduler, req_id) == NUM_OUT_OF_WINDOW_BLOCKS
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize(
+    "remaining,limit,expected",
+    [(0, 0, 0), (15, 0, 0), (16, 0, 0), (17, 0, 16), (64, 16, 0), (64, 17, 16)],
+)
+def test_pcp_next_chunk_requires_fresh_window(
+    async_scheduling, remaining, limit, expected
+):
+    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+
+    scheduler = create_scheduler(
+        block_size=BLOCK_SIZE,
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=limit,
+        async_scheduling=async_scheduling,
+        kv_cache_spec=SlidingWindowMLASpec(
+            block_size=BLOCK_SIZE,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+            sliding_window=SLIDING_WINDOW,
+            bounded_replay=True,
+        ),
+    )
+    req = create_requests(num_requests=1, num_tokens=128 + remaining, max_tokens=1)[0]
+    scheduler.add_request(req)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {req.request_id: 64}
+    assert first.pcp_next_chunk_window == 0  # ordinary profiles stay off
+    # The next step also has a full budget. A new arrival after that can
+    # activate the smaller per-request cap, even though it is inactive now.
+    check = scheduler._pcp_next_chunk_window
+    assert check({req.request_id: 64}, 0) == expected
+    assert check({req.request_id: 64}, 48) == 0
+    assert check({req.request_id: 16}, 0) == 0
+    assert check({"other": 64}, 0) == 0
+    assert check({req.request_id: 32, "other": 32}, 0) == 0
+
+
+@pytest.mark.parametrize("pcp_size", [1, 2, 4, 8])
+@pytest.mark.parametrize("budget", [47, 128, 133, 256])
+def test_pcp_trim_respects_worst_case_padding(pcp_size, budget):
+    from vllm.v1.core.sched.scheduler import _pcp_guarantees_trim
+
+    # Compare the closed form to every possible co-scheduled token count.
+    for chunk in range(1, budget + 1):
+        expected = all(
+            SLIDING_WINDOW + extra < (chunk + extra + pcp_size - 1) // pcp_size
+            for extra in range(budget - chunk + 1)
+        )
+        assert _pcp_guarantees_trim(chunk, SLIDING_WINDOW, budget, pcp_size) == expected

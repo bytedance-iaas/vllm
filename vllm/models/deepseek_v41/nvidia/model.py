@@ -1330,6 +1330,23 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
         late_aux: list[torch.Tensor] = []
         if self.decoder_replay_layers is not None:
+            replay = self.decoder_replay_layers
+            if replay.write_only is True:
+                replay.write_only = False
+                assert replay.write_batch_kv is not None and residual is not None
+                replay.write_batch_kv(
+                    hidden_states,
+                    positions,
+                    local_input_ids,
+                    pre_mix,
+                    post_mix,
+                    res_mix,
+                    residual,
+                )
+                logger.info_once("Writing PCP boundary KV without intermediate replay.")
+                # The sampler and DSpark discard this step. Retain no
+                # artificial hidden states that could be mistaken for logits.
+                return residual.new_empty((0, residual.shape[-1])), late_aux
             hidden_states, pre_mix, *late_aux = self.decoder_replay_layers(
                 hidden_states,
                 positions,

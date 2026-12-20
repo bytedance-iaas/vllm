@@ -2119,6 +2119,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
+            if (
+                scheduler_output.pcp_next_chunk_window
+                and scheduler_output.skip_drafts
+                and self.pcp_manager is not None
+                and batch_desc.cg_mode == CUDAGraphMode.NONE
+                and self._can_skip_pcp_intermediate_restore(
+                    self.pcp_manager.global_batch, None, 0
+                )
+            ):
+                input_batch.pcp_next_chunk_window = (
+                    scheduler_output.pcp_next_chunk_window
+                )
             block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Mamba "align" pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
@@ -2503,10 +2515,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_hidden_states = hidden_states
         skip_restore = False
         if self.pcp_manager is not None:
+            next_window = input_batch.pcp_next_chunk_window
             input_batch = self.pcp_manager.global_batch
             skip_restore = self._can_skip_pcp_intermediate_restore(
                 input_batch, grammar_output, num_spec_tokens
             )
+            if next_window and not skip_restore:
+                raise RuntimeError(
+                    "PCP output required after discarding a prefill chunk"
+                )
             if not skip_restore:
                 sampling_rows = None
                 logprobs = self.prompt_logprobs_worker
