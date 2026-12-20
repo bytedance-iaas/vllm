@@ -58,6 +58,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pcp_sender import (
     PCPRelayLedger,
     PCPSenderAssignments,
     PCPSenderDirectory,
+    PCPWriterHistory,
     WriterUnsettledError,
     resolve_sender_devices,
 )
@@ -875,6 +876,28 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         self.scheduler_transfer_group_ids: tuple[int, ...] = ()
         self.pcp_sender_ranks: dict[TransferId, int] = {}
         self.pcp_retired_transfers: set[TransferId] = set()
+        self.pcp_writer_step = 0
+        self.pcp_writers: tuple[ReqId, ...] = ()
+        self.pcp_terminal_steps: dict[ReqId, int] = {}
+
+    def set_pcp_writers(self, output: SchedulerOutput) -> None:
+        state = output.kv_connector_block_state
+        if state is not None and state.writer_step:
+            self.pcp_writer_step = state.writer_step
+            self.pcp_writers = tuple(output.num_scheduled_tokens)
+
+    def committed_writes(self) -> dict[ReqId, int]:
+        """Reject the entire shortcut on any unmatched or still-live writer."""
+        expected = {
+            req_id
+            for req_id, (_, blocks) in self.reqs_to_send.items()
+            if blocks and req_id not in self.reqs_without_blocks
+        }
+        if expected != self.pcp_terminal_steps.keys() or not expected.isdisjoint(
+            self.pcp_writers
+        ):
+            return {}
+        return self.pcp_terminal_steps
 
     def add_new_req(
         self,
@@ -919,6 +942,7 @@ def _pcp_sender_devices(vllm_config: VllmConfig) -> tuple[str, ...] | None:
 
 class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     _cache_hit_source = CacheHitSource.P2P
+    _writer_history: PCPWriterHistory[torch.cuda.Event] | None = None
 
     def __init__(
         self,
@@ -940,15 +964,15 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
             )
         )
         if type(self._publish_with_previous_fence) is not bool or (
-            self._publish_with_previous_fence
-            and (
-                not self._fence_pcp_saves
-                or vllm_config.scheduler_config.async_scheduling
-            )
+            self._publish_with_previous_fence and not self._fence_pcp_saves
         ):
-            raise ValueError(
-                "Early terminal publication requires synchronous Full-Prefill PCP"
-            )
+            raise ValueError("Early terminal publication requires Full-Prefill PCP")
+        if (
+            self._publish_with_previous_fence
+            and vllm_config.scheduler_config.async_scheduling
+            and role == KVConnectorRole.WORKER
+        ):
+            self._writer_history = PCPWriterHistory(vllm_config.max_concurrent_batches)
         self._previous_writer_fence: torch.cuda.Event | None = None
         self._published_before_forward = False
         self._verify_after_forward: Future[torch.cuda.Event] | None = None
@@ -1149,14 +1173,20 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         if not self._publish_with_previous_fence:
             return
         self._published_before_forward = False
-        if self._previous_writer_fence is not None:
+        fence = self._previous_writer_fence
+        if self._writer_history is not None:
+            assert isinstance(connector_metadata, MooncakeConnectorMetadata)
+            fence = self._writer_history.lookup(connector_metadata.committed_writes())
+            if fence is not None:
+                logger.info_once("PCP committed KV matched an async writer event")
+        if fence is not None:
             if (
                 ENGINE_LEVEL == ObsLevel.L3_CANARY
                 and self.connector_worker is not None
                 and self.connector_worker.is_sender_worker
             ):
                 self._verify_after_forward = Future()
-            self._publish_saves(self._previous_writer_fence)
+            self._publish_saves(fence)
             self._published_before_forward = True
 
     def wait_for_save(self):
@@ -1172,6 +1202,15 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
             # step's terminal metadata, which already owns pinned source pages.
             self._previous_writer_fence = torch.cuda.Event()
             self._previous_writer_fence.record()
+            if self._writer_history is not None:
+                metadata = self._connector_metadata
+                assert isinstance(metadata, MooncakeConnectorMetadata)
+                # With DSpark, finalize_step runs after the speculative writes.
+                self._writer_history.record(
+                    metadata.pcp_writer_step,
+                    metadata.pcp_writers,
+                    self._previous_writer_fence,
+                )
             if self._verify_after_forward is not None:
                 self._verify_after_forward.set_result(self._previous_writer_fence)
                 self._verify_after_forward = None
@@ -1263,6 +1302,14 @@ class MooncakeConnectorScheduler:
         )
         self.is_kv_consumer: bool = (
             vllm_config.kv_transfer_config.kv_role == "kv_consumer"
+        )
+        self._async_publish = (
+            self.is_kv_producer
+            and vllm_config.scheduler_config.async_scheduling
+            and vllm_config.kv_transfer_config.get_from_extra_config(
+                "early_pcp_terminal_publish", False
+            )
+            is True
         )
         self.is_dsv41_encoder_only_prefill = vllm_config.is_dsv41_encoder_only_prefill
         self.uses_dsv41_encoder_only_handoff = (
@@ -1513,6 +1560,9 @@ class MooncakeConnectorScheduler:
         ):
             meta.scheduler_transfer_group_ids = self.kv_cache_config.transfer_group_ids
 
+        if self._async_publish:
+            meta.set_pcp_writers(scheduler_output)
+
         # Loop through scheduled reqs and convert to PullReqMeta.
         if not self.is_kv_producer:
             for req_id, pending in self._reqs_need_recv.items():
@@ -1539,6 +1589,15 @@ class MooncakeConnectorScheduler:
                     )
                     if req_id in self._reqs_without_blocks:
                         self._pcp_assignments.finish(req_id)
+                if (
+                    self._async_publish
+                    and block_ids
+                    and req_id not in self._reqs_without_blocks
+                    and req_id in scheduler_output.finished_req_ids
+                    and req_id not in scheduler_output.num_scheduled_tokens
+                    and req.last_sched_seq
+                ):
+                    meta.pcp_terminal_steps[req_id] = req.last_sched_seq
                 meta.add_new_req(
                     request_id=req_id,
                     local_block_ids=block_ids,
@@ -3002,7 +3061,9 @@ class MooncakeConnectorWorker:
         *,
         terminal_tokens: list[str] | None = None,
     ) -> int:
-        start_time = time.perf_counter() if _TIME_TRANSFERS and runtime_details() else None
+        start_time = (
+            time.perf_counter() if _TIME_TRANSFERS and runtime_details() else None
+        )
         if terminal_tokens:
             from mooncake.engine import TransferNotify
 

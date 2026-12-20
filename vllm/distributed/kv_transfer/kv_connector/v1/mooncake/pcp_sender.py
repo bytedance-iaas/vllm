@@ -5,8 +5,51 @@
 
 import asyncio
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Generic, TypeVar
+
+_Fence = TypeVar("_Fence")
+
+
+class PCPWriterHistory(Generic[_Fence]):
+    """Bounded, single-stream write fences. Only the worker thread uses these."""
+
+    def __init__(self, max_steps: int):
+        self._steps: deque[tuple[int, tuple[str, ...], _Fence]] = deque(
+            maxlen=max_steps
+        )
+        self._last = 0
+
+    def record(self, step: int, writers: tuple[str, ...], fence: _Fence) -> None:
+        if not step:
+            return
+        if step <= self._last:
+            self._steps.clear()
+            return
+        self._last = step
+        self._steps.append((step, writers, fence))
+
+    def lookup(self, required: dict[str, int]) -> _Fence | None:
+        """Use the newest matching fence only if it covers the entire send."""
+        if not required:
+            return None
+        remaining = set(required)
+        newest = None
+        for step, writers, fence in reversed(self._steps):
+            for name in writers:
+                if name not in remaining:
+                    continue
+                # Only the latest local writer for each request is valid.
+                if required[name] != step:
+                    return None
+                if newest is None:
+                    newest = fence
+                remaining.remove(name)
+            if not remaining:
+                return newest
+        return None
 
 
 class SenderBindingError(RuntimeError):

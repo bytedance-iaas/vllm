@@ -32,7 +32,9 @@ from vllm.v1.observability.level import ObsLevel
 
 
 @pytest.mark.parametrize("canary", [False, True])
-def test_early_publication_consumes_the_preceding_step_writer_fence(monkeypatch, canary):
+def test_early_publication_consumes_the_preceding_step_writer_fence(
+    monkeypatch, canary
+):
     created = []
 
     def event():
@@ -121,7 +123,9 @@ def test_mooncake_canary_reads_actual_destination_and_checks_later_source(overwr
 
     assert bytes(destination) == bytes([1, 2, 3, 4])
     assert evidence["early_source_sha256"] == evidence["destination_sha256"]
-    later_matches = evidence["post_forward_source_sha256"] == evidence["destination_sha256"]
+    later_matches = (
+        evidence["post_forward_source_sha256"] == evidence["destination_sha256"]
+    )
     assert later_matches is not overwrite
     assert status == (-1 if overwrite else 0)
     event.synchronize.assert_called_once()
@@ -301,3 +305,79 @@ class TestPCPRelayLedger(TestCase):
         self.assertEqual(ledger.record("current", 0, ok=("a",)).ok, ("a",))
         with self.assertRaisesRegex(SenderBindingError, "settled request outcome"):
             ledger.record("current", 0, failed=("a",))
+
+
+def test_async_writer_uses_the_committed_step_before_later_work():
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pcp_sender import (
+        PCPWriterHistory,
+    )
+
+    history = PCPWriterHistory[str](2)
+    history.record(1, ("a", "b"), "fence1")
+    history.record(2, ("b", "c"), "fence2")
+    assert history.lookup({"a": 1}) == "fence1"
+    assert history.lookup({"b": 2}) == "fence2"
+    assert history.lookup({"a": 1, "c": 2}) == "fence2"
+    assert history.lookup({"a": 1, "b": 2}) == "fence2"
+    # An older write for this same ID cannot satisfy the later write.
+    assert history.lookup({"b": 1}) is None
+    assert history.lookup({"b": 2, "x": 2}) is None
+    assert history.lookup({"a": 0}) is None
+    assert history.lookup({}) is None
+    assert history.lookup({"a": 3}) is None
+    history.record(0, (), "no_forward")
+    assert history.lookup({"a": 1}) == "fence1"
+    history.record(3, ("d",), "fence3")
+    assert history.lookup({"a": 1}) is None
+    assert history.lookup({"d": 3}) == "fence3"
+
+
+def test_async_writer_rejects_duplicate_or_reversed_steps():
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pcp_sender import (
+        PCPWriterHistory,
+    )
+
+    history = PCPWriterHistory[str](2)
+    history.record(8, ("a",), "old")
+    history.record(8, ("a",), "ambiguous")
+    assert history.lookup({"a": 8}) is None
+    history.record(9, ("b",), "new")
+    assert history.lookup({"b": 9}) == "new"
+    history.record(7, ("c",), "stale")
+    assert history.lookup({"b": 9}) is None
+    assert history.lookup({"c": 7}) is None
+
+
+def test_async_writer_requires_a_complete_retired_batch():
+    from vllm.v1.core.sched.output import KVConnectorBlockState, SchedulerOutput
+
+    batch = SchedulerOutput.make_empty()
+    batch.num_scheduled_tokens = {"live": 19}
+    batch.total_num_scheduled_tokens = 19
+    blocks = {"live": ([31, 12],)}
+    batch.kv_connector_block_state = KVConnectorBlockState(
+        req_ids=set(blocks),
+        resolve_block_ids=blocks.__getitem__,
+        boundary_state_offloads={},
+        writer_step=8,
+    )
+    meta = MooncakeConnectorMetadata()
+    meta.set_pcp_writers(batch)
+    assert meta.pcp_writer_step == 8
+    assert meta.pcp_writers == ("live",)
+    meta.reqs_to_send = {
+        "a": ("ta", [[3], [4]]),
+        "new": ("tn", []),
+        "empty": ("te", [[], []]),
+    }
+    meta.reqs_without_blocks.add("empty")
+    assert meta.committed_writes() == {}
+    meta.pcp_terminal_steps["a"] = 7
+    assert meta.committed_writes() == {"a": 7}
+    meta.reqs_to_send["other"] = ("to", [[5]])
+    assert meta.committed_writes() == {}
+    meta.pcp_terminal_steps["other"] = 6
+    assert meta.committed_writes() == {"a": 7, "other": 6}
+    meta.reqs_to_send["live"] = ("tl", [[31, 12]])
+    meta.pcp_terminal_steps["live"] = 7
+    assert meta.committed_writes() == {}
