@@ -31,6 +31,7 @@ from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_post_tilelang,
     mhc_pre_delayed_tilelang,
     supports_dsv41_sm120_mhc_tuning,
+    use_mhc_post_collapse,
 )
 from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
 from vllm.model_executor.layers.fused_moe import (
@@ -411,7 +412,10 @@ class DeepseekV4DecoderLayer(nn.Module):
                 _MHC_POST_TILELANG_KERNEL,
                 mhc_fused_post_pre_splits,
             )
-            from vllm.model_executor.kernels.mhc.warmup import MHC_PRE_NORM_KERNEL
+            from vllm.model_executor.kernels.mhc.warmup import (
+                MHC_POST_COLLAPSE_KERNEL,
+                MHC_PRE_NORM_KERNEL,
+            )
             from vllm.utils.deep_gemm import is_deep_gemm_supported
 
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -481,13 +485,33 @@ class DeepseekV4DecoderLayer(nn.Module):
             split_modes = (
                 ("fused", "stats", "input") if mhc_stream is not None else ("fused",)
             )
+            warm_post_collapse = (
+                use_mhc_post_collapse(
+                    torch.device(vllm_config.device_config.device),
+                    self.hidden_size,
+                    self.hc_mult,
+                    max_tokens,
+                )
+                and is_deep_gemm_supported()
+            )
+            if warm_post_collapse:
+                MHC_POST_COLLAPSE_KERNEL.register_warmup(norm_eps=self.rms_norm_eps)
             for variant in variants:
-                for split_mode in split_modes:
+                modes = split_modes
+                post_collapse = (
+                    warm_post_collapse
+                    and variant["use_pre_mix_in"]
+                    and not variant.get("write_aux", False)
+                )
+                if post_collapse and "stats" not in modes:
+                    modes = (*modes, "stats")
+                for split_mode in modes:
                     MHC_PRE_NORM_KERNEL.register_warmup(
                         split_mode=split_mode,
                         max_tokens=(
                             max_tokens
                             if split_mode == "fused"
+                            or (post_collapse and split_mode == "stats")
                             else min(max_tokens, MHC_OVERLAP_MAX_TOKENS)
                         ),
                         hidden_size=self.hidden_size,

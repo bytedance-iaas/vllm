@@ -817,6 +817,107 @@ def mhc_fused_tilelang(
 
 
 @tilelang_jit
+def mhc_post_collapse_sm120(
+    comb_mix,
+    residual,
+    post_mix,
+    x,
+    residual_out,
+    pre_mix,
+    norm_weight,
+    layer_input,
+    norm_eps: float,
+):
+    """Update HC4 residuals and consume their BF16 values before eviction.
+
+    With delayed pre-mixing, the caller already has the coefficients needed
+    for the next input. The independent projection still consumes residual_out.
+    """
+    n = T.dynamic("num_tokens")
+    hidden = 5120
+    chunk = 1024
+    threads = 64
+    comb_mix: T.Tensor((n, 4, 4), T.float32)  # type: ignore[no-redef]
+    residual: T.Tensor((n, 4, hidden), T.bfloat16)  # type: ignore[no-redef]
+    post_mix: T.Tensor((n, 4), T.float32)  # type: ignore[no-redef]
+    x: T.Tensor((n, hidden), T.bfloat16)  # type: ignore[no-redef]
+    residual_out: T.Tensor((n, 4, hidden), T.bfloat16)  # type: ignore[no-redef]
+    pre_mix: T.Tensor((n, 4), T.float32)  # type: ignore[no-redef]
+    norm_weight: T.Tensor((hidden,), T.bfloat16)  # type: ignore[no-redef]
+    layer_input: T.Tensor((n, hidden), T.bfloat16)  # type: ignore[no-redef]
+
+    with T.Kernel(n, threads=threads) as row:
+        if ENABLE_PDL:
+            T.pdl_sync()
+        comb = T.alloc_fragment((4, 4), T.float32)
+        post = T.alloc_fragment(4, T.float32)
+        pre = T.alloc_fragment(4, T.float32)
+        T.copy(comb_mix[row, 0, 0], comb)
+        T.copy(post_mix[row, 0], post)
+        T.copy(pre_mix[row, 0], pre)
+        staged = T.alloc_shared(hidden, T.bfloat16)
+        sumsq = T.alloc_fragment(chunk, T.float32)
+        # Match the 64 collapse threads in mhc_pre_big_fuse_with_norm_tilelang.
+        # A different vector width changes the FP32 reduction order.
+        T.annotate_layout(
+            {
+                sumsq: T.Fragment(
+                    [chunk],
+                    forward_thread_fn=lambda u: (u // 8) % threads,
+                    forward_index_fn=lambda u: (u // (threads * 8)) * 8 + u % 8,
+                )
+            }
+        )
+        T.clear(sumsq)
+        for i in T.Pipelined(hidden // chunk, num_stages=2):
+            res_shared = T.alloc_shared((4, chunk), T.bfloat16)
+            x_shared = T.alloc_shared(chunk, T.bfloat16)
+            res = T.alloc_fragment((4, chunk), T.float32)
+            inputs = T.alloc_fragment(chunk, T.float32)
+            update = T.alloc_fragment((4, chunk), T.float32)
+            rounded = T.alloc_fragment((4, chunk), T.bfloat16)
+            T.copy(residual[row, 0, i * chunk], res_shared)
+            T.copy(x[row, i * chunk], x_shared)
+            T.copy(res_shared, res)
+            T.copy(x_shared, inputs)
+            for j in T.unroll(4):
+                for h in T.Parallel(chunk):
+                    update[j, h] = post[j] * inputs[h]
+                for k in T.unroll(4):
+                    for h in T.Parallel(chunk):
+                        update[j, h] += comb[k, j] * res[k, h]
+            T.copy(update, rounded)
+            T.copy(rounded, residual_out[row, 0, i * chunk])
+            # Preserve both rounding boundaries, before collapse and before RMS.
+            collapsed = T.alloc_fragment(chunk, T.float32)
+            T.clear(collapsed)
+            for j in T.unroll(4):
+                for h in T.Parallel(chunk):
+                    collapsed[h] += pre[j] * T.float32(rounded[j, h])
+            values = T.alloc_fragment(chunk, T.bfloat16)
+            T.copy(collapsed, values)
+            for h in T.Parallel(chunk):
+                val = T.float32(values[h])
+                sumsq[h] += val * val
+                staged[i * chunk + h] = values[h]
+        total = T.alloc_fragment(1, T.float32)
+        T.reduce_sum(sumsq, total, dim=0)
+        scale = T.alloc_fragment(1, T.float32)
+        scale[0] = T.rsqrt(total[0] / hidden + norm_eps)
+        for i in T.Pipelined(hidden // chunk, num_stages=2):
+            w_shared = T.alloc_shared(chunk, T.bfloat16)
+            weight = T.alloc_fragment(chunk, T.float32)
+            out = T.alloc_fragment(chunk, T.float32)
+            T.copy(norm_weight[i * chunk], w_shared)
+            T.copy(w_shared, weight)
+            for h in T.Parallel(chunk):
+                out[h] = staged[i * chunk + h] * scale[0] * weight[h]
+            T.copy(out, layer_input[row, i * chunk])
+        if ENABLE_PDL:
+            T.pdl_trigger()
+
+
+@tilelang_jit
 def mhc_post_tilelang(
     a,
     b,

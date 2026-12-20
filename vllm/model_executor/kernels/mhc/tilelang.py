@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 
+from vllm import envs
 from vllm.utils.math_utils import cdiv
+from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -24,6 +26,19 @@ def supports_dsv41_sm120_mhc_tuning(
             ),
         )
     )
+
+
+def use_mhc_post_collapse(
+    device: torch.device, hidden_size: int, hc_mult: int, num_tokens: int
+) -> bool:
+    if not envs.VLLM_DSV41_PCP_MHC_FUSED_INPUT or not supports_dsv41_sm120_mhc_tuning(
+        device, hidden_size, hc_mult
+    ):
+        return False
+    # One CTA per token. For fewer than three waves the extra work per
+    # CTA costs more than rereading the residual in the projection epilogue.
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return num_tokens >= 3 * num_compute_units(index)
 
 
 def _hc_prenorm_gemm_outputs(
@@ -340,6 +355,7 @@ def mhc_fused_post_pre_delayed_tilelang(
         mhc_pre_big_fuse_tilelang,
     )
     from vllm.model_executor.kernels.mhc.warmup import (
+        MHC_POST_COLLAPSE_KERNEL,
         MHC_PRE_NORM_KERNEL,
         compute_mhc_pre_num_splits,
     )
@@ -392,12 +408,17 @@ def mhc_fused_post_pre_delayed_tilelang(
             aux,
         )
 
+    if norm_weight is not None:
+        assert norm_weight.shape == (hidden_size,)
+        assert norm_weight.dtype == torch.bfloat16 and norm_weight.is_contiguous()
+
     tune_sm120 = tune_sm120 and supports_dsv41_sm120_mhc_tuning(
         residual.device, hidden_size, hc_mult
     )
     fused_config = mhc_fused_post_pre_split_config(
         num_tokens, hidden_size, hc_mult, tune_sm120
     )
+    collapsed = False
     if fused_config is not None:
         mixes, sqrsum, residual_cur = _MHC_FUSED_TILELANG_KERNEL(
             comb_res_mix,
@@ -412,19 +433,39 @@ def mhc_fused_post_pre_delayed_tilelang(
         )
     else:
         residual_cur = torch.empty_like(residual)
-        _MHC_POST_TILELANG_KERNEL(
-            comb_res_mix,
-            residual,
-            post_layer_mix.view(num_tokens, hc_mult),
-            x,
-            residual_cur,
-            hc_mult,
-            hidden_size,
-            tile_hidden=tune_sm120 and num_tokens == 40,
-        )
+        use_deep_gemm = is_deep_gemm_supported()
+        if (
+            not capture_aux
+            and pre_mix is not None
+            and norm_weight is not None
+            and use_deep_gemm
+            and use_mhc_post_collapse(residual.device, hidden_size, hc_mult, num_tokens)
+        ):
+            MHC_POST_COLLAPSE_KERNEL(
+                comb_res_mix,
+                residual,
+                post_layer_mix.view(num_tokens, hc_mult),
+                x,
+                residual_cur,
+                pre_mix,
+                norm_weight,
+                layer_input,
+                norm_eps=norm_eps,
+            )
+            collapsed = True
+        else:
+            _MHC_POST_TILELANG_KERNEL(
+                comb_res_mix,
+                residual,
+                post_layer_mix.view(num_tokens, hc_mult),
+                x,
+                residual_cur,
+                hc_mult,
+                hidden_size,
+                tile_hidden=tune_sm120 and num_tokens == 40,
+            )
         # The delayed epilogue is compiled per bucketed split count, so the
         # projection has to use the same bucket rather than the raw estimate.
-        use_deep_gemm = is_deep_gemm_supported()
         n_splits = (
             compute_mhc_pre_num_splits(input_size, num_tokens) if use_deep_gemm else 1
         )
@@ -458,8 +499,6 @@ def mhc_fused_post_pre_delayed_tilelang(
         aux,
     )
     if norm_weight is not None:
-        assert norm_weight.shape == (hidden_size,)
-        assert norm_weight.dtype == torch.bfloat16 and norm_weight.is_contiguous()
         MHC_PRE_NORM_KERNEL(
             mixes,
             sqrsum,
@@ -485,6 +524,7 @@ def mhc_fused_post_pre_delayed_tilelang(
             save_pre_mix=True,
             rms_numel=input_size,
             write_aux=capture_aux,
+            split_mode="stats" if collapsed else "fused",
         )
         return outputs
     mhc_pre_big_fuse_tilelang(

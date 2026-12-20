@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     VLLM_XLA_CHECK_RECOMPILATION: bool = False
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_DSV41_PAGED_FP4_INDEXER: bool = False
+    VLLM_DSV41_PCP_MHC_FUSED_INPUT: bool = False
     VLLM_DSV41_PCP_SHARD_INDEXER: bool = False
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_ADAPTIVE_VERIFICATION_POST_DP_REFILL: bool = False
@@ -1116,6 +1117,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_DSV41_PAGED_FP4_INDEXER", "0"))
     ),
     # Distribute a single replay owner's MXFP4 publisher across replicated KV.
+    # For SM120 PCP prefill with delayed mHC, compute the normalized
+    # input while the rounded residual is still resident.
+    "VLLM_DSV41_PCP_MHC_FUSED_INPUT": lambda: bool(
+        int(os.getenv("VLLM_DSV41_PCP_MHC_FUSED_INPUT", "0"))
+    ),
     "VLLM_DSV41_PCP_SHARD_INDEXER": lambda: bool(
         int(os.getenv("VLLM_DSV41_PCP_SHARD_INDEXER", "0"))
     ),
