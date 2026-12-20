@@ -141,26 +141,39 @@ class _EicReadProgress:
             self.recovered_gap = max(self.recovered_gap, now - self.last_verified_at)
         self.last_verified_at = now
 
-    def retry_at(self, now: float, total: int, verified: int) -> float | None:
+    def retry_at(
+        self, now: float, total: int, verified: int, *, running: bool = False
+    ) -> float | None:
         """Keep useful in-flight reads inside their original economic budget."""
         staged = len(self.keys)
         # A missing first batch leaves the contiguous prefix empty even
         # when most pages passed validation. Use those pages as evidence
         # of progress only; they cannot be published across a gap.
         has_progress = verified > 0 or 2 * staged > total
-        if self.recovery_window is not None and has_progress and 2 * verified <= total:
+        if self.recovery_window is not None and 2 * verified <= total:
+            soft, hard = self.recovery_window
+            until = soft + min(soft - self.started_at, _V5_PROGRESS_STALL_SECONDS)
+            if not has_progress:
+                # A shared storage stall can delay all first batches together.
+                # Only an executing read may wait once without positive evidence.
+                # Reserve at least half its original economic budget for recovery.
+                if (
+                    running
+                    and now < until
+                    and until - self.started_at <= (hard - self.started_at) / 2
+                ):
+                    return until
+                return None
             # Only a minority is usable. A retrying SDK batch can block an
             # otherwise fast read. Reserve the projected service time of
             # missing pages at the verified rate, using only observations
             # from this job. Charge the whole wait to the remaining prefix.
-            soft, hard = self.recovery_window
             if verified <= staged < total and self.last_verified_at > self.started_at:
                 elapsed = self.last_verified_at - self.started_at
                 remaining = elapsed * (total - staged) / staged
                 marginal = (hard - self.started_at) * (total - verified) / total
                 # Anchor at the original soft limit. Neither another poll
                 # nor another successful batch can reset this window.
-                until = soft + min(soft - self.started_at, _V5_PROGRESS_STALL_SECONDS)
                 if now < until and until + remaining <= self.started_at + marginal:
                     return until
 
@@ -2693,7 +2706,10 @@ class EicTierManager(SecondaryTierManager):
                     prefix = self._verified_prefix(job.req_context, pages, loaded)
                     with progress.lock:
                         retry_at = progress.retry_at(
-                            time.monotonic(), len(job.keys), len(prefix)
+                            time.monotonic(),
+                            len(job.keys),
+                            len(prefix),
+                            running=future.running(),
                         )
                     if retry_at is not None:
                         self._pending[job_id] = job, future, retry_at

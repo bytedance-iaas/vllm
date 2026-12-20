@@ -914,6 +914,86 @@ def test_parallel_read_recovery_preserves_prefix_and_slot_lifetime(
             release.set()
 
 
+@pytest.mark.parametrize(
+    "transfer_only_manager",
+    [{"read_lanes": 2, "batch_chunks": 1, "read_recompute_tokens_per_second": 120}],
+    indirect=True,
+)
+@pytest.mark.parametrize("end", ["complete", "expired", "cancel"])
+def test_first_read_window_handles_stalled_lanes(
+    transfer_only_manager, monkeypatch, end
+):
+    from vllm.v1.kv_offload.tiering import eic
+
+    manager = transfer_only_manager
+    tier = manager.secondary_tiers[0]
+    ctx = ReqContext(req_id="first", prompt_tokens=768)
+    keys = [make_offload_key(bytes([i]), 4) for i in range(5)]
+    for i, key in enumerate(keys, start=1):
+        ctx.set_offload_key_position(key, i * 128)
+    job = TransferJob(1, keys, np.arange(5), True, ctx)
+    now = 10.0
+    clock = SimpleNamespace(**vars(time))
+    clock.monotonic = lambda: now
+    monkeypatch.setattr(eic, "time", clock)
+    started = [threading.Event() for _ in range(2)]
+    release = threading.Event()
+
+    def load(lane, pages, deadline, *, observed_job):
+        (page,) = pages
+        key, index = page[1][4]
+        if index < 2:
+            started[index].set()
+            assert release.wait(5)
+        return [key], 8
+
+    monkeypatch.setattr(tier, "_load_page_batch", load)
+    with manager.lock:
+        try:
+            tier._submit(job, load=True)
+            _, future, soft = tier._pending[1]
+            assert all(event.wait(2) for event in started)
+            now = soft + 0.01
+            assert list(tier.get_finished_jobs()) == []
+            until = tier._pending[1][2]
+            assert now < until <= soft + 0.30
+            assert tier._pending_reads == 1
+            if end == "complete":
+                release.set()
+                future.result(timeout=3)
+                (result,) = tier.get_finished_jobs()
+                assert result.success and sorted(result.successful_keys) == sorted(keys)
+            else:
+                if end == "cancel":
+                    ctx.request_finished = True
+                else:
+                    now = until + 0.01
+                (result,) = tier.get_finished_jobs()
+                assert result.successful_keys == ()
+                assert not result.deferred_release.is_set()
+                assert tier._pending_reads == 1
+                release.set()
+                future.result(timeout=3)
+                assert list(tier.get_finished_jobs()) == []
+                assert result.deferred_release.is_set()
+            assert tier._pending_reads == 0
+        finally:
+            release.set()
+
+
+def test_stalled_read_requires_active_work_and_economic_headroom():
+    progress = _EicReadProgress(started_at=2.0, recovery_window=(2.4, 3.6))
+    for staged in [0, 3, 8]:
+        progress.keys = [make_offload_key(bytes([i]), 4) for i in range(staged)]
+        assert progress.retry_at(2.41, 16, 0, running=False) is None
+        assert progress.retry_at(2.41, 16, 0, running=True) == pytest.approx(2.7)
+        assert progress.retry_at(2.71, 16, 0, running=True) is None
+    progress.recovery_window = (2.4, 3.3)
+    assert progress.retry_at(2.41, 16, 0, running=True) is None
+    progress.recovery_window = None
+    assert progress.retry_at(2.41, 16, 0, running=True) is None
+
+
 def test_read_without_prefix_requires_majority_and_one_bounded_wait():
     progress = _EicReadProgress(started_at=1.0, recovery_window=(1.4, 2.0))
     progress.keys.extend(make_offload_key(bytes([i]), 4) for i in range(8, 16))
