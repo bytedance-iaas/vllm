@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import struct
 import time
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -79,41 +80,60 @@ def _gather(group, item):
 
 
 class _TileFence:
-    """Publish IPC event records only to the ranks that will wait on them.
+    """Coordinate job votes across the engine and IPC events per switch.
 
-    One byte per writer, on separate cache lines. After publishing phase N
-    a worker cannot finish N+1 until everyone has at least published N+1.
-    A reader waiting at N may therefore see N or N+1, even across wrap.
-    CUDA events still carry the device ordering and payload visibility.
+    The counters are independent. For either sequence a writer cannot
+    finish phase N+1 until every member has published N+1, so a reader
+    waiting for N may see N or N+1, even across wrap. The payload for N
+    can safely be reused at N+2. CUDA events still order device accesses.
     """
 
     _LINE = 64
+    _VOTE = struct.Struct("<qq8s")
 
     def __init__(self, ring: ShmRingBuffer, rank: int, peers: tuple[int, ...]):
         self.ring = ring
         self.offset = self._LINE * rank
         self.peers = [self._LINE * p for p in peers]
-        self.phase = 0
-        # Access the mapping at setup so attach failures are collective.
+        self.voters = [self._LINE * p for p in range(ring.max_chunks) if p != rank]
+        self.phase = self.job_phase = 0
+        # Touch only our own line. Byte 0 is for tile events, byte 1 for
+        # job publication. Alternating signatures start at bytes 8 and 32.
         assert ring.shared_memory.buf is not None
-        ring.shared_memory.buf[self.offset] = 0
+        ring.shared_memory.buf[self.offset : self.offset + 2] = bytes(2)
 
     def publish(self) -> None:
+        self.phase = (self.phase + 1) & 255
+        self._publish(0, self.phase, self.peers)
+
+    def agree(self, job_id: int, count: int, digest: bytes) -> bool:
         buf = self.ring.shared_memory.buf
         assert buf is not None
-        self.phase = (self.phase + 1) & 255
+        vote = self._VOTE.pack(job_id, count, digest)
+        self.job_phase = (self.job_phase + 1) & 255
+        slot = 8 + (self.job_phase & 1) * self._VOTE.size
+        start = self.offset + slot
+        buf[start : start + len(vote)] = vote
+        self._publish(1, self.job_phase, self.voters)
+        return count >= 0 and all(
+            buf[p + slot : p + slot + len(vote)] == vote for p in self.voters
+        )
+
+    def _publish(self, flag: int, phase: int, peers: list[int]) -> None:
+        buf = self.ring.shared_memory.buf
+        assert buf is not None
         memory_fence()
-        buf[self.offset] = self.phase
+        buf[self.offset + flag] = phase
         memory_fence()
-        valid = (self.phase, (self.phase + 1) & 255)
+        valid = (phase, (phase + 1) & 255)
         start = time.monotonic()
-        for peer in self.peers:
-            while buf[peer] not in valid:
+        for peer in peers:
+            while buf[peer + flag] not in valid:
                 elapsed = time.monotonic() - start
                 if elapsed >= 10.0:
                     # The IPC streams may already have enqueued writes.
                     # Local fallback after this point would race those writes.
-                    raise TimeoutError("PCP tile event publication stalled")
+                    raise TimeoutError("PCP peer publication stalled")
                 if elapsed > 0.0002:
                     os.sched_yield()
                 memory_fence()
@@ -266,10 +286,6 @@ class PeerPageExchange:
         self.imports: list[int] = []
         self.events: list[torch.cuda.Event] = []
         self.waits: list[list[torch.cuda.Event]] = [[], []]
-        self.check = torch.empty(3, dtype=torch.int64, device="cpu")
-        self.checks = [
-            torch.empty_like(self.check) for _ in range(dist.get_world_size(group))
-        ]
 
     def agree(self, job_id: int, slots: np.ndarray, eligible: bool) -> bool:
         from hashlib import blake2b
@@ -277,13 +293,8 @@ class PeerPageExchange:
         # Never share destinations. Verify that the source slots in the
         # broadcast job still match, including any change to fragmentation.
         digest = blake2b(slots, digest_size=8).digest()
-        self.check.numpy()[:] = (
-            job_id,
-            len(slots) if eligible else -1,
-            int.from_bytes(digest, "little", signed=True),
-        )
-        dist.all_gather(self.checks, self.check, group=self.group)
-        return eligible and all(torch.equal(self.check, x) for x in self.checks)
+        assert self.fence is not None
+        return self.fence.agree(job_id, len(slots) if eligible else -1, digest)
 
     def _check(self, err) -> None:
         if err != self.runtime.cudaError_t.cudaSuccess:

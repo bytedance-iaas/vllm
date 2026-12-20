@@ -170,3 +170,47 @@ def test_peer_tile_event_phase_wrap_and_next_publication(monkeypatch):
     # The phase from a missing peer must not release any new work.
     with pytest.raises(TimeoutError, match="publication stalled"):
         fence.publish()
+
+
+def test_peer_vote_wrap_lag_and_negative_votes(monkeypatch):
+    from itertools import count
+    from types import SimpleNamespace
+
+    from vllm.v1.kv_offload.cpu import peer_staging as peer
+
+    # Rank 2 is in a different switch group. It participates in votes,
+    # never in this writer's CUDA publication sequence.
+    ring = peer.ShmRingBuffer(2, peer._TileFence._LINE, 3)
+    fence = peer._TileFence(ring, 0, (1,))
+    buf = ring.shared_memory.buf
+    assert buf is not None
+    ticks = count(0, 11)
+    monkeypatch.setattr(peer, "time", SimpleNamespace(monotonic=ticks.__next__))
+    signed = fence._VOTE
+    for i in range(1, 780):
+        job, n, digest = i, 512, i.to_bytes(8, "little")
+        slot = 8 + signed.size * (i % 2)
+        other_slot = 8 + signed.size * (1 - i % 2)
+        signed.pack_into(buf, 64 + slot, job, n, digest)
+        buf[65] = i & 255
+        mode = i % 6
+        signed.pack_into(
+            buf,
+            128 + slot,
+            job + (mode == 1),
+            -1 if mode == 2 else n,
+            bytes(8) if mode == 3 else digest,
+        )
+        # A faster writer has already entered the next vote.
+        signed.pack_into(buf, 128 + other_slot, job + 1, 37, bytes(8))
+        buf[129] = (i + 1) & 255
+        assert fence.agree(job, -1 if mode == 4 else n, digest) is (mode in (0, 5))
+        assert buf[1] == (i & 255)
+        if i % 3:
+            buf[64] = (fence.phase + 1) & 255
+            fence.publish()
+            assert buf[1] == (i & 255)
+
+    # A missing voter fails the entire exchange, even on a negative vote.
+    with pytest.raises(TimeoutError, match="publication stalled"):
+        fence.agree(780, -1, bytes(8))
