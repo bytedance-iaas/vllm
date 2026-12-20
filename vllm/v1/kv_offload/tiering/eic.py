@@ -958,10 +958,7 @@ class EicTierManager(SecondaryTierManager):
         return self._prefix + key.hex() + suffix
 
     def _key_vector(self, names: Iterable[str]):
-        vector = self._sdk.StringVector()
-        for name in names:
-            vector.append(name)
-        return vector
+        return self._sdk.StringVector(names)
 
     def _keys(self, keys: Iterable[OffloadKey], replicas: Iterable[bool]):
         return self._key_vector(
@@ -981,17 +978,17 @@ class EicTierManager(SecondaryTierManager):
         return f"{self._prefix}page:{digest.hex()}"
 
     def _outcomes(
-        self, status, outcome, count: int, *, missing_ok: bool, retryable=()
+        self, status, entries: list, count: int, *, missing_ok: bool, retryable=()
     ) -> list[bool]:
         code = self._sdk.StatusCode
-        entries = list(outcome.status_codes)
+        success = code.SUCCESS
         allowed = (code.SUCCESS, code.PARTIAL_FAILED, code.KEY_NOT_EXIST)
         item_failures = (code.KEY_NOT_EXIST, *retryable)
         partial_batch = (
             missing_ok
             and status == code.FAILED
             and any(item in item_failures for item in entries)
-            and all(item == code.SUCCESS or item in item_failures for item in entries)
+            and all(item == success or item in item_failures for item in entries)
         )
         if len(entries) != count or (status not in allowed and not partial_batch):
             status_counts = Counter(getattr(item, "name", item) for item in entries)
@@ -999,7 +996,7 @@ class EicTierManager(SecondaryTierManager):
                 f"EIC batch error {status}, outcomes={len(entries)}/{count}, "
                 f"per-key statuses={dict(status_counts)}"
             )
-        return [item == code.SUCCESS for item in entries]
+        return [item == success for item in entries]
 
     @staticmethod
     def _deadline(timeout_ms: int) -> float | None:
@@ -1047,20 +1044,25 @@ class EicTierManager(SecondaryTierManager):
                     3 * timeout // 4 if retryable and timeout >= 20 else timeout
                 )
             status, result = client.storage.mexist(self._key_vector(names), option)
+            # The binding materializes a Python list on each property read.
+            # Keep the same reply for validation, misses and retry selection.
+            entries = result.status_codes
             hits = self._outcomes(
-                status, result, len(names), missing_ok=True, retryable=retryable
+                status, entries, len(names), missing_ok=True, retryable=retryable
             )
             if confirmed_absent is not None:
                 assert not retry_transient
                 self._remaining_ms(deadline)
-                confirmed_absent.update(
-                    name
-                    for name, item in zip(names, result.status_codes, strict=True)
-                    if item == self._sdk.StatusCode.KEY_NOT_EXIST
-                )
-            retry_indices = [
-                i for i, item in enumerate(result.status_codes) if item in retryable
-            ]
+                if not all(hits):
+                    missing = self._sdk.StatusCode.KEY_NOT_EXIST
+                    confirmed_absent.update(
+                        name
+                        for name, item in zip(names, entries, strict=True)
+                        if item == missing
+                    )
+            if not retryable or all(hits):
+                return hits
+            retry_indices = [i for i, item in enumerate(entries) if item in retryable]
             if not retry_indices:
                 return hits
             try:
@@ -1073,7 +1075,7 @@ class EicTierManager(SecondaryTierManager):
                 )
                 recovered = self._outcomes(
                     status,
-                    result,
+                    result.status_codes,
                     len(retry_indices),
                     missing_ok=True,
                     retryable=retryable,
@@ -1233,7 +1235,9 @@ class EicTierManager(SecondaryTierManager):
                 status, result = lane.client.storage.mset(vector, buffers, option)
         # The synchronous call owns its buffers until it returns, even if late.
         self._remaining_ms(deadline)
-        successes = self._outcomes(status, result, len(active), missing_ok=load)
+        successes = self._outcomes(
+            status, result.status_codes, len(active), missing_ok=load
+        )
         for success, (i, key, chunk, replica, spans, nbytes) in zip(
             successes, active, strict=True
         ):
@@ -1306,7 +1310,7 @@ class EicTierManager(SecondaryTierManager):
                 status, outcome = lane.client.storage.mset(vector, buffers, options)
         if not self._direct_pages:
             self._remaining_ms(deadline)
-        return self._outcomes(status, outcome, len(rows), missing_ok=load)
+        return self._outcomes(status, outcome.status_codes, len(rows), missing_ok=load)
 
     def _retryable_status_codes(self) -> tuple:
         code = self._sdk.StatusCode
@@ -1334,18 +1338,20 @@ class EicTierManager(SecondaryTierManager):
         # The blocking SDK call has returned. Reuse only the staging spans
         # that got transient errors, under the original job and byte lease.
         retryable = self._retryable_status_codes()
+        entries = outcome.status_codes
         if failures is not None:
+            success = self._sdk.StatusCode.SUCCESS
             failures.update(
                 (i, (str(status), str(code)))
-                for i, code in enumerate(outcome.status_codes)
-                if i < len(rows) and code != self._sdk.StatusCode.SUCCESS
+                for i, code in enumerate(entries)
+                if i < len(rows) and code != success
             )
         hits = self._outcomes(
-            status, outcome, len(rows), missing_ok=True, retryable=retryable
+            status, entries, len(rows), missing_ok=True, retryable=retryable
         )
-        retry_indices = [
-            i for i, item in enumerate(outcome.status_codes) if item in retryable
-        ]
+        if all(hits) or not retryable:
+            return hits
+        retry_indices = [i for i, item in enumerate(entries) if item in retryable]
         if not retry_indices:
             return hits
 
@@ -1360,17 +1366,16 @@ class EicTierManager(SecondaryTierManager):
             if remaining is not None:
                 options.timeout_ms = remaining
             status, _, outcome = lane.client.storage.mget(vector, options, buffers)
+            entries = outcome.status_codes
             recovered = self._outcomes(
-                status, outcome, len(retry_rows), missing_ok=True, retryable=retryable
+                status, entries, len(retry_rows), missing_ok=True, retryable=retryable
             )
         except (TimeoutError, RuntimeError) as exc:
             logger.warning(
                 "EIC v5 retry for %d read objects failed: %s", len(retry_rows), exc
             )
             return hits
-        for i, code, hit in zip(
-            retry_indices, outcome.status_codes, recovered, strict=True
-        ):
+        for i, code, hit in zip(retry_indices, entries, recovered, strict=True):
             hits[i] = hit
             if failures is not None:
                 if hit:
