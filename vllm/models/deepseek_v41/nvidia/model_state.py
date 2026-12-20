@@ -626,7 +626,9 @@ class DeepseekV41ModelState(DefaultModelState):
                 pcp.max_segments_per_rank
                 if pcp is not None and not for_capture
                 else None,
-                pcp_positions=PCPCachePositions()
+                pcp_positions=PCPCachePositions(
+                    max_segments_per_rank=pcp.max_segments_per_rank
+                )
                 if pcp is not None
                 and not for_capture
                 and cudagraph_mode == CUDAGraphMode.NONE

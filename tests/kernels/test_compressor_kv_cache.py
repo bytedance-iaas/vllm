@@ -153,6 +153,71 @@ def test_v41_pcp_swa_records(dist_init, rows, page_size, padding):
     )
     assert torch.equal(ref, actual)
 
+    # Each producer must still retain *all* local rows. The smaller case
+    # falls back when padding and per-record indices exceed a full gather.
+    actual.fill_(63)
+    starts = torch.tensor([0, rows - 17, rows], device="cuda", dtype=torch.int32)
+    gather_swa_records(
+        get_pcp_group(),
+        kv[:, :512],
+        positions,
+        slots,
+        cos,
+        view(actual),
+        query_start_loc=starts,
+        max_segments_per_rank=2,
+        window=128,
+    )
+    assert torch.equal(ref, actual)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.parametrize("page", [32, 64, 128])
+def test_v41_pcp_swa_publishes_only_segment_tails(page):
+    from vllm.models.deepseek_v41.nvidia.ops.pcp_swa import (
+        _pack_swa_tails,
+        _scatter_records,
+    )
+
+    # Two long segments, a short one, padding and one absent peer segment.
+    rows, keep = 1536, 256
+    starts = torch.tensor([0, 799, 821, 1504], device="cuda", dtype=torch.int32)
+    rng = torch.Generator(device="cuda").manual_seed(316)
+    producer = torch.randperm(2 * rows, device="cuda", generator=rng)
+    consumer = torch.randperm(2 * rows, device="cuda", generator=rng)
+    producer[rows + 749] = -1
+    consumer[rows + 815] = -1
+    stride = page * 132 + 128
+    source = torch.randint(
+        0,
+        100000,
+        (2 * rows // page, stride),
+        device="cuda",
+        dtype=torch.int32,
+        generator=rng,
+    )
+    target = torch.full_like(source, -1)
+    expected = target.clone()
+    packed = torch.empty((4 * keep, 136), device="cuda", dtype=torch.int32)
+    _pack_swa_tails[(packed.shape[0],)](
+        source, producer, starts, packed, rows, 3, keep, stride, page, num_warps=1
+    )
+    _scatter_records[(packed.shape[0],)](
+        packed, consumer, target, stride, page, 132, indexed=True, num_warps=1
+    )
+    # Invalid and absent records must not transmit stale data.
+    assert (packed[packed[:, 132] < 0, :132] == 0).all()
+    for end, size in [(799, keep), (821, 22), (1504, keep)]:
+        span = slice(rows + end - size, rows + end)
+        src, dst = producer[span], consumer[span]
+        good = (src >= 0) & (dst >= 0)
+        src, dst = src[good], dst[good]
+        columns = torch.arange(132, device="cuda")
+        i = dst[:, None] % page * 132 + columns
+        j = src[:, None] % page * 132 + columns
+        expected[dst[:, None] // page, i] = source[src[:, None] // page, j]
+    assert torch.equal(target, expected)
+
 
 @pytest.mark.skipif(
     not current_platform.is_device_capability(120), reason="SM120 Cake sources"
@@ -1268,9 +1333,14 @@ def test_v41_pcp_compressor_cache_writes(monkeypatch, rows_per_rank):
     local_latent = torch.arange(4 * n, dtype=torch.float32).view(n, 4)
     cache_positions = torch.arange(2 * n)
     published = []
-    monkeypatch.setattr(
-        pcp_swa, "gather_swa_records", lambda *args: published.append("swa")
-    )
+    starts = torch.tensor([0, n // 2, n], dtype=torch.int32)
+
+    def publish_swa(*args, query_start_loc, max_segments_per_rank, window):
+        assert query_start_loc is starts
+        assert max_segments_per_rank == 2 and window == 128
+        published.append("swa")
+
+    monkeypatch.setattr(pcp_swa, "gather_swa_records", publish_swa)
 
     def publish(layer, group, metadata, latent):
         assert latent is local_latent
@@ -1299,7 +1369,10 @@ def test_v41_pcp_compressor_cache_writes(monkeypatch, rows_per_rank):
     )
     metadata = {
         "swa": SimpleNamespace(
-            cache_positions=cache_positions, cache_slot_mapping=cache_positions
+            cache_positions=cache_positions,
+            cache_slot_mapping=cache_positions,
+            query_start_loc=starts,
+            pcp_max_segments_per_rank=2,
         )
     }
     attention = SimpleNamespace(
@@ -1315,6 +1388,7 @@ def test_v41_pcp_compressor_cache_writes(monkeypatch, rows_per_rank):
         head_dim=4,
         _wq_b_proj=lambda qr, scale: qr,
         _pack_swa_before_gather=True,
+        _pcp_swa_tail_window=128,
         _pack_pcp_kv=True,
         _swa_stream=None,
         compress_ratio=2,

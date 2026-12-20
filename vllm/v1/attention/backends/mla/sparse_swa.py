@@ -257,6 +257,9 @@ class DeepseekSparseSWAMetadata:
         default_factory=dict
     )
 
+    # A common upper bound across PCP ranks for causal, text-only segments.
+    pcp_max_segments_per_rank: int | None = None
+
     def get_prefill_chunk_plan(
         self,
         compress_ratio: int,

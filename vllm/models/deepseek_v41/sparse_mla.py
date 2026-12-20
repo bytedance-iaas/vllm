@@ -58,6 +58,9 @@ class PCPCachePositions:
 
     local: torch.Tensor | None = None
     gathered: torch.Tensor | None = None
+    # The full eager batch can bound the exchange. Replayed rows cannot
+    # inherit the original bound because they have a different layout.
+    max_segments_per_rank: int | None = None
 
     def get(self, positions: torch.Tensor) -> torch.Tensor:
         if self.gathered is None:
@@ -108,6 +111,12 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         metadata = super().build(common_prefix_len, cm, fast_build, replay_start)
         if self.pcp_size > 1:
             metadata.cache_slot_mapping = common_attn_metadata.slot_mapping
+            if (
+                pcp_positions is not None
+                and cm.causal is True
+                and self.max_image_tokens == 0
+            ):
+                metadata.pcp_max_segments_per_rank = pcp_positions.max_segments_per_rank
             assert cm.positions is not None
             metadata.cache_positions = (
                 pcp_positions.get(cm.positions)

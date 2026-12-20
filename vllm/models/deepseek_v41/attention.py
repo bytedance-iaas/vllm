@@ -617,6 +617,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             ),
             bounded_replay=swa_bounded_replay,
         )
+        self._pcp_swa_tail_window = (
+            self.window_size
+            if self._pack_swa_before_gather
+            and swa_bounded_replay
+            and os.getenv("VLLM_DSV41_PCP_SWA_TAILS") == "1"
+            else 0
+        )
 
         # The attention layer itself was already registered with the
         # compilation context above (before indexer/compressor creation).
@@ -1029,6 +1036,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     swa.cache_slot_mapping,
                     self.rotary_emb.cos_sin_cache,
                     self.swa_cache_layer.kv_cache,
+                    query_start_loc=swa.query_start_loc,
+                    max_segments_per_rank=swa.pcp_max_segments_per_rank,
+                    window=self._pcp_swa_tail_window,
                 )
 
             if pack_kv:
