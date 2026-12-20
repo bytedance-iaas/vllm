@@ -170,7 +170,19 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             and cfg.parallel_config.tensor_parallel_size == 1
             and current_platform.is_device_capability(120)
         ):
-            self.pcp_peer_capacity = cfg.scheduler_config.max_num_batched_tokens // 8
+            from vllm.v1.worker.gpu.pcp_manager import pcp_rank_token_upper_bound
+
+            # Each prompt rounds its two chunks independently. Size both IPC
+            # banks like the rank-local forward, including replicated drafts.
+            spec = cfg.speculative_config
+            assert spec is not None
+            self.pcp_peer_capacity = pcp_rank_token_upper_bound(
+                cfg.scheduler_config.max_num_batched_tokens,
+                cfg.scheduler_config.max_num_seqs,
+                cfg.parallel_config.prefill_context_parallel_size,
+                cfg.parallel_config.decode_context_parallel_size,
+                1 + spec.num_speculative_tokens,
+            )
 
     def _replay_owner(self) -> int | None:
         if not self.pcp_peer_capacity or not self._pcp_owner_moe:

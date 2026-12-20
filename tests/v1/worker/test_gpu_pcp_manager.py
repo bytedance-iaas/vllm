@@ -55,6 +55,24 @@ def test_profile_budget_covers_mixed_rank_local_rows(
         assert manager.get_profile_num_tokens(16384, 32, max_decode_query_len) == 2216
 
 
+@pytest.mark.parametrize("pcp_size", [2, 4, 8])
+def test_dual_chunk_budget_accounts_for_local_padding(pcp_size):
+    manager = PCPManager(
+        pcp_world_size=pcp_size,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=False,
+    )
+    # Move a token between two full sets of dual chunks. The scheduled
+    # token count stays the same but each rank now has two extra rows.
+    chunk_pair = 2 * pcp_size
+    lengths = np.array([97 * chunk_pair + 1, 31 * chunk_pair - 1], dtype=np.int32)
+    total = int(lengths.sum())
+    rows = manager.get_num_tokens_for_dispatch(lengths, np.ones(2, dtype=bool))
+    assert rows == total // pcp_size + 2
+    assert rows <= manager.get_profile_num_tokens(total, len(lengths), 1)
+
+
 def _make_config(cudagraph_mode: CUDAGraphMode):
     return SimpleNamespace(
         is_dsv41_full_prefill_pcp_mooncake=False,
