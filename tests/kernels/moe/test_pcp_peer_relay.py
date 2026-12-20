@@ -198,7 +198,10 @@ def test_early_relay_writes_only_complete_remote_rows(dtype, split_gate):
             split = min((4 * size + 320) // 640 * 128, size)
         layouts = []
 
-        def project(layout, layouts=layouts, partial=partial, down=down, split=split):
+        def project(
+            layout, concurrent, layouts=layouts, partial=partial, down=down, split=split
+        ):
+            assert concurrent == bool(layouts)
             layouts.append(layout)
             if len(layouts) == 1:
                 partial[:split].copy_(down[:split])
@@ -206,7 +209,15 @@ def test_early_relay_writes_only_complete_remote_rows(dtype, split_gate):
                 partial[split:].copy_(down[split:])
 
         stream = work.project_and_send(
-            ids, weights, comm, partial, inv, offsets, project, split_gate
+            ids,
+            weights,
+            comm,
+            partial,
+            inv,
+            offsets,
+            project,
+            split_gate,
+            48 if split_gate else None,
         )
         assert stream == comm
         torch.cuda.current_stream().wait_stream(stream)
@@ -260,8 +271,9 @@ def test_early_relay_stream_handoff(monkeypatch, fail_at):
     monkeypatch.setattr(torch.cuda.Stream, "wait_stream", record)
     calls = 0
 
-    def project(layout):
+    def project(layout, concurrent):
         nonlocal calls
+        assert concurrent == bool(calls)
         calls += 1
         if calls == fail_at:
             raise RuntimeError("interrupted projection")

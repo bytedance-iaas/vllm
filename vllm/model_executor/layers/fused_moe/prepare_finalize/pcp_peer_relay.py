@@ -355,8 +355,9 @@ class RelayCombine(PeerCombine):
         down: torch.Tensor,
         inv_perm: torch.Tensor,
         offsets: torch.Tensor,
-        project: Callable[[torch.Tensor], None],
+        project: Callable[[torch.Tensor, bool], None],
         split_gate: bool = False,
+        send_blocks: int | None = None,
     ) -> torch.cuda.Stream:
         """Overlap remote writes from complete rows with the remaining W2.
 
@@ -366,6 +367,7 @@ class RelayCombine(PeerCombine):
         """
         m = ids.shape[0] // 8
         assert 0 < m <= self.capacity and ids.shape == weights.shape == (8 * m, 6)
+        assert send_blocks is None or send_blocks > 0
         assert down.numel() == ids.numel() * 5120 and down.dtype == torch.bfloat16
         assert inv_perm.numel() == ids.numel() and offsets.shape == (49,)
         assert all(x.is_contiguous() for x in (ids, weights, down, inv_perm, offsets))
@@ -386,10 +388,10 @@ class RelayCombine(PeerCombine):
                     self._plan(ids, m, _FIRST_EXPERTS, inv_perm, first[-1:])
                 else:
                     self._plan(ids, m, _FIRST_EXPERTS)
-            project(first)
+            project(first, False)
             comm.wait_stream(compute)
             with torch.cuda.stream(comm):
-                _send_prefix[(96,)](
+                _send_prefix[(96 if send_blocks is None else send_blocks,)](
                     self.pointers,
                     self.plan,
                     self.rank,
@@ -404,7 +406,7 @@ class RelayCombine(PeerCombine):
                     8192,
                     num_warps=8,
                 )
-            project(second)
+            project(second, True)
         except BaseException:
             compute.wait_stream(comm)
             raise

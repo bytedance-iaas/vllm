@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    _pcp_tail_tuning,
     _prefer_wide_mxfp4,
 )
 
@@ -37,3 +40,29 @@ def test_wide_tile_keeps_small_m_and_split_k() -> None:
     assert tuned[-2:] == [(5, 6, wide), (6, 7, wide)]
     assert buckets[-2][2] is standard
     assert _prefer_wide_mxfp4(tuned) == tuned
+
+
+def test_pcp_tail_reserves_room_only_for_compatible_full_grids() -> None:
+    cfg = dict(
+        block_shape=[128, 256, 128],
+        warp_shape=[64, 64, 128],
+        num_ctas_per_sm=1,
+        num_sms=110,
+        use_stream_k=False,
+        use_pdl=False,
+        mma_type="mxmma",
+    )
+    gate = json.dumps(cfg)
+    down = json.dumps(cfg | {"evict_weights_first": True})
+    tuning = _pcp_tail_tuning(gate, down, 110)
+    assert tuning is not None
+    up, w2, blocks = tuning
+    assert blocks == 48
+    assert json.loads(up) == cfg | {"num_sms": 92}
+    assert json.loads(w2) == json.loads(down) | {"num_sms": 92}
+
+    assert _pcp_tail_tuning(gate, down, 120) is None
+    for change in ({"num_ctas_per_sm": 2}, {"use_stream_k": True}, {"use_pdl": True}):
+        other = json.dumps(cfg | change)
+        assert _pcp_tail_tuning(gate, other, 110) is None
+        assert _pcp_tail_tuning(other, down, 110) is None

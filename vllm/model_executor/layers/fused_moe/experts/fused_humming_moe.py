@@ -929,6 +929,35 @@ def _prefer_wide_mxfp4(ranges: list) -> list:
     return [(lo, hi, wide if eligible(cfg) else cfg) for lo, hi, cfg in ranges]
 
 
+def _pcp_tail_tuning(
+    gate: str, down: str, sm_count: int
+) -> tuple[str, str, int] | None:
+    """Budget the two persistent projections that run alongside the PCP send."""
+    up, w2 = json.loads(gate), json.loads(down)
+    for cfg in (up, w2):
+        if (
+            cfg.get("num_sms") != sm_count
+            or cfg.get("num_ctas_per_sm") != 1
+            or cfg.get("use_stream_k") is not False
+            or cfg.get("use_pdl") is not False
+            or tuple(cfg.get("block_shape", ())) != (128, 256, 128)
+            or tuple(cfg.get("warp_shape", ())) != (64, 64, 128)
+            or cfg.get("mma_type") != "mxmma"
+        ):
+            return None
+
+    # The wide SM120 MX tiles use nearly a full register file. A full grid
+    # can stall the other stream until the last wave, even at high priority.
+    # Leave one sixth of the SMs available. The 8-warp sender fits three
+    # CTAs per SM. Use whole groups of eight so each CTA retains its peer.
+    reserve = sm_count // 6
+    send_blocks = min(96, reserve * 3 // 8 * 8)
+    if not send_blocks:
+        return None
+    up["num_sms"] = w2["num_sms"] = sm_count - reserve
+    return json.dumps(up), json.dumps(w2), send_blocks
+
+
 class HummingGroupedExperts(HummingExpertsBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -947,6 +976,7 @@ class HummingGroupedExperts(HummingExpertsBase):
         )
         self._split_w2_tuning: str | None = None
         self._split_gate_tuning: str | None = None
+        self._tail_tuning: tuple[str, str, int] | None = None
         if (
             os.getenv("VLLM_DSV41_PCP_AGRS_WIDE_MX") == "1"
             and self._active_mxfp4
@@ -992,6 +1022,12 @@ class HummingGroupedExperts(HummingExpertsBase):
             self._split_w2_tuning = split_tuning(w2)
             if os.getenv("VLLM_DSV41_PCP_AGRS_SPLIT_GATE") == "1":
                 self._split_gate_tuning = split_tuning(w13)
+                if self._split_gate_tuning and self._split_w2_tuning:
+                    self._tail_tuning = _pcp_tail_tuning(
+                        self._split_gate_tuning,
+                        self._split_w2_tuning,
+                        torch.cuda.get_device_properties().multi_processor_count,
+                    )
         if w13 == self.w13_tuning_config and w2 == self.w2_tuning_config:
             return
         self.w13_tuning_config = w13
@@ -1264,7 +1300,10 @@ class HummingGroupedExperts(HummingExpertsBase):
             assert inv_perm is not None
             logger.info_once("Overlapping grouped W2 with PCP relay writes.")
 
-            def project(layout: torch.Tensor) -> None:
+            tail = self._tail_tuning if split_gate else None
+
+            def project(layout: torch.Tensor, concurrent: bool) -> None:
+                tuning = tail if concurrent else None
                 if split_gate:
                     self.humming_forward(
                         "w13",
@@ -1276,7 +1315,7 @@ class HummingGroupedExperts(HummingExpertsBase):
                         valid_shape_m=valid_shape_m,
                         expert_layout=layout,
                         compute_config=self.compute_config_str,
-                        tuning_config=self._split_gate_tuning,
+                        tuning_config=tuning[0] if tuning else self._split_gate_tuning,
                     )
                     x, scales, secondary = active_silu_mxfp4(
                         gate_up, down, layout[-1:], start=layout[:1], scales=down_scale
@@ -1293,11 +1332,16 @@ class HummingGroupedExperts(HummingExpertsBase):
                     valid_shape_m=valid_shape_m,
                     expert_layout=layout,
                     compute_config=self.compute_config_str,
-                    tuning_config=self._split_w2_tuning,
+                    tuning_config=tuning[1] if tuning else self._split_w2_tuning,
                 )
 
             deferred.prefix_stream = deferred.project_and_send(
-                buffers["down_output"], inv_perm, expert_offsets, project, split_gate
+                buffers["down_output"],
+                inv_perm,
+                expert_offsets,
+                project,
+                split_gate,
+                tail[2] if tail else None,
             )
         else:
             self.humming_forward(
