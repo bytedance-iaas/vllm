@@ -5,6 +5,7 @@ import json
 
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
     _pcp_grouped_tuning,
+    _pcp_medium_tiles,
     _pcp_tail_tuning,
     _prefer_wide_mxfp4,
 )
@@ -79,3 +80,37 @@ def test_pcp_humming_019_serializes_grids_without_changing_reductions():
     assert cfg["use_pdl"]
     for version in ("0.1.21.post1", ""):
         assert _pcp_grouped_tuning(original, version) == original
+
+
+def test_medium_tiles_respect_expert_width_and_launch_mode() -> None:
+    small = dict(
+        block_shape=[32, 128, 128], use_stream_k=True, num_sms=110, mma_type="mxmma"
+    )
+    large = dict(small, block_shape=[128, 256, 128], use_stream_k=False)
+    wide = json.dumps(large)
+    for width in (48, 49, 50, 51, 63):
+        limit = 16 * width
+        original = [(0, 704, small), (704, 1424, small), (1424, 8192, large)]
+        expect = [
+            (0, 704, small),
+            (704, limit, small),
+            (limit, 1424, large),
+            (1424, 8192, large),
+        ]
+        assert _pcp_medium_tiles(original, wide, width) == expect
+        assert _pcp_medium_tiles(expect, wide, width) == expect
+        assert original[1] == (704, 1424, small)
+        assert _pcp_medium_tiles([(0, limit, small)], wide, width) == [
+            (0, limit, small)
+        ]
+    for shape in ([48, 128, 256], [64, 128, 128]):
+        table = [(1424, 2144, dict(small, block_shape=shape))]
+        assert _pcp_medium_tiles(table, wide, 50) == [(1424, 2144, large)]
+    for change in (
+        {"block_shape": [16, 128, 256]},
+        {"num_sms": 68},
+        {"use_stream_k": False},
+        {"mma_type": "other"},
+    ):
+        table = [(800, 1424, small | change)]
+        assert _pcp_medium_tiles(table, wide, 50) == table

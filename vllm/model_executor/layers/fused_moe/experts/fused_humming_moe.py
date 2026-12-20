@@ -940,6 +940,38 @@ def _pcp_grouped_tuning(ranges: list, humming_version: str) -> list:
     return [(lo, hi, cfg | {"use_pdl": False}) for lo, hi, cfg in wide]
 
 
+def _pcp_medium_tiles(ranges: list, wide: str, local_experts: int) -> list:
+    """Consider unsplit MX once the average expert fills an M16 MMA tile.
+
+    Grouped experts supply many independent N tiles even for short batches.
+    The wider projection avoids Stream-K reductions and halves the number
+    of times an input tile is consumed. Keep tiny buckets, particularly
+    owner-only replay, on their original kernels.
+    """
+    full = json.loads(wide)
+    limit = 16 * local_experts
+    out = []
+    for lo, hi, cfg in ranges:
+        if (
+            hi <= limit
+            or cfg.get("use_stream_k") is not True
+            or cfg.get("num_sms") != full["num_sms"]
+            or cfg.get("mma_type") != "mxmma"
+            or tuple(cfg["block_shape"])
+            not in (
+                (32, 128, 128),
+                (48, 128, 256),
+                (64, 128, 128),
+            )
+        ):
+            out.append((lo, hi, cfg))
+            continue
+        if lo < limit:
+            out.append((lo, limit, cfg))
+        out.append((max(lo, limit), hi, full))
+    return out
+
+
 def _pcp_tail_tuning(
     gate: str, down: str, sm_count: int
 ) -> tuple[str, str, int] | None:
@@ -1046,6 +1078,17 @@ class HummingGroupedExperts(HummingExpertsBase):
                         self._split_w2_tuning,
                         torch.cuda.get_device_properties().multi_processor_count,
                     )
+                    if (
+                        self._tail_tuning is not None
+                        and humming_version.partition("+")[0] == "0.1.19"
+                        and os.getenv("VLLM_DSV41_PCP_AGRS_MX_DISPATCH") == "1"
+                    ):
+                        w13 = _pcp_medium_tiles(
+                            w13, self._split_gate_tuning, self.num_experts
+                        )
+                        w2 = _pcp_medium_tiles(
+                            w2, self._split_w2_tuning, self.num_experts
+                        )
         if w13 == self.w13_tuning_config and w2 == self.w2_tuning_config:
             return
         self.w13_tuning_config = w13

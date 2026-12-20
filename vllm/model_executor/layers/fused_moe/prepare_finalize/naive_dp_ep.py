@@ -161,6 +161,17 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             self._pcp_priority_combine
             and os.getenv("VLLM_DSV41_PCP_AGRS_EARLY_COMBINE") == "1"
         )
+        # With both sparse MX dispatch and fused unpermutation the two
+        # PCIe switch relays amortize their fences from one 128-row tile.
+        # Keep the independent crossovers for the other transport paths.
+        grouped_relay = (
+            self._pcp_early_combine
+            and os.getenv("VLLM_DSV41_PCP_AGRS_MX_DISPATCH") == "1"
+            and os.getenv("VLLM_DSV41_PCP_AGRS_WIDE_MX") == "1"
+        )
+        self._dispatch_min_rows = 128 if grouped_relay else 512
+        self._unpermute_min_rows = 128 if grouped_relay else 320
+        self._combine_min_rows = 128 if grouped_relay else 256
         self._pcp_owner_moe = os.getenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE") == "1"
         if (
             self._pcp_overlap_finalize
@@ -364,7 +375,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
 
         routed = None
         if (
-            512 <= a1.shape[0] <= self.pcp_peer_capacity
+            self._dispatch_min_rows <= a1.shape[0] <= self.pcp_peer_capacity
             and a1q.shape[1] == 2560
             and a1q.dtype == torch.uint8
             and scales is not None
@@ -416,7 +427,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         meta = None
         if (
             self._pcp_fuse_unpermute
-            and 320 <= a1.shape[0] <= self.pcp_peer_capacity
+            and self._unpermute_min_rows <= a1.shape[0] <= self.pcp_peer_capacity
             and not apply_router_weight_on_input
             and a1q_scale is not None
             and topk_weights.dtype == torch.float32
@@ -464,7 +475,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
 
         if (
             self.pcp_peer_capacity
-            and 256 <= output.shape[0] <= self.pcp_peer_capacity
+            and self._combine_min_rows <= output.shape[0] <= self.pcp_peer_capacity
             and isinstance(
                 weight_and_reduce_impl, (TopKWeightAndReduceNoOP, mk.DeferredUnpermute)
             )
