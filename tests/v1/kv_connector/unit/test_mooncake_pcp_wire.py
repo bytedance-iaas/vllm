@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import time
 from unittest import IsolatedAsyncioTestCase
 from uuid import uuid4
 
@@ -13,11 +14,44 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     MooncakeXferMetadata,
     MooncakeXferResponse,
     MooncakeXferResponseStatus,
+    _TimedSend,
 )
 from vllm.utils.network_utils import make_zmq_socket
 
 
 class TestPCPWire(IsolatedAsyncioTestCase):
+    async def test_timed_send_keeps_executor_result_and_descriptor_identity(self):
+        src, dst, lengths = [1024], [2048], [512]
+        calls = []
+
+        def send(session, source, destination, sizes):
+            calls.append((time.monotonic_ns(), session, source, destination, sizes))
+            return -7
+
+        op = _TimedSend(send)
+        submit = time.monotonic_ns()
+        ret = await asyncio.to_thread(op, "peer", src, dst, lengths)
+        done = time.monotonic_ns()
+        self.assertEqual(ret, -7)
+        [(started, session, source, destination, sizes)] = calls
+        self.assertEqual(session, "peer")
+        self.assertIs(source, src)
+        self.assertIs(destination, dst)
+        self.assertIs(sizes, lengths)
+        self.assertTrue(submit <= op.start_ns <= started <= op.end_ns <= done)
+
+    async def test_timed_send_preserves_executor_error(self):
+        failure = RuntimeError("transfer failed")
+
+        def send(*args):
+            raise failure
+
+        op = _TimedSend(send)
+        with self.assertRaises(RuntimeError) as caught:
+            await asyncio.to_thread(op, "peer", [], [], [])
+        self.assertIs(caught.exception, failure)
+        self.assertTrue(0 < op.start_ns <= op.end_ns <= time.monotonic_ns())
+
     async def test_split_metadata_and_terminal_reply_round_trip_on_local_ipc(self):
         metadata = MooncakeXferMetadata(
             remote_hostname="127.0.0.1",

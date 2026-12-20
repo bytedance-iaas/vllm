@@ -106,6 +106,7 @@ from vllm.v1.observability.level import (
     detailed_transfers,
     edge_counters,
     legacy_trace_enabled,
+    runtime_allows,
     runtime_details,
 )
 from vllm.v1.observability.transfer_ring import MooncakeSendStageRing
@@ -846,6 +847,24 @@ async def recv_or_cancel(
     finally:
         if not pending.done():
             pending.cancel()
+
+
+@dataclass(slots=True)
+class _TimedSend:
+    """One executor call, sampled on the same clock as the send stage ring."""
+
+    send: Callable[[str, list[int], list[int], list[int]], int]
+    start_ns: int = 0
+    end_ns: int = 0
+
+    def __call__(
+        self, session: str, src: list[int], dst: list[int], lengths: list[int]
+    ) -> int:
+        self.start_ns = time.monotonic_ns()
+        try:
+            return self.send(session, src, dst, lengths)
+        finally:
+            self.end_ns = time.monotonic_ns()
 
 
 @dataclass
@@ -2667,6 +2686,16 @@ class MooncakeConnectorWorker:
                 send_stages = self._send_stage_ring
                 if send_stages is not None and not runtime_details():
                     send_stages = None
+                # Keep the existing ring ABI and shield the very same future.
+                # Only wrap the executor call while stage sampling is active.
+                timed_send = (
+                    _TimedSend(send_blocks)
+                    if send_stages is not None
+                    and ENGINE_LEVEL is not None
+                    and ENGINE_LEVEL >= ObsLevel.L2_STAGE
+                    and runtime_allows(ObsLevel.L2_STAGE)
+                    else None
+                )
                 submitted_ns = (
                     time.monotonic_ns()
                     if slot_sample is not None or send_stages is not None
@@ -2674,7 +2703,7 @@ class MooncakeConnectorWorker:
                 )
                 transfer = self.sender_loop.run_in_executor(
                     self._sender_executor,
-                    send_blocks,
+                    timed_send or send_blocks,
                     remote_session,
                     src_ptrs,
                     dst_ptrs,
@@ -2703,6 +2732,19 @@ class MooncakeConnectorWorker:
                             send_stages.record(
                                 send.transfer_id, send.ready_ns, submitted_ns, done_ns
                             )
+                    if timed_send is not None:
+                        # Join by submit/done timestamps. No transfer IDs, session
+                        # names, token contents or device addresses in these logs.
+                        logger.info(
+                            "PCP send timing submit=%d start=%d end=%d done=%d "
+                            "descriptors=%d bytes=%d",
+                            submitted_ns,
+                            timed_send.start_ns,
+                            timed_send.end_ns,
+                            done_ns,
+                            len(lengths),
+                            sum(lengths),
+                        )
 
                 if ret_value == 0 and slot_sample is not None:
                     logger.info(
