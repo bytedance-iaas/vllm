@@ -929,6 +929,17 @@ def _prefer_wide_mxfp4(ranges: list) -> list:
     return [(lo, hi, wide if eligible(cfg) else cfg) for lo, hi, cfg in ranges]
 
 
+def _pcp_grouped_tuning(ranges: list, humming_version: str) -> list:
+    wide = _prefer_wide_mxfp4(ranges)
+    if humming_version.partition("+")[0] != "0.1.19":
+        return wide
+    # The pinned kernels may read MoE routing data and rewrite TMA
+    # descriptors before a dependent grid completes (Humming #220, #241).
+    # Require stream ordering for unsplit launches too. Keep Stream-K
+    # and never edit the package's shared heuristic dictionaries.
+    return [(lo, hi, cfg | {"use_pdl": False}) for lo, hi, cfg in wide]
+
+
 def _pcp_tail_tuning(
     gate: str, down: str, sm_count: int
 ) -> tuple[str, str, int] | None:
@@ -994,6 +1005,8 @@ class HummingGroupedExperts(HummingExpertsBase):
                 self.humming_forward = self._humming_forward_with_padding_sample
 
     def _tune_grouped_mxfp4(self) -> None:
+        from importlib.metadata import PackageNotFoundError, version
+
         from vllm.utils.humming import dtypes
 
         first = self.humming_configs["w13"]
@@ -1002,8 +1015,12 @@ class HummingGroupedExperts(HummingExpertsBase):
         for cfg in self.humming_configs.values():
             if cfg.a_dtype != dtypes.float4e2m1 or cfg.b_dtype != dtypes.float4e2m1:
                 return
-        w13 = _prefer_wide_mxfp4(self.w13_tuning_config)
-        w2 = _prefer_wide_mxfp4(self.w2_tuning_config)
+        try:
+            humming_version = version("humming-kernels")
+        except PackageNotFoundError:
+            humming_version = ""
+        w13 = _pcp_grouped_tuning(self.w13_tuning_config, humming_version)
+        w2 = _pcp_grouped_tuning(self.w2_tuning_config, humming_version)
         if os.getenv("VLLM_DSV41_PCP_AGRS_EARLY_COMBINE") == "1":
             # Use exactly the original large-M tile. With PDL the two
             # grouped launches can race at a partially filled boundary

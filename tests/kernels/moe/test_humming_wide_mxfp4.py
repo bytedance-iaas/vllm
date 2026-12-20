@@ -4,6 +4,7 @@
 import json
 
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    _pcp_grouped_tuning,
     _pcp_tail_tuning,
     _prefer_wide_mxfp4,
 )
@@ -66,3 +67,15 @@ def test_pcp_tail_reserves_room_only_for_compatible_full_grids() -> None:
         other = json.dumps(cfg | change)
         assert _pcp_tail_tuning(gate, other, 110) is None
         assert _pcp_tail_tuning(other, down, 110) is None
+
+
+def test_pcp_humming_019_serializes_grids_without_changing_reductions():
+    cfg = {"use_pdl": True, "use_stream_k": True}
+    original = [(0, 8, cfg)]
+    for version in ("0.1.19", "0.1.19+cu130"):
+        assert _pcp_grouped_tuning(original, version) == [
+            (0, 8, {"use_pdl": False, "use_stream_k": True})
+        ]
+    assert cfg["use_pdl"]
+    for version in ("0.1.21.post1", ""):
+        assert _pcp_grouped_tuning(original, version) == original
