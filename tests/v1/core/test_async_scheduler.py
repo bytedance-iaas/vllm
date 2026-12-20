@@ -2,15 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict, deque
 from collections.abc import Callable
-from unittest.mock import Mock
 
 import pytest
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import RequestStatus
-from vllm.v1.structured_output import StructuredOutputGrammar
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import ConstantList
 
 from .utils import EOS_TOKEN_ID, create_requests, create_scheduler, mock_kv
@@ -294,66 +292,35 @@ def test_prefix_caching_for_multi_turn():
 
 
 def test_abort_request_when_structured_output_fsm_cannot_advance():
-    scheduler = object.__new__(AsyncScheduler)
-    request = create_requests(num_requests=1, num_tokens=1)[0]
-    request.structured_output_request = Mock()
-    request.structured_output_request.grammar = Mock(spec=StructuredOutputGrammar)
-    request.status = RequestStatus.RUNNING
-    request.num_computed_tokens = request.num_tokens
-    request.num_output_placeholders = 1
+    import xgrammar as xgr
 
-    scheduler.perf_metrics = None
-    scheduler.connector = None
-    scheduler.ec_connector = None
-    scheduler.structured_output_manager = Mock()
-    scheduler.structured_output_manager.accept_tokens.return_value = False
-    scheduler.requests = {request.request_id: request}
-    scheduler.running = [request]
-    scheduler.waiting = Mock()
-    scheduler.kv_cache_manager = Mock()
-    scheduler.kv_cache_manager.take_events.return_value = None
-    scheduler.kv_cache_manager.estimate_cached_tokens.return_value = 0
-    scheduler.kv_event_publisher = Mock()
-    scheduler.finished_req_ids = set()
-    scheduler.finished_req_ids_dict = None
-    scheduler.grammar_compile_error_reqs = {}
-    scheduler.encoder_cache_mismatch_reqs = set()
-    scheduler.vllm_config = Mock()
-    scheduler.aux_output_connector = None
-    scheduler.return_sampling_mask = False
-    scheduler.recompute_kv_load_failures = False
-    scheduler.defer_block_free = False
-    scheduler.num_spec_tokens = 0
-    scheduler.make_stats = Mock(return_value=None)
-    scheduler.max_model_len = 128
+    from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+    from vllm.v1.structured_output.backend_xgrammar import XgrammarGrammar
 
-    def free_request(req, delay_free_blocks=False):
-        scheduler.finished_req_ids.add(req.request_id)
-        scheduler.requests.pop(req.request_id, None)
-        return None, None
-
-    scheduler._free_request = Mock(side_effect=free_request)
-
-    output = SchedulerOutput(
-        scheduled_new_reqs=[],
-        scheduled_cached_reqs=CachedRequestData.make_empty(),
-        num_scheduled_tokens={request.request_id: 1},
-        total_num_scheduled_tokens=1,
-        scheduled_encoder_inputs={},
-        scheduled_spec_decode_tokens={},
-        finished_req_ids=set(),
-        free_encoder_mm_hashes=[],
+    scheduler = create_scheduler(async_scheduling=True)
+    request = Request(
+        request_id="reject",
+        prompt_token_ids=[1],
+        sampling_params=SamplingParams(
+            max_tokens=16, structured_outputs=StructuredOutputsParams(regex="a")
+        ),
+        pooling_params=None,
+        resumable=True,
     )
-    model_runner_output = ModelRunnerOutput(
-        req_ids=[request.request_id],
-        req_id_to_index={request.request_id: 0},
-        sampled_token_ids=[[123]],
-        logprobs=None,
-        prompt_logprobs_dict={},
-        pooler_output=[],
+    # Token 0 ("b") cannot advance this grammar. Use a tiny real vocabulary
+    # so that the rejection also exercises normal request and block cleanup.
+    tokenizer = xgr.TokenizerInfo(["b", "a", "<eos>"], stop_token_ids=[2])
+    ctx = xgr.GrammarCompiler(tokenizer).compile_regex("a")
+    structured = request.structured_output_request
+    assert structured is not None
+    structured.grammar = XgrammarGrammar(
+        vocab_size=3, matcher=xgr.GrammarMatcher(ctx), ctx=ctx
     )
-
-    scheduler.update_from_output(output, model_runner_output)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: 1}
+    assert request.num_output_placeholders == 1
+    scheduler.update_from_output(output, _make_model_runner_output(output))
 
     assert request.resumable is False
     assert request.status == RequestStatus.FINISHED_ERROR
