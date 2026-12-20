@@ -7909,8 +7909,67 @@ def test_serial_eic_load_only_admits_the_head_of_a_full_step(
     )
     assert later.status == RequestStatus.WAITING
     assert connector.has_ready_serial_eic_load.call_count == int(enabled)
-    assert connector.get_num_new_matched_tokens.call_count == int(enabled and head_ready)
+    assert connector.get_num_new_matched_tokens.call_count == int(
+        enabled and head_ready
+    )
     assert connector.update_state_after_alloc.call_count == int(admitted)
+
+
+@pytest.mark.parametrize(
+    ("two_batches", "fits", "length", "outputs", "keep", "new_hit"),
+    [
+        (True, True, 64, 1, True, 16),
+        (True, True, 80, 1, True, 0),  # Exact fit, then evicted before retry.
+        (True, True, 81, 1, False, 16),
+        (True, False, 64, 1, False, 16),
+        (False, True, 64, 1, False, 16),
+        (True, True, 64, 2, False, 16),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_eic_lookahead_keeps_small_load_with_consumer(
+    two_batches, fits, length, outputs, keep, new_hit
+):
+    scheduler = create_scheduler(
+        skip_tokenizer_init=True,
+        max_num_batched_tokens=64,
+        num_blocks=80,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        async_scheduling=two_batches,
+    )
+    scheduler.eic_serial_load_when_full = True
+    connector = scheduler.connector
+    assert connector is not None
+    (first,) = create_requests(1, 48, max_tokens=outputs, req_ids=["first"])
+    (head,) = create_requests(1, length, max_tokens=1, req_ids=["head"])
+    connector.get_num_new_matched_tokens = Mock(
+        side_effect=lambda req, _: (new_hit if req is head else 0, False)
+    )
+    connector.get_num_new_matched_tokens_for_step = Mock(return_value=(16, True))
+    connector.fits_fresh_sync_load = Mock(return_value=fits)
+    connector.update_state_after_alloc = Mock()
+    scheduler.add_request(first)
+    scheduler.add_request(head)
+    batch = scheduler.schedule()
+    assert batch.num_scheduled_tokens == {"first": 48}
+    connector.get_num_new_matched_tokens_for_step.assert_called_once_with(head, 0, 16)
+    if not keep:
+        assert head.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert connector.update_state_after_alloc.call_count == 2
+        return
+
+    assert head.status == RequestStatus.WAITING
+    assert list(scheduler.waiting) == [head]
+    assert head.num_computed_tokens == 0
+    assert not scheduler.kv_cache_manager.get_blocks(head.request_id).blocks[0]
+    assert connector.update_state_after_alloc.call_count == 1
+    # The previous output has not arrived. Re-match before taking any pages.
+    next_batch = scheduler.schedule()
+    connector.get_num_new_matched_tokens.assert_called_with(head, 0)
+    assert next_batch.num_scheduled_tokens == {"head": min(64, length - new_hit)}
+    assert next_batch.has_sync_kv_loads == bool(new_hit)
+    assert head.status == RequestStatus.RUNNING
+    assert connector.update_state_after_alloc.call_count == 2
 
 
 def test_async_load_reservation_prevents_wedge_e2e():

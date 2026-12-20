@@ -213,6 +213,10 @@ def test_loaded_groups_follow_the_connector_serving_the_request(mc, chosen):
         connector.get_loaded_kv_cache_group_ids.return_value = (i,)
 
     assert mc.get_num_new_matched_tokens(request, 0) == (16, True)
+    mc._connectors[chosen].fits_fresh_sync_load.return_value = True
+    assert mc.fits_fresh_sync_load(request, 16)
+    mc._connectors[chosen].fits_fresh_sync_load.assert_called_once_with(request, 16)
+    mc._connectors[1 - chosen].fits_fresh_sync_load.assert_not_called()
     assert mc.get_loaded_kv_cache_group_ids(request) == (chosen,)
     mc._connectors[1 - chosen].get_loaded_kv_cache_group_ids.assert_not_called()
 

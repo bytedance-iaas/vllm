@@ -777,6 +777,46 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    def _prefer_next_eic_batch(
+        self,
+        request: Request,
+        num_external_tokens: int,
+        suffix: int,
+        remaining: int,
+        draft_slots: int,
+        scheduled: dict[str, int],
+    ) -> bool:
+        """Keep a small transfer and its consumer together in the next batch.
+
+        With two batches in flight, an async load in this batch can make the
+        next forward wait for this batch's completion report. A sync load in
+        the next batch lets us enqueue the consumer while this one runs.
+        Only yield to an already scheduled, terminal batch. Never hold up an
+        empty step or defer a load that needs multiple steps anyway.
+        """
+        limit = self.scheduler_config.long_prefill_token_threshold
+        if (
+            self.vllm_config.max_concurrent_batches != 2
+            or request.num_preemptions
+            or request.resumable
+            or request.has_encoder_inputs
+            or self.aux_output_connector is not None
+            or not 0 < suffix <= self.max_num_scheduled_tokens
+            or suffix <= remaining
+            or suffix > self.scheduler_config.max_num_batched_tokens - draft_slots
+            or (limit > 0 and suffix > limit)
+            or self.connector is None
+            or not self.connector.fits_fresh_sync_load(request, num_external_tokens)
+        ):
+            return False
+        for req in self.running:
+            if (count := scheduled.get(req.request_id)) is not None and (
+                req.num_computed_tokens + count < req.num_tokens
+                or not self._drafts_unused(req, req.num_computed_tokens, count)
+            ):
+                return False
+        return True
+
     def _pcp_next_chunk_window(
         self, scheduled: dict[str, int], draft_slots: int
     ) -> int:
@@ -1429,6 +1469,24 @@ class Scheduler(SchedulerInterface):
                     if self._ec_transfer_pending(request, ec_computed_tokens):
                         skip_request(request_queue)
                         continue
+
+                    if (
+                        load_kv_async
+                        and self.eic_serial_load_when_full
+                        and num_scheduled_tokens
+                        and request_queue is self.waiting
+                        and self._prefer_next_eic_batch(
+                            request,
+                            num_external_computed_tokens,
+                            request.num_tokens - ec_computed_tokens,
+                            min(token_budget, input_budget - draft_slots),
+                            draft_slots,
+                            num_scheduled_tokens,
+                        )
+                    ):
+                        # No allocation or transfer yet. Retry the same FCFS
+                        # head with a fresh lookup and both budgets reset.
+                        break
 
                     # Track first scheduled prefill, not post-preemption repeat prefills
                     if request.prefill_stats and request.num_preemptions <= 0:

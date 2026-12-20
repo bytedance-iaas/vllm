@@ -533,6 +533,16 @@ class KVConnectorBase_V1(ABC):
     def get_request_prefetcher(self) -> KVRequestPrefetcher | None:
         return None
 
+    def fits_fresh_sync_load(
+        self, request: "Request", num_external_tokens: int
+    ) -> bool:
+        """Can this hit fit the sync byte budget of an empty step?
+
+        An advisory check after a match. It must not reserve any bytes, and
+        the next scheduling step still has to match the request again.
+        """
+        return False
+
     def has_ready_serial_eic_load(self, request: "Request") -> bool:
         """Advisory check for one ready EIC load with no competing H2D."""
         return False

@@ -623,6 +623,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         connector = self._connectors[self._requests_to_connector[request.request_id]]
         return connector.get_loaded_kv_cache_group_ids(request)
 
+    def fits_fresh_sync_load(
+        self, request: "Request", num_external_tokens: int
+    ) -> bool:
+        chosen = self._requests_to_connector.get(request.request_id)
+        return chosen is not None and self._connectors[chosen].fits_fresh_sync_load(
+            request, num_external_tokens
+        )
+
     def has_ready_serial_eic_load(self, request: "Request") -> bool:
         return any(
             connector.has_ready_serial_eic_load(request)

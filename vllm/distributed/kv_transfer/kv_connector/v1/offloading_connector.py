@@ -251,6 +251,16 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             ):
                 tier.submit_admission_promotion(state.req_context, keys)
 
+    def fits_fresh_sync_load(
+        self, request: "Request", num_external_tokens: int
+    ) -> bool:
+        scheduler = self.connector_scheduler
+        if scheduler is None or self._admission_prefix_tier is None:
+            return False
+        config = scheduler.config
+        size = num_external_tokens * config.kv_bytes_per_token
+        return 0 < size <= config.sync_load_budget_bytes
+
     def has_ready_serial_eic_load(self, request: "Request") -> bool:
         tier = self._admission_prefix_tier
         scheduler = self.connector_scheduler
