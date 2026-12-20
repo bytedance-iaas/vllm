@@ -100,6 +100,8 @@ def _receive(
 class PeerCombine:
     """Own both banks for the lifetime of the local PCP communicator."""
 
+    slots: int = 48
+
     @staticmethod
     def buffer_size(rows: int) -> int:
         return 2 * 7 * rows * (5120 + 4 * 40)
@@ -138,7 +140,7 @@ class PeerCombine:
             self.rank,
             m,
             self.offset,
-            48,
+            self.slots,
             6,
             5120,
             128,
@@ -155,7 +157,7 @@ class PeerCombine:
             self.rank,
             m,
             self.offset,
-            48,
+            self.slots,
             6,
             5120,
             128,
@@ -171,7 +173,7 @@ class PeerCombine:
 _shared: WeakKeyDictionary = WeakKeyDictionary()
 
 
-def _get_peer(capacity: int, device: torch.device):
+def _get_peer(capacity: int, device: torch.device, slots: int):
     from vllm.distributed import get_ep_group, get_pcp_group
     from vllm.distributed.parallel_state import in_the_same_node_as
 
@@ -199,14 +201,21 @@ def _get_peer(capacity: int, device: torch.device):
         )
         relay = os.getenv("VLLM_DSV41_PCP_AGRS_RELAY") == "1"
         dispatch = relay and os.getenv("VLLM_DSV41_PCP_AGRS_MX_DISPATCH") == "1"
-        ready = torch.tensor([int(local), int(relay), int(dispatch)], device="cpu")
+        # Check the slot width in the existing handshake. Every rank
+        # must use the same divisor before issuing any peer writes.
+        ready = torch.tensor(
+            [int(local), int(relay), int(dispatch), slots, slots * slots], device="cpu"
+        )
         torch.distributed.all_reduce(ready, group=cpu)
         if not same or ready[0].item() != 8:
             raise RuntimeError(
                 "PCP INT8 combine requires eight local peer-connected GPUs and PyNCCL"
             )
-        if any(v not in (0, 8) for v in ready[1:].tolist()):
+        if any(v not in (0, 8) for v in ready[1:3].tolist()):
             raise RuntimeError("PCP relay and dispatch modes must agree across ranks")
+        total, squares = ready[3:].tolist()
+        if not 48 <= slots < 64 or total * total != 8 * squares:
+            raise RuntimeError("PCP physical slot counts must agree across ranks")
         if dispatch:
             from .pcp_peer_dispatch import DispatchRelayCombine
 
@@ -219,10 +228,13 @@ def _get_peer(capacity: int, device: torch.device):
             logger.info("PCP routed relay ready on rank %d", rank)
         else:
             peer = PeerCombine(rank, capacity, cpu, device)
+        peer.slots = slots
         _shared[pcp] = peer
         logger.info(
             "PCP INT8 peer combine ready on rank %d, max rows %d", rank, capacity
         )
+    if peer.slots != slots or peer.capacity != capacity:
+        raise RuntimeError("PCP peer layout changed after initialization")
     return peer, comm
 
 
@@ -256,10 +268,11 @@ def dispatch_mx(
     weights: torch.Tensor,
     ids: torch.Tensor,
     capacity: int,
+    slots: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
     # Join peer initialization before choosing the first collective. All
     # ranks enter this helper for eligible shapes, even if relay is off.
-    peer, comm = _get_peer(capacity, x.device)
+    peer, comm = _get_peer(capacity, x.device, slots)
     from .pcp_peer_dispatch import DispatchRelayCombine
 
     if not isinstance(peer, DispatchRelayCombine):
@@ -285,9 +298,10 @@ def combine_routed(
     permuted: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     | None = None,
     *,
+    slots: int,
     prefix_sent: bool = False,
 ) -> None:
-    peer, comm = _get_peer(capacity, out.device)
+    peer, comm = _get_peer(capacity, out.device, slots)
 
     def barrier(token: torch.Tensor) -> None:
         if comm.all_reduce(token, token) is None:

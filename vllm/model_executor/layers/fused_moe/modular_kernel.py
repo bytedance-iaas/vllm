@@ -1185,17 +1185,23 @@ class FusedMoEKernelModularImpl:
             assert isinstance(
                 prepare_finalize, naive_dp_ep.MoEPrepareAndFinalizeNaiveDPEPModular
             )
-            # The exchange indexes contiguous groups of 48 physical slots.
+            # The relay splits the offsets array in a single 64-lane block.
             # Leave every other expert layout on its usual collective.
             if not (
                 isinstance(fused_experts, HummingGroupedExperts)
                 and fused_experts.quant_config.pre_dispatch_mx
-                and fused_experts.moe_config.num_experts == 384
-                and fused_experts.moe_config.num_local_experts == 48
+                and fused_experts.moe_config.num_logical_experts == 384
+                and 48 <= fused_experts.moe_config.num_local_experts < 64
+                and fused_experts.moe_config.num_experts
+                == 8 * fused_experts.moe_config.num_local_experts
                 and fused_experts.moe_config.experts_per_token == 6
                 and fused_experts.moe_config.hidden_dim == 5120
             ):
                 prepare_finalize.pcp_peer_capacity = 0
+            else:
+                prepare_finalize.pcp_peer_slots = (
+                    fused_experts.moe_config.num_local_experts
+                )
         if (
             getattr(prepare_finalize, "pcp_pipeline", False)
             and isinstance(fused_experts, HummingGroupedExperts)

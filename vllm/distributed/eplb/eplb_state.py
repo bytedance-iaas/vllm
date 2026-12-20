@@ -894,14 +894,14 @@ class EplbState:
                     new_physical_to_logical_map = None
                     if (
                         plan_window
-                        and num_replicas > 0
-                        and global_expert_load_window.size(-1) == num_replicas
+                        and num_replicas >= global_expert_load_window.size(-1) > 0
                         and num_replicas % num_gpus == 0
                     ):
                         new_physical_to_logical_map = CovarianceEplbPolicy.plan_window(
                             eplb_model_state.expert_load_window,
                             physical_to_logical_cpu,
                             get_ep_group().cpu_group,
+                            global_expert_load_window.size(-1),
                         )
                     if new_physical_to_logical_map is None:
                         new_physical_to_logical_map = self.policy.rebalance_experts(

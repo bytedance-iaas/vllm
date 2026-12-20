@@ -26,7 +26,8 @@ from vllm.triton_utils import triton
     reason="The PCP8 relay uses SM120 peer buffers",
 )
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-def test_relay_empty_slots_and_reuse(dtype: torch.dtype) -> None:
+@pytest.mark.parametrize("width", [48, 49, 50, 63])
+def test_relay_empty_slots_and_reuse(dtype: torch.dtype, width: int) -> None:
     # Simulate the two fences by completing each phase on every rank. NaNs in
     # inactive source rows and poisoned inboxes must never reach the output.
     device = torch.device("cuda")
@@ -46,11 +47,13 @@ def test_relay_empty_slots_and_reuse(dtype: torch.dtype) -> None:
         if epoch % 2:
             owners[::2] = 5
         owners[3::11] = -1
-        ids = torch.where(owners < 0, -1, owners * 48 + col).to(dtype)
+        ids = torch.where(owners < 0, -1, owners * width + col).to(dtype)
         counts = torch.zeros(8, device=device, dtype=torch.int32)
-        _count_ranks[(triton.cdiv(ids.numel(), 2048),)](ids, counts, ids.numel(), 2048)
+        _count_ranks[(triton.cdiv(ids.numel(), 2048),)](
+            ids, counts, ids.numel(), 2048, width
+        )
         _choose[(1,)](counts, policy, num_warps=1)
-        _route_plan[(triton.cdiv(8 * m, 256),)](ids, plan, m, policy, 256)
+        _route_plan[(triton.cdiv(8 * m, 256),)](ids, plan, m, policy, 256, SLOTS=width)
         expected = torch.bincount(owners[owners >= 0], minlength=8)
         assert torch.equal(counts, expected)
         hi, lo = expected.max().item(), expected.min().item()
@@ -146,9 +149,11 @@ def test_permuted_send_matches_separate_unpermute(dtype: torch.dtype) -> None:
 )
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("split_gate", [False, True])
-def test_early_relay_writes_only_complete_remote_rows(dtype, split_gate):
+@pytest.mark.parametrize("width", [48, 49, 50, 63])
+def test_early_relay_writes_only_complete_remote_rows(dtype, split_gate, width):
     device = torch.device("cuda")
     work = object.__new__(RelayCombine)
+    work.slots = width
     m = work.capacity = 67
     rows = m * 8
     work.plan = torch.empty(rows, device=device, dtype=torch.int32)
@@ -162,14 +167,16 @@ def test_early_relay_writes_only_complete_remote_rows(dtype, split_gate):
     for rank in range(8):
         work.rank = rank
         work.offset = (rank % 2) * work.bank_bytes()
-        ids = torch.randint(384, (rows, 6), dtype=dtype, device=device, generator=gen)
+        ids = torch.randint(
+            8 * width, (rows, 6), dtype=dtype, device=device, generator=gen
+        )
         ids[::11] = -1
         # Include multiple local contributors on both sides of the cut.
-        ids[1::11, :2] = rank * 48 + torch.tensor([23, 24], device=device)
-        ids[2::11, :2] = rank * 48 + torch.tensor([0, 21], device=device)
-        local = (ids // 48) == rank
-        slots = (ids[local] % 48).long()
-        counts = torch.bincount(slots, minlength=48)
+        ids[1::11, :2] = rank * width + torch.tensor([23, 24], device=device)
+        ids[2::11, :2] = rank * width + torch.tensor([0, 21], device=device)
+        local = (ids // width) == rank
+        slots = (ids[local] % width).long()
+        counts = torch.bincount(slots, minlength=width)
         offsets = torch.nn.functional.pad(counts.cumsum(0), (1, 0))
         inv = torch.full_like(ids, slots.numel(), dtype=torch.int32)
         inv[local] = slots.argsort().argsort().int()
@@ -225,7 +232,7 @@ def test_early_relay_writes_only_complete_remote_rows(dtype, split_gate):
         torch.cuda.current_stream().wait_stream(stream)
         assert torch.equal(layouts[0], offsets.clamp(max=split))
         assert torch.equal(layouts[1], offsets.clamp(min=split))
-        late = inv >= split if split_gate else ids % 48 >= 24
+        late = inv >= split if split_gate else ids % width >= 24
         assert torch.equal((work.plan & 512) != 0, ~(local & late).any(dim=1))
         assert (inbox != 165).any()
         _send_first[(rows,)](
@@ -299,8 +306,14 @@ def test_early_relay_stream_handoff(monkeypatch, fail_at):
     not current_platform.is_device_capability(120), reason="SM120 routed PCP"
 )
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-def test_tile_boundaries_preserve_partial_and_empty_experts(dtype: torch.dtype):
-    for counts in ([0] * 48, [0] * 47 + [1], [641] + [0] * 47, [1, 128, 257, 0] * 12):
+@pytest.mark.parametrize("width", [48, 49, 50, 63])
+def test_tile_boundaries_preserve_partial_and_empty_experts(dtype: torch.dtype, width):
+    for counts in (
+        [0] * width,
+        [0] * (width - 1) + [1],
+        [641] + [0] * (width - 1),
+        ([1, 128, 257, 0] * 16)[:width],
+    ):
         offsets = torch.tensor([0, *counts], dtype=dtype, device="cuda").cumsum(
             0, dtype=dtype
         )
@@ -311,7 +324,7 @@ def test_tile_boundaries_preserve_partial_and_empty_experts(dtype: torch.dtype):
             total += count
         cuts = [0, *[([0] + ends)[(len(ends) * i + 3) // 7] for i in (4, 6)], total]
         pieces = [torch.empty_like(offsets) for _ in range(3)]
-        _split_tiles[(1,)](offsets, *pieces, num_warps=1)
+        _split_tiles[(1,)](offsets, *pieces, width, num_warps=1)
         for piece, left, right in zip(pieces, cuts[:-1], cuts[1:]):
             assert torch.equal(piece, offsets.clamp(left, right))
 
@@ -319,7 +332,8 @@ def test_tile_boundaries_preserve_partial_and_empty_experts(dtype: torch.dtype):
 @pytest.mark.skipif(
     not current_platform.is_device_capability(120), reason="SM120 routed PCP"
 )
-def test_staggered_relay_matches_two_fence_reference():
+@pytest.mark.parametrize("width", [48, 49, 50, 63])
+def test_staggered_relay_matches_two_fence_reference(width):
     # Stage all eight senders before each visibility fence. Leave rows on
     # both sides of a tile cut and poison all uncomputed projections.
     device = torch.device("cuda")
@@ -331,20 +345,23 @@ def test_staggered_relay_matches_two_fence_reference():
         (8, RelayCombine.buffer_size(m)), dtype=torch.uint8, device=device
     )
     pointers = torch.tensor([p.data_ptr() for p in inbox], device=device)
-    ids = torch.randint(7 * 48, (rows, 6), device=device, generator=rng)
+    ids = torch.randint(7 * width, (rows, 6), device=device, generator=rng)
     ids[::9] = -1
     ids[1::9, :2] = 0
-    ids[2::9] = torch.tensor([0, 49, 98, 147, 193, 194], device=device)
+    ids[2::9] = torch.tensor(
+        [0, width + 1, 2 * width + 2, 3 * width + 3, 4 * width + 1, 4 * width + 2],
+        device=device,
+    )
     weights = torch.rand((rows, 6), device=device, generator=rng)
     policy = torch.tensor([2], dtype=torch.int32, device=device)
     data = []
     for rank in range(8):
-        local = ids // 48 == rank
-        slots = ids[local] % 48
+        local = ids // width == rank
+        slots = ids[local] % width
         inv = torch.full_like(ids, slots.numel(), dtype=torch.int32)
         inv[local] = slots.argsort().argsort().int()
         offsets = torch.nn.functional.pad(
-            torch.bincount(slots, minlength=48).cumsum(0), (1, 0)
+            torch.bincount(slots, minlength=width).cumsum(0), (1, 0)
         )
         down = torch.randn(
             (max(1, slots.numel()), 5120),
@@ -365,15 +382,25 @@ def test_staggered_relay_matches_two_fence_reference():
             args = (plan, pointers, rank, m, bank, scratch, _ROW_BYTES, 8192)
             if stagger:
                 first, middle, last = (torch.empty_like(offsets) for _ in range(3))
-                _split_tiles[(1,)](offsets, first, middle, last, num_warps=1)
+                _split_tiles[(1,)](offsets, first, middle, last, width, num_warps=1)
                 _route_plan[(triton.cdiv(rows, 256),)](
-                    ids, plan, m, policy, 256, rank, 24, inv, middle[-1:], first[-1:]
+                    ids,
+                    plan,
+                    m,
+                    policy,
+                    256,
+                    rank,
+                    24,
+                    inv,
+                    middle[-1:],
+                    first[-1:],
+                    width,
                 )
                 partial = torch.full_like(down, float("nan"))
                 for bit, cut in ((10, first), (9, middle)):
                     end = int(cut[-1])
                     partial[:end].copy_(down[:end])
-                    ready = ~((ids // 48 == rank) & (inv >= end)).any(1)
+                    ready = ~((ids // width == rank) & (inv >= end)).any(1)
                     assert torch.equal((plan & (1 << bit)) != 0, ready)
                     _send_prefix[(8,)](
                         pointers,
@@ -393,7 +420,9 @@ def test_staggered_relay_matches_two_fence_reference():
                     )
                 partial.copy_(down)
             else:
-                _route_plan[(triton.cdiv(rows, 256),)](ids, plan, m, policy, 256)
+                _route_plan[(triton.cdiv(rows, 256),)](
+                    ids, plan, m, policy, 256, SLOTS=width
+                )
             projected = (down, weights, inv, offsets[-1:])
             _send_first[(m * (4 if stagger else 8),)](
                 src,

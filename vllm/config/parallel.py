@@ -92,9 +92,10 @@ class EPLBConfig:
     """
 
     policy: EPLBPolicyOption = "default"
-    """The expert load balancing policy. With synchronous single-node EP
-    and no replicas, "covariance" separates experts active in the same
-    steps. Unsupported layouts use the default placement algorithm."""
+    """The expert load balancing policy. With synchronous single-node EP,
+    "covariance" separates experts active in the same steps and assigns
+    redundant slots to reduce spikes. Unsupported layouts use the default
+    placement algorithm."""
 
     communicator: EPLBCommunicatorBackend | None = None
     """

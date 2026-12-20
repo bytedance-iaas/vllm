@@ -992,8 +992,9 @@ class HummingGroupedExperts(HummingExpertsBase):
             os.getenv("VLLM_DSV41_PCP_AGRS_WIDE_MX") == "1"
             and self._active_mxfp4
             and not self.compute_config["use_batch_invariant"]
-            and self.num_experts == 48
-            and self.global_num_experts == 384
+            and self.moe_config.num_logical_experts == 384
+            and 48 <= self.num_experts < 64
+            and self.global_num_experts == 8 * self.num_experts
         ):
             self._tune_grouped_mxfp4()
 

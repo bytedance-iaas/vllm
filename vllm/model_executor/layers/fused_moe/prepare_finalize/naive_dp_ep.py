@@ -148,6 +148,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             >= 2 * 1024 * cfg.parallel_config.prefill_context_parallel_size
         )
         self.pcp_peer_capacity = 0
+        self.pcp_peer_slots = 0
         self._pcp_fuse_unpermute = (
             os.getenv("VLLM_DSV41_PCP_AGRS_RELAY") == "1"
             and os.getenv("VLLM_DSV41_PCP_AGRS_FUSE_UNPERMUTE") == "1"
@@ -355,7 +356,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
 
             assert scales is not None and len(scales) == 1
             assert local_token_lora_mapping is None
-            _, comm = _get_peer(self.pcp_peer_capacity, a1q.device)
+            _, comm = _get_peer(self.pcp_peer_capacity, a1q.device, self.pcp_peer_slots)
             a1q, a1q_scale, topk_ids, topk_weights = broadcast_replay(
                 a1q, scales[0], topk_ids, topk_weights, owner, comm
             )
@@ -374,7 +375,12 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             from .pcp_peer_combine import dispatch_mx
 
             routed = dispatch_mx(
-                a1q, scales[0], topk_weights, topk_ids, self.pcp_peer_capacity
+                a1q,
+                scales[0],
+                topk_weights,
+                topk_ids,
+                self.pcp_peer_capacity,
+                self.pcp_peer_slots,
             )
         if routed is not None:
             a1q, a1q_scale, topk_weights, topk_ids = routed
@@ -424,7 +430,9 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 # rank. Do not open new communication groups inside a GEMM.
                 from .pcp_peer_combine import _get_peer
 
-                peer, _ = _get_peer(self.pcp_peer_capacity, a1q.device)
+                peer, _ = _get_peer(
+                    self.pcp_peer_capacity, a1q.device, self.pcp_peer_slots
+                )
                 deferred.project_and_send = partial(
                     peer.project_and_send,
                     topk_ids,
@@ -448,7 +456,9 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             from .pcp_peer_combine import _get_peer, reduce_replay
 
             assert isinstance(weight_and_reduce_impl, TopKWeightAndReduceNoOP)
-            _, comm = _get_peer(self.pcp_peer_capacity, output.device)
+            _, comm = _get_peer(
+                self.pcp_peer_capacity, output.device, self.pcp_peer_slots
+            )
             reduce_replay(fused_expert_output, output, owner, comm)
             return
 
@@ -476,6 +486,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 output,
                 self.pcp_peer_capacity,
                 permuted,
+                slots=self.pcp_peer_slots,
                 prefix_sent=prefix_sent,
             )
             return

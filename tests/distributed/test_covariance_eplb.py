@@ -15,6 +15,8 @@ from vllm.distributed.eplb.policy.covariance import (
     CovarianceEplbPolicy,
     _load_gram,
     _solve_layer,
+    _solve_replicated_layer,
+    _spread_replicas,
 )
 from vllm.distributed.eplb.policy.default import DefaultEplbPolicy
 
@@ -83,6 +85,48 @@ def test_covariance_swaps_match_exhaustive_search_with_ties():
     )
 
 
+def test_covariance_replicas():
+    # Expert 3 is busiest, followed by expert 2. The two initial extra
+    # copies belong to experts 0 and 1.
+    old = np.array([0, 1, 2, 3, 0, 1])
+    gram = np.diag([0.1, 0.2, 1.0, 2.0]).astype(np.float32)
+    plan = _solve_replicated_layer(gram, old, 2, 32)
+    np.testing.assert_array_equal(np.bincount(plan), [1, 1, 2, 2])
+    np.testing.assert_array_equal(old, [0, 1, 2, 3, 0, 1])
+    np.testing.assert_array_equal(_solve_replicated_layer(gram * 0, old, 2, 1), old)
+    for rank in plan.reshape(2, -1):
+        assert 3 in rank and 2 in rank
+
+
+def test_spread_replicas_keeps_peak_and_counts():
+    layout = np.array([0, 0, 1, 2, 3, 3])
+    _spread_replicas(layout, np.array([4.0, 1.0, 1.0, 4.0]), 2)
+    np.testing.assert_array_equal(np.bincount(layout), [2, 1, 1, 2])
+    for rank in layout.reshape(2, -1):
+        assert 0 in rank and 3 in rank
+    no_room = np.array([0, 0, 1, 2])
+    _spread_replicas(no_room, np.array([4.0, 3.0, 1.0]), 2)
+    np.testing.assert_array_equal(no_room, [0, 0, 1, 2])
+
+
+@pytest.mark.parametrize("extra", [8, 16, 32])
+def test_covariance_repeated_replicas(extra: int):
+    rng = np.random.default_rng(14)
+    n = 64
+    old = np.arange(n + extra) % n
+    for step in range(5):
+        features = rng.random((n, 12), dtype=np.float32)
+        features[step] *= 20
+        before = old.copy()
+        plan = _solve_replicated_layer(features @ features.T, old, 8, 12)
+        np.testing.assert_array_equal(old, before)
+        assert len(plan) == n + extra
+        counts = np.bincount(plan)
+        assert len(counts) == n and counts.min() > 0 and counts.max() <= 8
+        assert counts[step] > 1
+        old = plan
+
+
 def test_covariance_config():
     cfg = EPLBConfig(policy="covariance", use_async=False)
     assert EPLB_POLICIES[cfg.policy] is CovarianceEplbPolicy
@@ -119,6 +163,21 @@ def _test_collective(rank: int, init_method: str):
         if rank == 0:
             old[0, 1] = old[0, 0]
         assert CovarianceEplbPolicy.plan_window(window, old, group) is None
+        # Each rank reports a distinct slot of expert 1. Only their sum
+        # makes it busier than expert 0. The empty second layer stays put.
+        prev = torch.tensor([[0, 1, 2, 3, 0, 1], [1, 1, 2, 0, 3, 0]])
+        counts = torch.zeros((16, 2, 6), dtype=torch.int32)
+        counts[:, 0, 1 + 4 * rank] = 64
+        if rank == 0:
+            counts[:, 0, 0] = 72
+            counts[:, 0, 2] = 82
+        proposal = CovarianceEplbPolicy.plan_window(counts, prev, group, 4)
+        assert proposal is not None
+        assert torch.equal(proposal[1], prev[1])
+        assert torch.equal(proposal[0].bincount(), torch.tensor([1, 2, 2, 1]))
+        other = proposal.clone()
+        dist.broadcast(other, src=0)
+        assert torch.equal(proposal, other)
     finally:
         dist.destroy_process_group()
 

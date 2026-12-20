@@ -51,9 +51,9 @@ def _accumulate(x, addr, lin):
 
 
 @triton.jit
-def _count_ranks(ids, counts, elems, BLOCK: tl.constexpr):
+def _count_ranks(ids, counts, elems, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 48):
     ix = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    ranks = tl.load(ids + ix, ix < elems, -1).to(tl.uint32) // 48
+    ranks = tl.load(ids + ix, ix < elems, -1).to(tl.uint32) // SLOTS
     # Padding and out-of-range IDs contribute to none of the 8 ranks.
     a = tl.histogram(tl.where(ranks < 8, ranks, 8).to(tl.int32), num_bins=16)
     dst = tl.arange(0, 16)
@@ -85,6 +85,7 @@ def _route_plan(
     Inv=None,
     Boundary=None,
     Early=None,
+    SLOTS: tl.constexpr = 48,
 ):
     ix = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = tl.full((BLOCK,), 0, tl.int32)
@@ -92,7 +93,7 @@ def _route_plan(
     first_ready = ready
     for k in tl.static_range(6):
         slot = tl.load(ids + ix * 6 + k, ix < rows * 8, -1).to(tl.uint32)
-        peer = slot // 48
+        peer = slot // SLOTS
         mask = mask | tl.where(peer < 8, 1 << (peer.to(tl.int32) & 7), 0)
         if FIRST:
             # Bit 9 is local to this sender. Every contribution to an early
@@ -107,7 +108,7 @@ def _route_plan(
                         tl.int32
                     )
             else:
-                complete = slot % 48 < FIRST
+                complete = slot % SLOTS < FIRST
             ready = ready & ((peer != rank) | complete).to(tl.int32)
     if FIRST:
         mask = mask | (ready << 9)
@@ -133,15 +134,15 @@ def _route_plan(
 
 
 @triton.jit
-def _split_offsets(Offsets, First, Second):
+def _split_offsets(Offsets, First, Second, SLOTS: tl.constexpr):
     # Target four fifths of this rank's actual work, rounded to the nearest
     # 128-row tile. Preserve absolute row numbers, including empty experts.
     i = tl.arange(0, 64)
-    end = tl.load(Offsets + 48)
-    offsets = tl.load(Offsets + i, i < 49, 0)
+    end = tl.load(Offsets + SLOTS)
+    offsets = tl.load(Offsets + i, i <= SLOTS, 0)
     boundary = tl.minimum((4 * end + 320) // 640 * 128, end)
-    tl.store(First + i, tl.minimum(offsets, boundary), i < 49)
-    tl.store(Second + i, tl.maximum(offsets, boundary), i < 49)
+    tl.store(First + i, tl.minimum(offsets, boundary), i <= SLOTS)
+    tl.store(Second + i, tl.maximum(offsets, boundary), i <= SLOTS)
 
 
 @triton.jit
@@ -153,20 +154,20 @@ def _tile_boundary(start, stop, count, cumulative, cut):
 
 
 @triton.jit
-def _split_tiles(offsets, first, middle, last):
+def _split_tiles(offsets, first, middle, last, SLOTS: tl.constexpr):
     # Target a geometric 4:2:1 split of W13/W2 work. Each wave overlaps
     # its completed sends with a shorter projection. Keep absolute row IDs.
     i = tl.arange(0, 64)
-    start = tl.load(offsets + i, i < 49, 0)
-    stop = tl.load(offsets + i + 1, i < 48, 0)
-    count = tl.where(i < 48, (stop - start + 127) // 128, 0)
+    start = tl.load(offsets + i, i <= SLOTS, 0)
+    stop = tl.load(offsets + i + 1, i < SLOTS, 0)
+    count = tl.where(i < SLOTS, (stop - start + 127) // 128, 0)
     cumulative = tl.cumsum(count, 0)
     total = tl.sum(count, 0)
     a = _tile_boundary(start, stop, count, cumulative, (4 * total + 3) // 7)
     b = _tile_boundary(start, stop, count, cumulative, (6 * total + 3) // 7)
-    tl.store(first + i, tl.minimum(start, a), i < 49)
-    tl.store(middle + i, tl.minimum(tl.maximum(start, a), b), i < 49)
-    tl.store(last + i, tl.maximum(start, b), i < 49)
+    tl.store(first + i, tl.minimum(start, a), i <= SLOTS)
+    tl.store(middle + i, tl.minimum(tl.maximum(start, a), b), i <= SLOTS)
+    tl.store(last + i, tl.maximum(start, b), i <= SLOTS)
 
 
 @triton.jit
@@ -409,11 +410,10 @@ class RelayCombine(PeerCombine):
         self.counts = torch.empty(8, dtype=torch.int32, device=device)
         self.plan = torch.empty(8 * capacity, dtype=torch.int32, device=device)
 
-    @staticmethod
-    def _pipeline_tiles(rows: int) -> bool:
+    def _pipeline_tiles(self, rows: int) -> bool:
         # Same crossover as split_gate in Humming: an average of at
         # least one M128 tile per local expert across the top-six routes.
-        return rows * 6 >= 48 * 128
+        return rows * 6 >= self.slots * 128
 
     def _plan(
         self,
@@ -426,7 +426,7 @@ class RelayCombine(PeerCombine):
     ) -> None:
         self.counts.zero_()
         _count_ranks[(triton.cdiv(ids.numel(), 2048),)](
-            ids, self.counts, ids.numel(), 2048
+            ids, self.counts, ids.numel(), 2048, self.slots
         )
         _choose[(1,)](self.counts, self.policy, num_warps=1)
         _route_plan[(triton.cdiv(8 * m, 256),)](
@@ -440,6 +440,7 @@ class RelayCombine(PeerCombine):
             inv_perm,
             boundary,
             early,
+            self.slots,
         )
 
     def project_and_send(
@@ -464,19 +465,19 @@ class RelayCombine(PeerCombine):
         assert 0 < m <= self.capacity and ids.shape == weights.shape == (8 * m, 6)
         assert send_blocks is None or send_blocks > 0
         assert down.numel() == ids.numel() * 5120 and down.dtype == torch.bfloat16
-        assert inv_perm.numel() == ids.numel() and offsets.shape == (49,)
+        assert inv_perm.numel() == ids.numel() and offsets.shape == (self.slots + 1,)
         assert all(x.is_contiguous() for x in (ids, weights, down, inv_perm, offsets))
         compute = torch.cuda.current_stream()
         middle = None
         if split_gate and self._pipeline_tiles(m):
             first, middle, second = (torch.empty_like(offsets) for _ in range(3))
-            _split_tiles[(1,)](offsets, first, middle, second, num_warps=1)
+            _split_tiles[(1,)](offsets, first, middle, second, self.slots, num_warps=1)
             first.record_stream(comm)
             middle.record_stream(comm)
         elif split_gate:
             first = torch.empty_like(offsets)
             second = torch.empty_like(offsets)
-            _split_offsets[(1,)](offsets, first, second, num_warps=1)
+            _split_offsets[(1,)](offsets, first, second, self.slots, num_warps=1)
             first.record_stream(comm)
         else:
             boundary = offsets[_FIRST_EXPERTS]
@@ -561,7 +562,9 @@ class RelayCombine(PeerCombine):
             down, weights, inv_perm, offsets = permuted
             assert down.dtype == src.dtype and down.shape == (*ids.shape, 5120)
             assert weights.dtype == torch.float32 and weights.shape == ids.shape
-            assert inv_perm.numel() == ids.numel() and offsets.shape == (49,)
+            assert inv_perm.numel() == ids.numel() and offsets.shape == (
+                self.slots + 1,
+            )
             assert all(t.is_contiguous() for t in permuted)
             # The two workspaces may be disjoint views of one allocation.
             assert (

@@ -18,10 +18,10 @@ _BYTES = 2560 + 40 * 4
 
 
 @triton.jit
-def _destinations(ids, key, src):
+def _destinations(ids, key, src, SLOTS: tl.constexpr):
     mask = tl.full((), 0, tl.int32)
     for k in tl.static_range(6):
-        peer = tl.load(ids + key * 6 + k).to(tl.uint32) // 48
+        peer = tl.load(ids + key * 6 + k).to(tl.uint32) // SLOTS
         mask |= tl.where(peer < 8, 1 << (peer.to(tl.int32) & 7), 0)
     other = (src ^ 4) & 4
     relay = other
@@ -32,7 +32,16 @@ def _destinations(ids, key, src):
 
 
 @triton.jit
-def _dispatch(values, scales, ids, pointers, rank, rows, FORWARD: tl.constexpr):
+def _dispatch(
+    values,
+    scales,
+    ids,
+    pointers,
+    rank,
+    rows,
+    FORWARD: tl.constexpr,
+    SLOTS: tl.constexpr = 48,
+):
     i = tl.program_id(0)
     if FORWARD:
         n = i // 12
@@ -40,13 +49,13 @@ def _dispatch(values, scales, ids, pointers, rank, rows, FORWARD: tl.constexpr):
         src = ((rank ^ 4) & 4) | ((i // 3) & 3)
         key = src * rows + n
         dst = (rank & 4) | ((rank + i % 3 + 1) & 3)
-        mask, relay, _ = _destinations(ids, key, src)
+        mask, relay, _ = _destinations(ids, key, src, SLOTS)
         active = (relay == rank) & ((mask & (1 << dst)) != 0)
     else:
         n = i // 5
         src = rank
         key = n
-        mask, relay, remote = _destinations(ids, key, src)
+        mask, relay, remote = _destinations(ids, key, src, SLOTS)
         dst = tl.where(i % 5 == 0, relay, (rank & 4) | ((rank + i % 5) & 3))
         active = tl.where(i % 5 == 0, remote, (mask & (1 << dst)) != 0)
     if active:
@@ -121,6 +130,7 @@ class DispatchRelayCombine(RelayCombine):
             self.rank,
             m,
             False,
+            self.slots,
             num_warps=1,
         )
         # The two metadata gathers fence the initial peer writes. The second
@@ -139,6 +149,7 @@ class DispatchRelayCombine(RelayCombine):
             self.rank,
             m,
             True,
+            self.slots,
             num_warps=1,
         )
         if comm.all_reduce(self.token, self.token) is None:

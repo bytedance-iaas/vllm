@@ -69,6 +69,82 @@ def _solve_layer(
     return out
 
 
+def _spread_replicas(layout: np.ndarray, load: np.ndarray, num_ranks: int) -> None:
+    """Separate collocated copies if the maximum mean rank load won't rise.
+
+    Adapted from the post-packing pass in vLLM PR #74066. Here the input
+    already has physical slot order, so a swap needs no packing metadata.
+    """
+    slots = layout.size // num_ranks
+    rank = np.arange(layout.size) // slots
+    holds = np.zeros((num_ranks, load.size), dtype=np.int64)
+    np.add.at(holds, (rank, layout), 1)
+    if holds.max() <= 1:
+        return
+    cost = (load / holds.sum(axis=0))[layout]
+    totals = cost.reshape(num_ranks, slots).sum(axis=1)
+    limit = totals.max()
+    for i in np.argsort(-cost, kind="stable"):
+        a, x = rank[i], layout[i]
+        if holds[a, x] < 2:
+            continue
+        delta = cost - cost[i]
+        allowed = (
+            (holds[a, layout] == 0)
+            & (holds[rank, x] == 0)
+            & (totals[a] + delta <= limit)
+            & (totals[rank] - delta <= limit)
+        )
+        if not allowed.any():
+            continue
+        j = np.where(allowed, np.abs(delta), np.inf).argmin()
+        b, y = rank[j], layout[j]
+        totals[a] += delta[j]
+        totals[b] -= delta[j]
+        holds[a, x] -= 1
+        holds[b, y] -= 1
+        holds[a, y] += 1
+        holds[b, x] += 1
+        layout[i], layout[j] = y, x
+        cost[i], cost[j] = cost[j], cost[i]
+
+
+def _solve_replicated_layer(
+    gram: np.ndarray, old: np.ndarray, num_ranks: int, active_steps: int
+) -> np.ndarray:
+    """Allocate replicas by reduction in expected squared per-copy cost."""
+    n = len(gram)
+    mass = gram.diagonal()
+    if not mass.any():
+        return old
+    present = np.bincount(old, minlength=n)
+    copies = np.ones(n, dtype=np.int64)
+    missing = []
+    for _ in range(len(old) - n):
+        # Splitting each step's load over c copies contributes G_ii / c.
+        # Adding one more copy therefore saves G_ii / (c * (c+1)).
+        benefit = mass / (copies * (copies + 1))
+        chosen = np.where(copies < num_ranks, benefit, -1.0).argmax()
+        copies[chosen] += 1
+        if copies[chosen] > present[chosen]:
+            missing.append(chosen)
+
+    # Reuse existing replicas. Only replace copies above the new allocation.
+    labels = old.copy()
+    if missing:
+        order = np.argsort(old, kind="stable")
+        starts = np.repeat(present.cumsum() - present, present)
+        excess = np.arange(len(old)) - starts >= copies[old[order]]
+        labels[np.sort(order[excess])] = missing
+    scaled = gram / np.outer(copies, copies)
+    physical = scaled[np.ix_(labels, labels)].astype(np.float32)
+    order = _solve_layer(physical, np.arange(len(old)), num_ranks, active_steps)
+    result = labels[order]
+    # The row sums of the normalized Gram are proportional to routed totals.
+    _spread_replicas(result, gram.sum(axis=1, dtype=np.float64), num_ranks)
+    return result
+
+
 class CovarianceEplbPolicy(DefaultEplbPolicy):
     """Plan once on the EP coordinator and keep the default totals fallback."""
 
@@ -77,14 +153,19 @@ class CovarianceEplbPolicy(DefaultEplbPolicy):
         window: torch.Tensor,
         old: torch.Tensor,
         group: dist.ProcessGroup,
+        num_logical: int | None = None,
     ) -> torch.Tensor | None:
         """Plan from synchronous physical counts, preserving the live window.
 
-        Each logical expert must have exactly one slot. The coordinator
+        Each logical expert must own at least one slot. The coordinator
         publishes either a full placement or a negative sentinel before
         any rank starts transferring weights.
         """
         num_ranks = group.size()
+        if num_logical is None:
+            num_logical = old.size(-1)
+        if not 0 < num_logical <= old.size(-1) <= num_logical * num_ranks:
+            return None
         root = dist.get_global_rank(group, 0)
         counts = window.to(
             device="cpu", copy=True, memory_format=torch.contiguous_format
@@ -93,16 +174,30 @@ class CovarianceEplbPolicy(DefaultEplbPolicy):
         result = torch.full(old.shape, -1, dtype=old.dtype, device="cpu")
         if group.rank() == 0:
             try:
-                order = old.argsort(dim=-1)
-                ids = torch.arange(old.size(-1), device=old.device).expand_as(old)
-                if torch.equal(old.gather(1, order), ids):
-                    logical = counts.gather(-1, order.unsqueeze(0).expand_as(counts))
+                index = old.long()
+                present = counts.new_zeros((len(old), num_logical))
+                present.scatter_add_(1, index, torch.ones_like(old, dtype=counts.dtype))
+                if (present > 0).all():
+                    logical = counts.new_zeros((*counts.shape[:-1], num_logical))
+                    logical.scatter_add_(
+                        2, index.unsqueeze(0).expand_as(counts), counts
+                    )
                     gram, steps = _load_gram(logical, num_ranks)
+                    replicated = old.size(-1) > num_logical
+                    solve = _solve_replicated_layer if replicated else _solve_layer
                     for layer, matrix in enumerate(gram.numpy()):
-                        assignment = _solve_layer(
+                        assignment = solve(
                             matrix, old[layer].numpy(), num_ranks, int(steps[layer])
                         )
                         result[layer].copy_(torch.from_numpy(assignment))
+                    if replicated:
+                        result.copy_(
+                            torch.from_numpy(
+                                DefaultEplbPolicy.preserve_intragpu_slots(
+                                    result.numpy(), num_ranks, old.numpy()
+                                )
+                            )
+                        )
                     logger.info(
                         "EPLB covariance planned %d layers, moving %d of %d slots",
                         len(old),
@@ -111,7 +206,7 @@ class CovarianceEplbPolicy(DefaultEplbPolicy):
                     )
                 else:
                     logger.warning(
-                        "EPLB covariance requires unique slots, using default EPLB"
+                        "EPLB covariance missing logical experts, using default EPLB"
                     )
             except Exception:
                 # Communicate failure before leaving peers waiting for a
