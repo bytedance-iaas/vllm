@@ -68,6 +68,52 @@ from .rebalance_execute import (
 logger = init_logger(__name__)
 
 
+def _expert_workspace(weights: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+    from vllm.v1.worker.workspace import current_workspace_manager
+
+    return current_workspace_manager().get_simultaneous(
+        *((tuple(w.shape), w.dtype) for w in weights)
+    )
+
+
+def _allocate_expert_buffer(
+    config: ParallelConfig, weights: Sequence[torch.Tensor]
+) -> list[torch.Tensor]:
+    """An empty list selects step-local scratch for synchronous PCP remaps."""
+    policy = config.eplb_config
+    if (
+        policy.policy == "covariance"
+        and not policy.use_async
+        and policy.communicator == "pynccl"
+        and config.prefill_context_parallel_size > 1
+        and config.pipeline_parallel_size == 1
+        and not config.enable_elastic_ep
+        and config.num_ubatches <= 1
+        and weights
+        and weights[0].is_cuda
+        and all(w.device == weights[0].device and w.is_contiguous() for w in weights)
+    ):
+        from vllm.v1.worker.workspace import (
+            current_workspace_manager,
+            is_workspace_manager_initialized,
+        )
+
+        if (
+            is_workspace_manager_initialized()
+            and not current_workspace_manager().is_locked()
+        ):
+            # Reserve before profiling or capture. A larger forward may replace
+            # this allocation, so never retain the views across steps.
+            views = _expert_workspace(weights)
+            if views[0].device == weights[0].device:
+                logger.info_once(
+                    "Sharing %d bytes of synchronous PCP EPLB scratch with forward.",
+                    sum(w.nbytes for w in weights),
+                )
+                return []
+    return [torch.empty_like(w) for w in weights]
+
+
 def _compute_eplb_load_stats(
     num_tokens_per_rank: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -194,7 +240,7 @@ class EplbModelState:
     model: MixtureOfExperts
     expert_buffer: list[torch.Tensor]
     """
-    The buffer to store the expert weights during transfer.
+    Persistent transfer buffers. Empty for synchronous PCP workspace reuse.
     """
     rebalanced: bool
     """
@@ -495,7 +541,9 @@ class EplbState:
             logical_replica_count,
         )
         self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
-        expert_buffer = [torch.empty_like(w) for w in model.expert_weights[0]]
+        expert_buffer = _allocate_expert_buffer(
+            self.parallel_config, model.expert_weights[0]
+        )
 
         assert self.parallel_config.eplb_config.communicator is not None, (
             "EPLB communicator backend must be set by ParallelConfig"
@@ -970,12 +1018,20 @@ class EplbState:
                         )
 
                 if not skip_rearrange:
-                    # Update expert weights
+                    # Synchronous PyNCCL and copy-back run in order on the
+                    # forward stream, after the last MoE and before the next
+                    # forward. Async transfers and registered buffers stay private.
+                    expert_buffer = eplb_model_state.expert_buffer
+                    if not expert_buffer:
+                        assert not self.is_async
+                        expert_buffer = _expert_workspace(
+                            eplb_model_state.model.expert_weights[0]
+                        )
                     rearrange_expert_weights_inplace(
                         eplb_model_state.physical_to_logical_map,
                         new_physical_to_logical_map,
                         eplb_model_state.model.expert_weights,
-                        eplb_model_state.expert_buffer,
+                        expert_buffer,
                         ep_group,
                         eplb_model_state.communicator,
                         is_profile,

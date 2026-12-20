@@ -135,6 +135,66 @@ def test_covariance_config():
         EPLBConfig(policy="covariance", use_async=True)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA workspace")
+def test_sync_pcp_expert_workspace():
+    from vllm.config.parallel import ParallelConfig
+    from vllm.distributed.eplb.eplb_state import (
+        _allocate_expert_buffer,
+        _expert_workspace,
+    )
+    from vllm.v1.worker.workspace import (
+        current_workspace_manager,
+        init_workspace_manager,
+        reset_workspace_manager,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    config = ParallelConfig(
+        prefill_context_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            policy="covariance", communicator="pynccl", use_async=False
+        ),
+    )
+    weights = [
+        torch.zeros((3, 13), device=device, dtype=torch.uint8),
+        torch.ones((3, 5), device=device, dtype=torch.float32),
+    ]
+    init_workspace_manager(device)
+    try:
+        manager = current_workspace_manager()
+        assert not _allocate_expert_buffer(config, weights)
+        first = _expert_workspace(weights)
+        # Keep the old lease alive to force growth to a distinct address.
+        (large,) = manager.get_simultaneous(((8192,), torch.uint8))
+        manager.lock()
+        current = _expert_workspace(weights)
+        assert first[0].data_ptr() != current[0].data_ptr() == large.data_ptr()
+        for src, dst in zip(weights, current):
+            assert dst.data_ptr() % 256 == 0
+            assert (dst.shape, dst.dtype, dst.device) == (src.shape, src.dtype, device)
+            dst.copy_(src)
+        for src, dst in zip(weights, current):
+            torch.testing.assert_close(src, dst)
+        # A late registration cannot claim space after graph addresses freeze.
+        independent = _allocate_expert_buffer(config, weights)
+        assert independent[0].data_ptr() != large.data_ptr()
+        manager.unlock()
+        config.eplb_config.communicator = "nixl"
+        assert _allocate_expert_buffer(config, weights)
+        config.eplb_config.communicator = "pynccl"
+        config.enable_dbo = True
+        assert _allocate_expert_buffer(config, weights)
+        config.enable_dbo = False
+        assert _allocate_expert_buffer(config, [weights[0].t()])
+        config.prefill_context_parallel_size = 1
+        assert _allocate_expert_buffer(config, weights)
+    finally:
+        reset_workspace_manager()
+
+
 def _test_collective(rank: int, init_method: str):
     dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=2)
     try:
