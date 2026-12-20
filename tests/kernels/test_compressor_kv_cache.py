@@ -1252,14 +1252,27 @@ def test_v41_compressor_metadata_maps_tokens_to_their_ring():
     assert metadata.token_to_req_indices.tolist() == [0, 0, 0, 1, 1, 2, 2]
 
 
-def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
-    """PCP compresses locally and publishes the gathered latent to both caches."""
+@pytest.mark.parametrize("rows_per_rank", [2, 767, 768])
+def test_v41_pcp_compressor_cache_writes(monkeypatch, rows_per_rank):
+    """Packed KV publishes once, smaller batches still gather local latents."""
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41 import attention as attention_module
     from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+    from vllm.models.deepseek_v41.nvidia.ops import pcp_kv, pcp_swa
 
-    local_latent = torch.arange(8, dtype=torch.float32).view(2, 4)
-    cache_positions = torch.tensor([0, 1, 10, 11])
+    n = rows_per_rank
+    local_latent = torch.arange(4 * n, dtype=torch.float32).view(n, 4)
+    cache_positions = torch.arange(2 * n)
+    published = []
+    monkeypatch.setattr(
+        pcp_swa, "gather_swa_records", lambda *args: published.append("swa")
+    )
+
+    def publish(layer, group, metadata, latent):
+        assert latent is local_latent
+        published.append("kv")
+
+    monkeypatch.setattr(pcp_kv, "gather_kv_records", publish)
     observed = {}
 
     class Compressor:
@@ -1280,31 +1293,46 @@ def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
             all_gather=lambda tensor, dim: torch.cat((tensor, tensor + 10), dim=dim)
         ),
     )
-    metadata = {"swa": SimpleNamespace(cache_positions=cache_positions)}
+    metadata = {
+        "swa": SimpleNamespace(
+            cache_positions=cache_positions, cache_slot_mapping=cache_positions
+        )
+    }
     attention = SimpleNamespace(
         use_pcp=True,
         compressor=Compressor(),
         indexer=prepare_indexer,
         aux_stream_list=None,
         ln_events=[None, None],
-        swa_cache_layer=SimpleNamespace(prefix="swa"),
-        rotary_emb=SimpleNamespace(),
+        swa_cache_layer=SimpleNamespace(prefix="swa", kv_cache=None),
+        rotary_emb=SimpleNamespace(cos_sin_cache=None),
         indexer_rotary_emb=SimpleNamespace(),
         n_local_heads=1,
         head_dim=4,
         _wq_b_proj=lambda qr, scale: qr,
-        _pack_swa_before_gather=False,
-        _pack_pcp_kv=False,
+        _pack_swa_before_gather=True,
+        _pack_pcp_kv=True,
+        _swa_stream=None,
+        compress_ratio=2,
         _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta, *, separate_swa: q,
-        _sparse_indexer_and_attn=lambda *args: None,
+        _sparse_indexer_and_attn=lambda *args: published.append("attn"),
     )
-    rows = torch.zeros(2, 4)
-    positions = torch.arange(2)
+    rows = torch.zeros(n, 4)
+    positions = torch.arange(n)
     with override_forward_context(ForwardContext({}, metadata, {})):
         DeepseekV4Attention._prepare_and_attn(
             attention, rows, rows, rows, None, rows, rows, positions, rows
         )
 
+    if n == 768:
+        assert published == ["swa", "kv", "attn"]
+        assert "insert" not in observed
+        latent, kwargs = observed["indexer"]
+        assert latent is None and kwargs["cache_published"]
+        return
+
+    assert published == (["swa", "attn"] if n == 767 else ["attn"])
+    assert not observed["indexer"][1]["cache_published"]
     expected_global = torch.cat((local_latent, local_latent + 10))
     insert_latent, insert_positions = observed["insert"]
     torch.testing.assert_close(insert_latent, expected_global)

@@ -975,10 +975,35 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 q, kv, positions, attn_metadata, separate_swa=pack_swa
             )
 
-        index_q: torch.Tensor | None = None
-        index_q_scale: torch.Tensor | None = None
-        index_weights_out: torch.Tensor | None = None
+        # Packed K is produced entirely by the cache stream. Indexer Q
+        # (including the short-context and empty-rank paths) never reads it.
+        pack_kv = (
+            pack_swa
+            and self._pack_pcp_kv
+            and self.compress_ratio == 2
+            and compressor is not None
+            and kv.shape[0] >= 768
+        )
+        indexer_result = None
         latent: torch.Tensor | None = None
+        cache_latent: torch.Tensor | None = None
+        cache_positions = positions
+
+        def prepare_indexer():
+            if indexer is None:
+                return None, None, None
+            return indexer(
+                qr,
+                latent,
+                indexer_weights,
+                positions,
+                self.indexer_rotary_emb,
+                qr_scale,
+                cache_latent=cache_latent,
+                cache_positions=cache_positions,
+                cache_published=pack_kv,
+            )
+
         # Keep PCP collectives on one stream in the same order on every rank.
         aux_stream = (
             aux_streams[0] if aux_streams is not None and not self.use_pcp else None
@@ -995,24 +1020,51 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 swa.cache_slot_mapping is not None and swa.cache_positions is not None
             )
             logger.info_once("Gathering prepacked V4.1 SWA records over PCP.")
-            # Overlap the sole SWA collective with Q. Join both streams
-            # before the compressor starts its own PCP collectives.
-            q, _ = maybe_execute_in_parallel(
-                project_query_and_cache_kv,
-                lambda: gather_swa_records(
+
+            def publish_swa() -> None:
+                gather_swa_records(
                     get_pcp_group(),
                     kv,
                     swa.cache_positions,
                     swa.cache_slot_mapping,
                     self.rotary_emb.cos_sin_cache,
                     self.swa_cache_layer.kv_cache,
-                ),
-                self.ln_events[0],
-                self.ln_events[1],
-                self._swa_stream,
-            )
-            if compressor is not None:
-                latent = compressor(kv_score, positions)
+                )
+
+            if pack_kv:
+                from .nvidia.ops.pcp_kv import gather_kv_records
+
+                def publish_caches() -> None:
+                    # SWA, ring tails and the paired KV records keep the
+                    # same collective order even on a padding-only rank.
+                    assert compressor is not None
+                    publish_swa()
+                    local = compressor(kv_score, positions)
+                    assert local is not None
+                    gather_kv_records(self, get_pcp_group(), attn_metadata, local)
+
+                def project_queries():
+                    return project_query_and_cache_kv(), prepare_indexer()
+
+                # Wait once, immediately before sparse attention needs both
+                # the index keys and the two KV caches.
+                (q, indexer_result), _ = maybe_execute_in_parallel(
+                    project_queries,
+                    publish_caches,
+                    self.ln_events[0],
+                    self.ln_events[1],
+                    self._swa_stream,
+                )
+            else:
+                q, _ = maybe_execute_in_parallel(
+                    project_query_and_cache_kv,
+                    publish_swa,
+                    self.ln_events[0],
+                    self.ln_events[1],
+                    self._swa_stream,
+                )
+                if compressor is not None:
+                    latent = compressor(kv_score, positions)
         elif compressor is not None:
             # Q projection / KV insertion on the default stream overlaps the
             # compressor on aux stream 0 (sequential on ROCm).
@@ -1026,9 +1078,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         else:
             q = project_query_and_cache_kv()
 
-        cache_latent = latent
-        cache_positions = positions
-        cache_published = False
         if self.use_pcp and latent is not None:
             assert isinstance(attn_metadata, dict)
             swa_metadata = cast(
@@ -1036,47 +1085,23 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
             assert swa_metadata.cache_positions is not None
             cache_positions = swa_metadata.cache_positions
-            # The SWA gather has already overlapped Q. The two compressed
-            # caches share a single collective, even on locally empty ranks.
-            if (
-                self._pack_pcp_kv
-                and self.compress_ratio == 2
-                and latent.shape[0] >= 768
-            ):
-                from .nvidia.ops.pcp_kv import gather_kv_records
-
-                gather_kv_records(self, get_pcp_group(), attn_metadata, latent)
-                cache_published = True
-            else:
-                cache_latent = get_pcp_group().all_gather(latent, dim=0)
-
-        def prepare_indexer():
-            if indexer is None:
-                return None, None, None
-            return indexer(
-                qr,
-                latent,
-                indexer_weights,
-                positions,
-                self.indexer_rotary_emb,
-                qr_scale,
-                cache_latent=cache_latent,
-                cache_positions=cache_positions,
-                cache_published=cache_published,
-            )
-
-        if compressor is not None and not cache_published:
-            indexer_result, _ = maybe_execute_in_parallel(
-                prepare_indexer,
-                lambda: compressor.insert_cache(
-                    cache_latent, cache_positions, self.rotary_emb
-                ),
-                self.ln_events[0],
-                self.ln_events[1],
-                aux_stream,
-            )
+            cache_latent = get_pcp_group().all_gather(latent, dim=0)
         else:
-            indexer_result = prepare_indexer()
+            cache_latent = latent
+
+        if indexer_result is None:
+            if compressor is not None:
+                indexer_result, _ = maybe_execute_in_parallel(
+                    prepare_indexer,
+                    lambda: compressor.insert_cache(
+                        cache_latent, cache_positions, self.rotary_emb
+                    ),
+                    self.ln_events[0],
+                    self.ln_events[1],
+                    aux_stream,
+                )
+            else:
+                indexer_result = prepare_indexer()
         index_q, index_q_scale, index_weights_out = indexer_result
 
         self._sparse_indexer_and_attn(
