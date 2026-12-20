@@ -824,8 +824,9 @@ def test_transfer_only_store_preserves_eic_write_and_skips_ineligible_d2h(
     indirect=True,
 )
 @pytest.mark.parametrize("end", ["complete", "expired", "cancel", "miss", "error"])
+@pytest.mark.parametrize("head_blocked", [False, True])
 def test_parallel_read_recovery_preserves_prefix_and_slot_lifetime(
-    transfer_only_manager, end, monkeypatch
+    transfer_only_manager, end, head_blocked, monkeypatch
 ):
     from vllm.v1.kv_offload.tiering import eic
 
@@ -846,12 +847,16 @@ def test_parallel_read_recovery_preserves_prefix_and_slot_lifetime(
         nonlocal now
         (page,) = pages
         key, index = page[1][4]
-        if index == 0:
+        if head_blocked and index == 0:
+            assert release.wait(5)
+        elif index == 0:
             now += 0.02
         elif index == 1 and end == "miss":
             return [], 0
         elif index == 1 and end == "error":
             raise TimeoutError
+        elif head_blocked:
+            now += 0.02
         else:
             assert release.wait(5)
         return [key], 8
@@ -866,6 +871,10 @@ def test_parallel_read_recovery_preserves_prefix_and_slot_lifetime(
 
             def ready():
                 with progress.lock:
+                    if head_blocked:
+                        if failed:
+                            return progress.recovery_window is None
+                        return sorted(progress.keys) == sorted(keys[1:])
                     return progress.keys == keys[:1] and (
                         not failed or progress.recovery_window is None
                     )
@@ -892,7 +901,7 @@ def test_parallel_read_recovery_preserves_prefix_and_slot_lifetime(
                     now = until + 0.01
             (result,) = tier.get_finished_jobs()
             assert result.successful_keys == (
-                () if end == "cancel" else tuple(keys[:1])
+                () if head_blocked or end == "cancel" else tuple(keys[:1])
             )
             assert not result.deferred_release.is_set()
             assert tier._pending_reads == 1
@@ -905,11 +914,28 @@ def test_parallel_read_recovery_preserves_prefix_and_slot_lifetime(
             release.set()
 
 
+def test_read_without_prefix_requires_majority_and_one_bounded_wait():
+    progress = _EicReadProgress(started_at=1.0, recovery_window=(1.4, 2.0))
+    progress.keys.extend(make_offload_key(bytes([i]), 4) for i in range(8, 16))
+    progress.mark_verified(1.05)
+    assert progress.retry_at(1.41, 16, 0) is None
+    progress.keys.append(make_offload_key(b"late", 4))
+    assert progress.retry_at(1.41, 16, 0) == pytest.approx(1.7)
+    progress.mark_verified(1.2)
+    assert progress.retry_at(1.6, 16, 0) == pytest.approx(1.7)
+    assert progress.retry_at(1.71, 16, 0) is None
+    # The extra wait and projected service must both fit the original budget.
+    progress.recovery_window = (1.4, 1.8)
+    assert progress.retry_at(1.41, 16, 0) is None
+    progress.recovery_window = None
+    assert progress.retry_at(1.41, 16, 0) is None
+
+
 def test_parallel_read_recovery_charges_elapsed_service_and_remaining_value():
     progress = _EicReadProgress(started_at=10.0, recovery_window=(10.4, 12.0))
     progress.keys.extend(make_offload_key(bytes([i]), 4) for i in range(8))
     progress.mark_verified(10.10)
-    # Later batches can be staged but are unusable without a contiguous prefix.
+    # With no contiguous prefix, half of the pages alone do not justify waiting.
     assert progress.retry_at(10.41, 16, 0) is None
     for now in (10.41, 10.65):
         assert progress.retry_at(now, 16, 4) == pytest.approx(10.7)

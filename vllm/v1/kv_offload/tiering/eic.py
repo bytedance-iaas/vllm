@@ -143,13 +143,17 @@ class _EicReadProgress:
 
     def retry_at(self, now: float, total: int, verified: int) -> float | None:
         """Keep useful in-flight reads inside their original economic budget."""
-        if self.recovery_window is not None and 0 < 2 * verified <= total:
+        staged = len(self.keys)
+        # A missing first batch leaves the contiguous prefix empty even
+        # when most pages passed validation. Use those pages as evidence
+        # of progress only; they cannot be published across a gap.
+        has_progress = verified > 0 or 2 * staged > total
+        if self.recovery_window is not None and has_progress and 2 * verified <= total:
             # Only a minority is usable. A retrying SDK batch can block an
             # otherwise fast read. Reserve the projected service time of
             # missing pages at the verified rate, using only observations
             # from this job. Charge the whole wait to the remaining prefix.
             soft, hard = self.recovery_window
-            staged = len(self.keys)
             if verified <= staged < total and self.last_verified_at > self.started_at:
                 elapsed = self.last_verified_at - self.started_at
                 remaining = elapsed * (total - staged) / staged
@@ -172,7 +176,6 @@ class _EicReadProgress:
         stall = _V5_PROGRESS_STALL_SECONDS
         if 2 * verified > total:
             allowance = self.recovered_gap
-            staged = len(self.keys)
             if verified < staged < total:
                 # Parallel lanes have already verified pages behind a gap.
                 # Allow one remaining service time at the observed rate,
