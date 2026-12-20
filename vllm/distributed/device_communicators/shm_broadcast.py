@@ -633,6 +633,7 @@ class MessageQueue:
             self.current_idx = 0
             self.local_reader_rank = handle.local_reader_ranks.index(rank)
             self._is_local_reader = True
+            self._background_reads = False
             self._is_remote_reader = False
 
             arena_handle = handle.tensor_arena_handle
@@ -717,6 +718,16 @@ class MessageQueue:
             # wait for the writer to send a message
             recv = self.remote_socket.recv()
             assert recv == b"READY"
+
+    def try_enable_background_reads(self) -> bool:
+        """Transfer a local reader to a dedicated thread before its next read."""
+        # An arena reader records page release events on the calling thread's
+        # compute stream, ordered after H2D. Keep those reads on the worker.
+        if not self._is_local_reader or self.tensor_arena is not None:
+            return False
+        self._background_reads = True
+        self._spin_condition.busy_loop_s = 0
+        return True
 
     def shutdown(self):
         """If this is an idle reader, wakes it up so it can clean up and shut
@@ -851,7 +862,7 @@ class MessageQueue:
             written_flag = metadata_buffer[0]
             return not (not written_flag or read_flag)
 
-        if SPINLOOP_EXT_ENABLED and not check_readable():
+        if SPINLOOP_EXT_ENABLED and not self._background_reads and not check_readable():
             spinloop(
                 metadata_buffer[0 : self.local_reader_rank + 1],
                 check_readable,
@@ -868,7 +879,12 @@ class MessageQueue:
         # for readers, `self.current_idx` is the next block to read
         # if this block is not ready,
         # we need to wait until it is written
-        self._spin_condition.wait(timeout_ms=read_timeout.timeout_ms())
+        wait_ms = read_timeout.timeout_ms()
+        if self._background_reads:
+            # Don't spin against model launches. A notification can be lost,
+            # so recheck the ring after one positive ZMQ polling tick.
+            wait_ms = min(wait_ms, 1)
+        self._spin_condition.wait(timeout_ms=wait_ms)
 
         if self.shutting_down:
             raise RuntimeError("cancelled")

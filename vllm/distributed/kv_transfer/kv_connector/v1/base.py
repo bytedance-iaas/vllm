@@ -331,6 +331,17 @@ class KVConnectorBase_V1(ABC):
         """Reset worker state mutated while capturing CUDA graphs."""
         return
 
+    def get_committed_send_handler(
+        self,
+    ) -> Callable[[KVConnectorMetadata], None] | None:
+        """Optional worker callback for the MP input reader.
+
+        Only immutable, already committed sends may be submitted while another
+        batch runs. No loads, binding, or current-stream operations are allowed.
+        Keep completions private until normal binding of the same metadata.
+        """
+        return None
+
     def stage_loads_before_attn(self, metadata: KVConnectorMetadata) -> bool:
         """Optionally submit loads after block initialization in model runner V2.
 

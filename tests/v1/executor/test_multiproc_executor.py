@@ -1,15 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
 import weakref
 from collections import deque
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
+from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
+from vllm.distributed.device_communicators.shm_tensor_arena import ShmTensorArena
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+    MultiKVConnectorMetadata,
+)
+from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.executor.multiproc_executor import (
+    MultiprocExecutor,
+    WorkerProc,
+    _CommittedSendReader,
+)
 from vllm.v1.outputs import DraftTokenIds
 
 
@@ -171,3 +183,105 @@ def test_execute_worker_rpc_feeds_watchdog():
         worker_proc._execute_worker_rpc(("ok", (), {}, None))
 
     assert calls == ["feed", "rpc", "feed"]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_committed_send_reader_keeps_rpc_order(fail: bool) -> None:
+    writer = MessageQueue(
+        n_reader=1, n_local_reader=1, max_chunk_bytes=65536, max_chunks=3
+    )
+    source = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    seen = []
+    notified = threading.Event()
+
+    def submit(metadata):
+        seen.append(metadata)
+        notified.set()
+        if fail:
+            raise RuntimeError("submit failed")
+
+    reader = None
+    try:
+        writer.wait_until_ready()
+        source.wait_until_ready()
+        assert source.try_enable_background_reads()
+        reader = _CommittedSendReader(source, submit, device=None)
+        output = SchedulerOutput.make_empty()
+        output.kv_connector_metadata = MultiKVConnectorMetadata(metadata=())
+        sample = ("sample_tokens", (None,), {}, 0)
+        writer.enqueue(sample)
+        writer.enqueue(("execute_model", (output,), {}, None))
+        # Simulate a long-running model call. The callback must not depend on
+        # starting the next sample RPC or receiving another command.
+        assert notified.wait(timeout=5)
+        assert seen == [output.kv_connector_metadata]
+        assert reader.dequeue() == sample
+        if fail:
+            with pytest.raises(RuntimeError, match="submit failed"):
+                reader.dequeue()
+        else:
+            message = reader.dequeue()
+            assert message[0] == "execute_model"
+            assert message[1][0].kv_connector_metadata is seen[0]
+            writer.enqueue(("execute_model", (SchedulerOutput.make_empty(),), {}, 0))
+            assert reader.dequeue()[1][0].kv_connector_metadata is None
+            assert len(seen) == 1
+    finally:
+        if reader is not None:
+            reader.close()
+        else:
+            source.shutdown()
+        writer.shutdown()
+
+
+def test_committed_send_reader_stops_when_full() -> None:
+    writer = MessageQueue(
+        n_reader=1, n_local_reader=1, max_chunk_bytes=65536, max_chunks=3
+    )
+    source = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    reader = None
+    arrived = threading.Event()
+    seen = []
+
+    def submit(metadata):
+        seen.append(metadata)
+        if len(seen) == 2:
+            arrived.set()
+
+    try:
+        writer.wait_until_ready()
+        source.wait_until_ready()
+        assert source.try_enable_background_reads()
+        reader = _CommittedSendReader(source, submit, device=None)
+        output = SchedulerOutput.make_empty()
+        output.kv_connector_metadata = MultiKVConnectorMetadata(metadata=())
+        for _ in range(3):
+            writer.enqueue(("execute_model", (output,), {}, None))
+        assert arrived.wait(timeout=5)
+    finally:
+        if reader is not None:
+            reader.close()
+        else:
+            source.shutdown()
+        writer.shutdown()
+    assert len(seen) == 2
+
+
+def test_arena_release_stays_on_the_worker_stream() -> None:
+    writer = MessageQueue(
+        n_reader=1, n_local_reader=1, max_chunk_bytes=65536, max_chunks=3
+    )
+    arena = ShmTensorArena(1, slot_bytes=4096, n_slots=2)
+    handle = replace(writer.export_handle(), tensor_arena_handle=arena.handle())
+    source = MessageQueue.create_from_handle(handle, rank=0)
+    try:
+        writer.wait_until_ready()
+        source.wait_until_ready()
+        assert not writer.try_enable_background_reads()
+        assert not source.try_enable_background_reads()
+        # A rejected handover leaves normal reads usable.
+        writer.enqueue("foreground")
+        assert source.dequeue(timeout=5) == "foreground"
+    finally:
+        source.shutdown()
+        writer.shutdown()

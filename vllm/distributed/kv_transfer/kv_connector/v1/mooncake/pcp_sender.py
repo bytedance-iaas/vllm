@@ -4,6 +4,7 @@
 """Per-epoch sender bindings for replicated PCP transfers."""
 
 import asyncio
+import threading
 import time
 from collections import deque
 from collections.abc import Callable
@@ -14,25 +15,60 @@ _Fence = TypeVar("_Fence")
 
 
 class PCPWriterHistory(Generic[_Fence]):
-    """Bounded, single-stream write fences. Only the worker thread uses these."""
+    """Single-stream fences shared with an optional command reader."""
 
     def __init__(self, max_steps: int):
         self._steps: deque[tuple[int, tuple[str, ...], _Fence]] = deque(
             maxlen=max_steps
         )
         self._last = 0
+        self._lock = threading.Lock()
+        self._pending: dict[str, int] = {}
+        self._held: set[str] = set()
 
     def record(self, step: int, writers: tuple[str, ...], fence: _Fence) -> None:
         if not step:
             return
-        if step <= self._last:
-            self._steps.clear()
-            return
-        self._last = step
-        self._steps.append((step, writers, fence))
+        with self._lock:
+            if step <= self._last:
+                self._steps.clear()
+                return
+            self._last = step
+            self._steps.append((step, writers, fence))
 
     def lookup(self, required: dict[str, int]) -> _Fence | None:
         """Use the newest matching fence only if it covers the entire send."""
+        with self._lock:
+            return self._lookup(required)
+
+    def reserve(self, required: dict[str, int]) -> _Fence | None:
+        """Reserve once before handing the ready event to the sender loop."""
+        with self._lock:
+            if self._pending.keys() & required.keys():
+                return None
+            fence = self._lookup(required)
+            if fence is not None:
+                self._pending.update(required)
+            return fence
+
+    def bind(self, committed: dict[str, int]) -> set[str]:
+        """Consume only the exact reservations carried by this command."""
+        with self._lock:
+            sent = {
+                key for key, step in committed.items() if self._pending.get(key) == step
+            }
+            for key in sent:
+                del self._pending[key]
+            return sent
+
+    def filter_completions(self, finished: set[str]) -> None:
+        """Keep early receipts out of the preceding batch's results."""
+        with self._lock:
+            finished.update(self._held)
+            self._held = finished.intersection(self._pending)
+            finished.difference_update(self._held)
+
+    def _lookup(self, required: dict[str, int]) -> _Fence | None:
         if not required:
             return None
         remaining = set(required)

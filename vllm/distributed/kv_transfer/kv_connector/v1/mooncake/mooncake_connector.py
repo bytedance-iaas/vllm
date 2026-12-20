@@ -899,6 +899,13 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             return {}
         return self.pcp_terminal_steps
 
+    def terminal_sends(self, required: dict[ReqId, int]) -> "MooncakeConnectorMetadata":
+        """Keep the full transfer-group ABI for the already committed writes."""
+        sends = MooncakeConnectorMetadata()
+        sends.scheduler_transfer_group_ids = self.scheduler_transfer_group_ids
+        sends.reqs_to_send = {key: self.reqs_to_send[key] for key in required}
+        return sends
+
     def add_new_req(
         self,
         request_id: ReqId,
@@ -1132,7 +1139,12 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[set[str] | None, set[str] | None]:
         """Get the finished recving and sending requests."""
         assert self.connector_worker is not None
-        return self.connector_worker.get_finished()
+        sent, received = self.connector_worker.get_finished()
+        if self._writer_history is not None:
+            ready = sent or set()
+            self._writer_history.filter_completions(ready)
+            sent = ready or None
+        return sent, received
 
     def get_transfer_results(
         self, finished_req_ids: set[str]
@@ -1141,7 +1153,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         while self._fenced_saves and self._fenced_saves[0].done():
             self._fenced_saves.popleft().result()
-        return self.connector_worker.get_transfer_results()
+        results = self.connector_worker.get_transfer_results()
+        if self._writer_history is not None:
+            self._writer_history.filter_completions(results.finished_sending)
+        return results
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Get block IDs whose remote KV load failed."""
@@ -1168,6 +1183,45 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         """MooncakeConnector does not save explicitly."""
         pass
 
+    def get_committed_send_handler(
+        self,
+    ) -> Callable[[KVConnectorMetadata], None] | None:
+        worker = self.connector_worker
+        history = self._writer_history
+        if (
+            history is None
+            or worker is None
+            or not worker.is_sender_worker
+            or worker._pcp_devices is not None
+            or ENGINE_LEVEL == ObsLevel.L3_CANARY
+            or self._vllm_config.parallel_config.nnodes_within_dp != 1
+            or self._kv_transfer_config.get_from_extra_config(
+                "pcp_committed_read_ahead", False
+            )
+            is not True
+        ):
+            return None
+
+        def submit(metadata: KVConnectorMetadata) -> None:
+            assert isinstance(metadata, MooncakeConnectorMetadata)
+            required = metadata.committed_writes()
+            if not required or metadata.reqs_not_processed:
+                return
+            fence = history.reserve(required)
+            if fence is None:
+                return
+            # No speculative writes, directory changes, or new request setup.
+            # The original command retains all non-terminal work on the worker.
+            sends = metadata.terminal_sends(required)
+            self._fenced_saves.append(
+                asyncio.run_coroutine_threadsafe(
+                    worker.record_send_reqs(sends, fence), worker.sender_loop
+                )
+            )
+            logger.info_once("PCP committed sends submitted by the MP reader")
+
+        return submit
+
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
         if not self._publish_with_previous_fence:
@@ -1176,7 +1230,14 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         fence = self._previous_writer_fence
         if self._writer_history is not None:
             assert isinstance(connector_metadata, MooncakeConnectorMetadata)
-            fence = self._writer_history.lookup(connector_metadata.committed_writes())
+            history = self._writer_history
+            committed = connector_metadata.committed_writes()
+            for key in history.bind(committed):
+                # The reader already submitted this transfer. Leave registrations,
+                # cancellation, and empty sends on the normal execution path.
+                del connector_metadata.reqs_to_send[key]
+                del connector_metadata.pcp_terminal_steps[key]
+            fence = history.lookup(connector_metadata.committed_writes())
             if fence is not None:
                 logger.info_once("PCP committed KV matched an async writer event")
         if fence is not None:

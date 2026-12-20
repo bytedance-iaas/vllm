@@ -381,3 +381,56 @@ def test_async_writer_requires_a_complete_retired_batch():
     meta.reqs_to_send["live"] = ("tl", [[31, 12]])
     meta.pcp_terminal_steps["live"] = 7
     assert meta.committed_writes() == {}
+
+
+def test_prefetched_receipts_wait_for_matching_terminal_bind():
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.pcp_sender import (
+        PCPWriterHistory,
+    )
+
+    history = PCPWriterHistory[str](2)
+    history.record(7, ("a", "b"), "first")
+    history.record(8, ("b", "c"), "second")
+    assert history.reserve({"b": 7}) is None
+    assert history.reserve({"a": 7, "b": 9}) is None
+    assert history.reserve({"a": 7}) == "first"
+    assert history.reserve({"a": 7, "b": 8}) is None
+    assert history.reserve({"b": 8, "c": 8}) == "second"
+    # The old GPU event can expire before the terminal command is bound.
+    history.record(9, ("next",), "third")
+    arrived = {"a", "b", "unrelated"}
+    history.filter_completions(arrived)
+    assert arrived == {"unrelated"}
+    assert history.bind({"a": 8}) == set()
+    assert history.bind({}) == set()
+    assert history.bind({"a": 7}) == {"a"}
+    ready = set()
+    history.filter_completions(ready)
+    assert ready == {"a"}
+    assert history.bind({"a": 7}) == set()
+    assert history.bind({"b": 8, "c": 8}) == {"b", "c"}
+    late = {"c"}
+    history.filter_completions(late)
+    assert late == {"b", "c"}
+    empty = set()
+    history.filter_completions(empty)
+    assert not empty
+
+
+def test_committed_send_preserves_layout_without_publishing_other_work():
+    meta = MooncakeConnectorMetadata()
+    meta.scheduler_transfer_group_ids = (0, 2)
+    meta.reqs_to_send.update(
+        finished=("wire-a", [[2, 3], [4, 5, 6, 7]]),
+        initial=("wire-b", []),
+        empty=("wire-c", [[], []]),
+    )
+    meta.reqs_without_blocks.add("empty")
+    meta.pcp_terminal_steps["finished"] = 17
+    required = meta.committed_writes()
+    assert required == {"finished": 17}
+    early = meta.terminal_sends(required)
+    assert early.scheduler_transfer_group_ids == (0, 2)
+    assert early.reqs_to_send == {"finished": ("wire-a", [[2, 3], [4, 5, 6, 7]])}
+    assert not early.reqs_without_blocks
+    assert set(meta.reqs_to_send) == {"finished", "initial", "empty"}

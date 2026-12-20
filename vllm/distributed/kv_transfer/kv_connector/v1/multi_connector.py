@@ -514,6 +514,22 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             c.set_host_xfer_buffer_ops(copy_operation)
 
+    def get_committed_send_handler(
+        self,
+    ) -> Callable[[KVConnectorMetadata], None] | None:
+        if not self._split_pcp_completions:
+            return None
+        producer = self._producer
+        handler = self._connectors[producer].get_committed_send_handler()
+        if handler is None:
+            return None
+
+        def submit(metadata: KVConnectorMetadata) -> None:
+            assert isinstance(metadata, MultiKVConnectorMetadata)
+            handler(metadata.metadata[producer])
+
+        return submit
+
     def stage_loads_before_attn(self, metadata: KVConnectorMetadata) -> bool:
         # Only the composite PCP producer guarantees that the offloader is
         # the sole reader and the other connector only publishes sends.

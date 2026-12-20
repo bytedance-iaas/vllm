@@ -30,7 +30,9 @@ from vllm.config import VllmConfig
 from vllm.distributed import destroy_distributed_environment, destroy_model_parallel
 from vllm.distributed.device_communicators.shm_broadcast import Handle, MessageQueue
 from vllm.distributed.ec_transfer.ec_connector.utils import ECOutputAggregator
+from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_dp_group,
@@ -705,6 +707,72 @@ class WorkerProcHandle:
         )
 
 
+_WorkerRPC = tuple[str | bytes, tuple[Any, ...], dict[str, Any], int | None]
+
+
+class _CommittedSendReader:
+    """Read ahead by at most a sample_tokens and the following execute_model.
+
+    After handover this is the sole consumer of the local command queue.
+    Only the worker executes RPCs and emits replies, in the original order.
+    """
+
+    def __init__(
+        self,
+        source: MessageQueue,
+        submit: Callable[[KVConnectorMetadata], None],
+        device: torch.device | None,
+    ) -> None:
+        self._source = source
+        self._submit = submit
+        self._device = device
+        self._incoming: queue.SimpleQueue[_WorkerRPC | BaseException] = (
+            queue.SimpleQueue()
+        )
+        self._slots = threading.Semaphore(2)
+        self._stopping = threading.Event()
+        self._thread = Thread(target=self._read, name="WorkerInput", daemon=True)
+        self._thread.start()
+
+    def _read(self) -> None:
+        try:
+            if self._device is not None:
+                current_platform.set_device(self._device)
+            while True:
+                self._slots.acquire()
+                if self._stopping.is_set():
+                    return
+                rpc = self._source.dequeue(indefinite=True)
+                if self._stopping.is_set():
+                    return
+                if rpc[0] == "execute_model" and rpc[1]:
+                    self._inspect(rpc[1][0])
+                self._incoming.put(rpc)
+                del rpc
+        except BaseException as exc:
+            # Never replay a possibly submitted transfer on a different thread.
+            self._incoming.put(exc)
+
+    def _inspect(self, output: SchedulerOutput) -> None:
+        if output.kv_connector_metadata is not None:
+            self._submit(output.kv_connector_metadata)
+
+    def dequeue(self) -> _WorkerRPC:
+        item = self._incoming.get()
+        if isinstance(item, BaseException):
+            raise item
+        self._slots.release()
+        return item
+
+    def close(self) -> None:
+        self._stopping.set()
+        self._slots.release()
+        self._source.shutdown()
+        self._thread.join(timeout=5)
+        if self._thread.is_alive():
+            logger.error("MP input reader did not stop before worker shutdown")
+
+
 class WorkerProc:
     """Wrapper that runs one Worker in a separate process."""
 
@@ -1154,15 +1222,38 @@ class WorkerProc:
     def worker_busy_loop(self):
         """Main busy loop for Multiprocessing Workers."""
         assert self.rpc_broadcast_mq is not None
-        while True:
-            with get_watch_dog().disable():
-                rpc_request = self.rpc_broadcast_mq.dequeue(indefinite=True)
-            self._execute_worker_rpc(rpc_request)
-            del rpc_request
+        reader: _CommittedSendReader | None = None
+        try:
+            while True:
+                with get_watch_dog().disable():
+                    rpc_request = (
+                        self.rpc_broadcast_mq.dequeue(indefinite=True)
+                        if reader is None
+                        else reader.dequeue()
+                    )
+                self._execute_worker_rpc(rpc_request)
+                if (
+                    rpc_request[0] == "initialize_from_config"
+                    and reader is None
+                    and self.use_async_scheduling
+                    and has_kv_transfer_group()
+                ):
+                    handler = get_kv_transfer_group().get_committed_send_handler()
+                    if (
+                        handler is not None
+                        and self.rpc_broadcast_mq.try_enable_background_reads()
+                    ):
+                        reader = _CommittedSendReader(
+                            self.rpc_broadcast_mq, handler, self.worker.device
+                        )
+                del rpc_request
+        finally:
+            if reader is not None:
+                reader.close()
 
     def _execute_worker_rpc(
         self,
-        rpc_request: tuple[str | bytes, tuple[Any, ...], dict[str, Any], int | None],
+        rpc_request: _WorkerRPC,
     ) -> None:
         """Execute one RPC in a separate frame from the dequeue loop."""
         method, args, kwargs, output_rank = rpc_request
