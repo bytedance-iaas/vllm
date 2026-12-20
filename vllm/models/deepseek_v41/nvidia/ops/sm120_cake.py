@@ -319,11 +319,15 @@ def try_tuned_cake_decode(
     from flashinfer.mla._sparse_mla_sm120 import cake_dsv41_mixed as cake
     from flashinfer.mla._sparse_mla_sm120._prepared import _workspace_tensor_view
 
-    if (
-        prefill
-        and torch.cuda.get_device_properties(query.device).multi_processor_count != 110
-    ):
-        return False
+    adjacent_heads = False
+    if prefill:
+        properties = torch.cuda.get_device_properties(query.device)
+        if properties.multi_processor_count != 110:
+            return False
+        # Both H32 blocks fetch the same SWA and selected KV rows. Once
+        # the query alone exceeds L2, a full token sweep between the two
+        # blocks displaces those rows. Launch the two blocks together.
+        adjacent_heads = 0 < properties.L2_cache_size < query.nbytes
     call = cake._prepare_decode(
         query,
         swa,
@@ -389,7 +393,7 @@ def try_tuned_cake_decode(
         plan.chunks_per_block,
         plan.decode_body,
         plan.merge_body,
-        plan.hb_major,
+        plan.hb_major or (adjacent_heads and plan.num_splits == 1),
         float(scale),
         1.0,
         cake._resolve_enable_pdl(None, query.device),

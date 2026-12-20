@@ -192,7 +192,7 @@ def test_v41_cake_source_guard(tmp_path):
     reason="SM120 Cake CUDA 13.0/13.2 specialization",
 )
 @pytest.mark.parametrize(
-    "tokens", [32, 40, 128, 236, 257, 511, 1024, 2048, 2049, 2176, 4097]
+    "tokens", [32, 40, 128, 236, 257, 511, 1024, 1536, 1537, 2048, 2049, 2176, 4097]
 )
 def test_v41_cake_word_decode_matches_flashinfer(tokens, monkeypatch):
     """Check both split and direct paths with independent adjacent FP4 scales."""
