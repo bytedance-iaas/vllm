@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import fields
+
 import numpy as np
 import pytest
 import torch
@@ -9,7 +11,10 @@ import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
-from vllm.v1.attention.backends.mla.indexer import build_prefill_chunk_metadata
+from vllm.v1.attention.backends.mla.indexer import (
+    _split_prefill_chunk_queries,
+    build_prefill_chunk_metadata,
+)
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_filter_and_convert_dcp_index,
 )
@@ -1038,3 +1043,48 @@ def test_pcp_plan_deinterleave_restores_global_order(
             restored[row_start[row] : row_start[row] + g, 0],
             torch.arange(starts[i], starts[i] + g, dtype=torch.float32),
         )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
+@pytest.mark.parametrize("dcp_world_size", [1, 2])
+@pytest.mark.parametrize("compress_ratio", [1, 2, 4, 128])
+def test_prefill_query_subchunks_match_direct_metadata(dcp_world_size, compress_ratio):
+    """Shared KV metadata must preserve query-local causal bounds and gather order."""
+    query_start_loc_cpu = torch.tensor([0, 7, 26, 33], dtype=torch.int32)
+    seq_lens = torch.tensor([10, 2051, 124], dtype=torch.int32)
+    compressed = seq_lens // compress_ratio
+    args = dict(
+        start_idx=1,
+        end_idx=2,
+        query_start_loc=query_start_loc_cpu.cuda(),
+        query_start_loc_cpu=query_start_loc_cpu,
+        uncompressed_seq_lens=seq_lens.cuda(),
+        compressed_seq_lens=compressed.cuda(),
+        compressed_seq_lens_cpu=compressed,
+        block_table=torch.arange(24, dtype=torch.int32, device="cuda").view(3, 8),
+        compress_ratio=compress_ratio,
+        dcp_rank=dcp_world_size - 1,
+        dcp_world_size=dcp_world_size,
+        cp_kv_cache_interleave_size=2,
+    )
+    whole = build_prefill_chunk_metadata(**args)
+    assert whole is not None
+    windows = [slice(0, 5), slice(5, 12), slice(12, 18), slice(18, 38)]
+    split = _split_prefill_chunk_queries(whole, windows)
+    for q, actual in zip(windows, split, strict=True):
+        direct = build_prefill_chunk_metadata(
+            **args, query_slice=q, skip_kv_gather=q.start > 0
+        )
+        assert direct is not None
+        assert actual.token_to_seq is whole.token_to_seq
+        assert actual.cu_seq_lens is whole.cu_seq_lens
+        for field in fields(direct):
+            expected = getattr(direct, field.name)
+            result = getattr(actual, field.name)
+            if isinstance(expected, torch.Tensor):
+                assert result.is_contiguous() == expected.is_contiguous()
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+            else:
+                assert result == expected, field.name

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import groupby
+from operator import itemgetter
 from typing import Any
 
 import numpy as np
@@ -1674,8 +1676,20 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     request_offset=num_decodes,
                 )
 
+            # The dense logits budget can split a request into many query
+            # windows. Each reads the same keys. Preserve the original windows
+            # (including gather reuse) but only build their KV metadata once.
+            # PCP+DCP has its own global row plan and rank-local padding.
+            if req_idx is None:
+                ranges = [
+                    (req, [q for _, q in group])
+                    for req, group in groupby(chunk_specs, key=itemgetter(0))
+                ]
+            else:
+                ranges = [(req, [q]) for req, q in chunk_specs]
             chunks = []
-            for req_slice, query_slice in chunk_specs:
+            for req_slice, queries in ranges:
+                query_slice = queries[0] if len(queries) == 1 else None
                 pcp_plan = None
                 if req_idx is not None:
                     assert shard_rows is not None
@@ -1697,14 +1711,18 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     block_table,
                     self.compress_ratio,
                     query_slice=query_slice,
-                    skip_kv_gather=query_slice.start > 0,
+                    skip_kv_gather=query_slice is not None and query_slice.start > 0,
                     dcp_rank=self.dcp_rank,
                     dcp_world_size=self.dcp_world_size,
                     cp_kv_cache_interleave_size=self.compressed_cp_interleave_size,
                     pcp_plan=pcp_plan,
                 )
                 # Skip when total_seq_lens is 0 (i.e., no compressed token).
-                if metadata is not None:
+                if metadata is None:
+                    continue
+                if query_slice is None:
+                    chunks.extend(_split_prefill_chunk_queries(metadata, queries))
+                else:
                     chunks.append(metadata)
             row_shard_sizes = None
             if tp_prefill_row_sharding_supported(
@@ -2136,6 +2154,45 @@ def build_prefill_chunk_metadata(
         flashinfer_cu_seqlens_q=flashinfer_cu_seqlens_q,
         flashinfer_q_causal_offsets=flashinfer_q_causal_offsets,
     )
+
+
+def _split_prefill_chunk_queries(
+    chunk: DeepseekV32IndexerPrefillChunkMetadata, queries: list[slice]
+) -> list[DeepseekV32IndexerPrefillChunkMetadata]:
+    """Slice one request's bounds, keeping its read-only KV layout for this step."""
+    # Only an individual request that exceeds the logits budget is split.
+    assert chunk.num_reqs == 1 and chunk.pcp_deinterleave_idx is None
+    n = chunk.token_end - chunk.token_start
+    bounds = [(min(q.start, n), min(q.stop, n)) for q in queries]
+    assert all(0 <= start <= stop for start, stop in bounds)
+    cu_q = offsets = None
+    if chunk.flashinfer_q_causal_offsets is not None:
+        # One pinned transfer for the ragged query descriptors. The base
+        # causal offset stays on device (the CPU sequence length may be an
+        # upper bound). Keep uncompressed row offsets even at partial blocks.
+        packed = async_tensor_h2d(
+            [v for start, stop in bounds for v in (0, stop - start, start)],
+            dtype=torch.int32,
+            device=chunk.cu_seq_lens.device,
+        ).view(-1, 3)
+        cu_q = packed[:, :2]
+        offsets = chunk.flashinfer_q_causal_offsets + packed[:, 2]
+
+    return [
+        replace(
+            chunk,
+            cu_seqlen_ks=chunk.cu_seqlen_ks[start:stop],
+            cu_seqlen_ke=chunk.cu_seqlen_ke[start:stop],
+            token_start=chunk.token_start + start,
+            token_end=chunk.token_start + stop,
+            skip_kv_gather=chunk.skip_kv_gather or start > 0,
+            flashinfer_cu_seqlens_q=cu_q[i] if cu_q is not None else None,
+            flashinfer_q_causal_offsets=(
+                offsets[i : i + 1] if offsets is not None else None
+            ),
+        )
+        for i, (start, stop) in enumerate(bounds)
+    ]
 
 
 _PREPARE_UNIFORM_DECODE_KERNEL = PrepareUniformDecodeKernel()
