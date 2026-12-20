@@ -123,6 +123,8 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
+        *,
+        max_segments_per_rank: int | None = None,
     ) -> CompressorMetadata:
         num_tokens = common_attn_metadata.slot_mapping.numel() // self.pcp_size
         positions = common_attn_metadata.positions
@@ -149,11 +151,20 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             token_to_req_indices=token_to_req_indices,
         )
         if self.pcp_size > 1:
-            self._link_pcp_chunks(metadata, common_attn_metadata.num_reqs, positions)
+            self._link_pcp_chunks(
+                metadata,
+                common_attn_metadata.num_reqs,
+                positions,
+                max_segments_per_rank,
+            )
         return metadata
 
     def _link_pcp_chunks(
-        self, metadata: CompressorMetadata, num_reqs: int, positions: torch.Tensor
+        self,
+        metadata: CompressorMetadata,
+        num_reqs: int,
+        positions: torch.Tensor,
+        max_segments_per_rank: int | None = None,
     ) -> None:
         """Link ratio-2 groups split across PCP chunks and pick the ring writes.
 
@@ -161,8 +172,14 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         speculative decoding, retain a full ring so rejected tokens can roll back.
         """
         num_tokens = metadata.slot_mapping.numel()
-        # Equal on every rank, so the gathers line up.
-        num_rows = min(num_tokens, 2 * self.vllm_config.scheduler_config.max_num_seqs)
+        # Only trim trailing, unpopulated segment slots. Each segment still
+        # sends its entire rollback tail. Never size a collective from the
+        # rank-local request count. Graphs keep the original static capacity.
+        capacity = 2 * self.vllm_config.scheduler_config.max_num_seqs
+        if max_segments_per_rank is not None:
+            assert num_reqs <= max_segments_per_rank <= capacity
+            capacity = max_segments_per_rank
+        num_rows = min(num_tokens, capacity)
         num_reqs = min(num_reqs, num_rows)
         query_start_loc = metadata.query_start_loc.long()
         starts = query_start_loc[:num_reqs].clamp(max=num_tokens - 1)

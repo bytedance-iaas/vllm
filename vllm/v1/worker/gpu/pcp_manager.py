@@ -64,6 +64,9 @@ class PCPBatchMetadata:
     # Final segment (rank, length) of each global query, including replicas.
     # Identical on every rank, unlike the rank-local request list.
     suffix_segments: tuple[tuple[int, int], ...] = ()
+    # Common upper bound on nonempty request segments in this eager batch.
+    # Local counts can differ, including an empty rank with one dummy entry.
+    max_segments_per_rank: int | None = None
 
     def single_suffix_owner(self, window: int, kept: int) -> int | None:
         """Prove that one rank holds all retained rows, without a collective."""
@@ -805,6 +808,11 @@ class PCPManager:
             pcp=PCPBatchMetadata(
                 global_num_tokens=global_batch.num_tokens,
                 suffix_segments=suffix_segments,
+                max_segments_per_rank=(
+                    max(1, max(map(len, segments_by_rank)))
+                    if batch_desc.cg_mode == CUDAGraphMode.NONE
+                    else None
+                ),
                 global_query_lens_np=num_scheduled_tokens[
                     local_to_global_batch_req_idx_np
                 ],

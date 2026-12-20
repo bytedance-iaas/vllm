@@ -16,6 +16,7 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
 from vllm.forward_context import BatchDescriptor, DPMetadata, create_forward_context
 from vllm.logger import init_logger
+from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
 from vllm.models.deepseek_v41.decoder_replay_layers import (
     DecoderReplayLayers,
     ReplayBatch,
@@ -272,16 +273,23 @@ def _fill_decode_swa_siblings(
 
 
 class ReplayAttnMetadata(ModelSpecificAttnMetadata):
-    """Hands the batch's replay starts to the sliding-window builders."""
+    """Pass replay starts and the common PCP segment bound to their builders."""
 
-    def __init__(self, replay_start: torch.Tensor) -> None:
+    def __init__(
+        self, replay_start: torch.Tensor, max_segments_per_rank: int | None = None
+    ) -> None:
         self.replay_start = replay_start
+        self.max_segments_per_rank = max_segments_per_rank
 
     def get_extra_attn_kwargs(
         self, attn_metadata_builder: Any, num_reqs: int
     ) -> dict[str, Any]:
         if isinstance(attn_metadata_builder, DeepseekSparseSWAMetadataBuilder):
             return {"replay_start": self.replay_start[:num_reqs]}
+        if self.max_segments_per_rank is not None and isinstance(
+            attn_metadata_builder, CompressorMetadataBuilder
+        ):
+            return {"max_segments_per_rank": self.max_segments_per_rank}
         return {}
 
 
@@ -601,7 +609,13 @@ class DeepseekV41ModelState(DefaultModelState):
                     local_slot_mappings[cacheable_groups], dim=1
                 )
             assert model_specific_attn_metadata is None
-            model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
+            pcp = input_batch.pcp
+            model_specific_attn_metadata = ReplayAttnMetadata(
+                replay_start,
+                pcp.max_segments_per_rank
+                if pcp is not None and not for_capture
+                else None,
+            )
         max_query_len = input_batch.max_query_len
         if max_query_len is None:
             max_query_len = int(input_batch.num_scheduled_tokens.max())

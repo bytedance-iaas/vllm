@@ -274,6 +274,11 @@ def test_partition_padding_is_derived_from_batch_descriptor(
 
     assert local_batch.num_tokens_after_padding == expected_tokens
     assert local_batch.num_reqs_after_padding == expected_reqs
+    assert local_batch.pcp is not None
+    if cg_mode == CUDAGraphMode.NONE:
+        assert local_batch.pcp.max_segments_per_rank == expected_reqs
+    else:
+        assert local_batch.pcp.max_segments_per_rank is None
 
 
 @pytest.mark.parametrize(
@@ -303,6 +308,8 @@ def test_replay_owner_agrees_across_partitions(monkeypatch, tokens, window, owne
     desc = BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.NONE, num_tokens=tokens, num_reqs=2
     )
+    segment_counts = []
+    bounds = set()
     for rank in range(8):
         manager = PCPManager(
             pcp_world_size=8,
@@ -313,11 +320,15 @@ def test_replay_owner_agrees_across_partitions(monkeypatch, tokens, window, owne
             max_num_tokens=tokens,
             replay_window=window,
         )
-        meta = manager.partition_batch(batch, desc).pcp
+        local = manager.partition_batch(batch, desc)
+        meta = local.pcp
         assert meta is not None
+        segment_counts.append(local.num_reqs)
+        bounds.add(meta.max_segments_per_rank)
         assert meta.single_suffix_owner(128, 256) == owner
         assert meta.single_suffix_owner(128, 257) is None
         assert meta.single_suffix_owner(128, 0) is None
+    assert bounds == {max(segment_counts)}
 
 
 @pytest.mark.parametrize("window", [64, 128])
@@ -358,9 +369,11 @@ def test_align_replay_preserves_partitions(monkeypatch, window):
             assert max(segments) == (length - window, window, 0)
 
 
+@pytest.mark.parametrize("shard_indexer", [False, True])
 @pytest.mark.parametrize("enabled,dcp", [(True, 1), (True, 2), (False, 1)])
-def test_align_replay_gather_and_write_order(monkeypatch, enabled, dcp):
+def test_align_replay_gather_and_write_order(monkeypatch, enabled, dcp, shard_indexer):
     monkeypatch.setenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE", str(int(enabled)))
+    monkeypatch.setenv("VLLM_DSV41_PCP_SHARD_INDEXER", str(int(shard_indexer)))
     monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
     lengths = np.array([1, 0, 1882, 6, 2050, 17, 16384], dtype=np.int32)
     prefill = np.array([False, True, True, False, True, True, True])
@@ -379,7 +392,7 @@ def test_align_replay_gather_and_write_order(monkeypatch, enabled, dcp):
     )
     expected = ref._build_batch_layout(lengths, np.zeros_like(lengths), prefill, starts)
     assert actual[1] == expected[1]
-    assert (actual[0] != expected[0]) == (enabled and dcp == 1)
+    assert (actual[0] != expected[0]) == ((enabled or shard_indexer) and dcp == 1)
     gather = manager._padded_gather_idx
     writes = manager._gathered_kv_write_mask
     indices = torch.arange(int(starts[-1]))

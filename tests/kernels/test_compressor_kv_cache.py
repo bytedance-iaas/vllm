@@ -1293,7 +1293,9 @@ def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
         n_local_heads=1,
         head_dim=4,
         _wq_b_proj=lambda qr, scale: qr,
-        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta: q,
+        _pack_swa_before_gather=False,
+        _pack_pcp_kv=False,
+        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta, *, separate_swa: q,
         _sparse_indexer_and_attn=lambda *args: None,
     )
     rows = torch.zeros(2, 4)
@@ -1374,6 +1376,7 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
             variance_epsilon=1e-20,
         ),
         k_cache=SimpleNamespace(prefix="index", kv_cache=index),
+        _produce_k_into=lambda *args: DeepseekV4Indexer._produce_k_into(indexer, *args),
         compress_ratio=2,
         use_fp4_kv=False,
     )
@@ -1398,7 +1401,9 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
         n_local_heads=1,
         head_dim=512,
         _wq_b_proj=lambda qr, scale: qr.clone(),
-        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta: q,
+        _pack_swa_before_gather=False,
+        _pack_pcp_kv=False,
+        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta, *, separate_swa: q,
         _sparse_indexer_and_attn=observe,
     )
 
@@ -1523,6 +1528,7 @@ def test_v41_pcp_ring_links_match_request_positions(
     )
     builder = SimpleNamespace(
         capacity=capacity,
+        tail_size=1,
         device=torch.device("cpu"),
         vllm_config=SimpleNamespace(
             scheduler_config=SimpleNamespace(max_num_seqs=len(lengths))
@@ -1569,7 +1575,26 @@ def test_v41_pcp_ring_links_match_request_positions(
     torch.testing.assert_close(torch.cat(contributed_keys), keys)
 
 
-def _build_pcp_ring_metadata(ranks, all_gather, spec, config, device, monkeypatch):
+def test_v41_pcp_segment_bound_reaches_only_the_compressor() -> None:
+    from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
+    from vllm.models.deepseek_v41.nvidia.model_state import ReplayAttnMetadata
+    from vllm.v1.attention.backends.mla.sparse_swa import (
+        DeepseekSparseSWAMetadataBuilder,
+    )
+
+    start = torch.tensor([8, 16, 32])
+    ring = CompressorMetadataBuilder.__new__(CompressorMetadataBuilder)
+    swa = DeepseekSparseSWAMetadataBuilder.__new__(DeepseekSparseSWAMetadataBuilder)
+    replay = ReplayAttnMetadata(start, 3)
+    assert replay.get_extra_attn_kwargs(ring, 1) == {"max_segments_per_rank": 3}
+    assert ReplayAttnMetadata(start).get_extra_attn_kwargs(ring, 1) == {}
+    assert replay.get_extra_attn_kwargs(object(), 1) == {}
+    assert replay.get_extra_attn_kwargs(swa, 1)["replay_start"].tolist() == [8]
+
+
+def _build_pcp_ring_metadata(
+    ranks, all_gather, spec, config, device, monkeypatch, bound
+):
     from vllm.models.deepseek_v41 import compressor as compressor_module
     from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
 
@@ -1580,12 +1605,21 @@ def _build_pcp_ring_metadata(ranks, all_gather, spec, config, device, monkeypatc
     )
     for local in ranks:
         builder = CompressorMetadataBuilder(spec, ["ring"], config, device)
-        local.metadata = builder.build(0, local.common)
+        local.metadata = builder.build(0, local.common, max_segments_per_rank=bound)
+        if bound is not None:
+            assert local.metadata.gather_tokens.numel() == (
+                min(bound, local.positions.numel()) * builder.tail_size
+            )
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Triton kernel")
 @pytest.mark.parametrize("pcp_size", [2, 4])
-def test_v41_pcp_compressor_preserves_pairs_and_decode_state(pcp_size, monkeypatch):
+@pytest.mark.parametrize(
+    "compact,speculative", [(False, False), (True, False), (True, True)]
+)
+def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
+    pcp_size, compact, speculative, monkeypatch
+):
     """Pairs split across PCP chunks and decode owner changes keep exact latents."""
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41 import compressor as compressor_module
@@ -1606,7 +1640,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(pcp_size, monkeypat
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32, max_num_seqs=4),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
-        speculative_config=None,
+        speculative_config=SimpleNamespace(enabled=True) if speculative else None,
     )
     spec = CircularBufferSpec(
         block_size=8, num_kv_heads=1, head_size=1024, head_size_v=0, dtype=torch.float32
@@ -1682,6 +1716,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(pcp_size, monkeypat
             )
 
         # Each rank's builder contributes its last-row candidates to a gather.
+        bound = max(r.common.num_reqs for r in ranks) if compact else None
         candidates: list[torch.Tensor] = []
         _build_pcp_ring_metadata(
             ranks,
@@ -1690,6 +1725,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(pcp_size, monkeypat
             config,
             device,
             monkeypatch,
+            bound,
         )
         _build_pcp_ring_metadata(
             ranks,
@@ -1698,6 +1734,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(pcp_size, monkeypat
             config,
             device,
             monkeypatch,
+            bound,
         )
         gathered_rows = torch.cat([r.raw[r.metadata.gather_tokens] for r in ranks])
         monkeypatch.setattr(
