@@ -640,7 +640,19 @@ class VllmConfig:
                 )
             )
             and self.cache_config.swa_bounded_replay
-            and not self.scheduler_config.async_scheduling
+            and (
+                not self.scheduler_config.async_scheduling
+                or (
+                    # Opt in on the Mooncake child so that both MultiConnector
+                    # and its per-child config select the same producer path.
+                    kv.get_from_extra_config("pcp_async_prefill", False) is True
+                    and model.enforce_eager
+                    and parallel.prefill_context_parallel_size == 8
+                    and parallel.data_parallel_size == 1
+                    and parallel.all2all_backend == "allgather_reducescatter"
+                    and not parallel.use_ubatching
+                )
+            )
             and self.use_v2_model_runner
         )
 

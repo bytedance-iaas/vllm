@@ -191,12 +191,6 @@ class Scheduler(SchedulerInterface):
         self.recompute_kv_load_failures = True
         self.defer_block_free = False
         self.defer_async_loads = False
-        self.eic_serial_load_when_full = (
-            os.getenv("VLLM_DSV41_EIC_SERIAL_LOAD_WHEN_FULL") == "1"
-            and vllm_config.is_dsv41_full_prefill_pcp_mooncake
-            and vllm_config.max_concurrent_batches == 1
-            and self.lora_config is None
-        )
         # Whether a preempted request's in-flight output must be dropped; see
         # KVConnectorBase_V1.requires_kv_delivery.
         self.requires_kv_delivery = False
@@ -236,6 +230,25 @@ class Scheduler(SchedulerInterface):
             )
 
             self.requires_kv_delivery = self.connector.requires_kv_delivery
+
+        # A full step may admit one ready Host load. The scheduler checks
+        # that no other H2D job is live, independently of the batch queue.
+        # With lookahead, require the consumer's deferred block-free fence
+        # and never move an allocation ahead of a deferred load.
+        self.eic_serial_load_when_full = (
+            os.getenv("VLLM_DSV41_EIC_SERIAL_LOAD_WHEN_FULL") == "1"
+            and vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            and self.lora_config is None
+            and (
+                vllm_config.max_concurrent_batches == 1
+                or (
+                    vllm_config.max_concurrent_batches == 2
+                    and self.scheduler_config.async_scheduling
+                    and self.defer_block_free
+                    and not self.defer_async_loads
+                )
+            )
+        )
 
         self.kv_event_publisher = EventPublisherFactory.create(
             self.kv_events_config,
