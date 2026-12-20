@@ -6,7 +6,7 @@ import json
 import math
 import os
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
 
@@ -972,9 +972,14 @@ def _pcp_medium_tiles(ranges: list, wide: str, local_experts: int) -> list:
     return out
 
 
-def _pcp_tail_tuning(
-    gate: str, down: str, sm_count: int
-) -> tuple[str, str, int] | None:
+class _PCPTailTuning(NamedTuple):
+    gate: str
+    down: str
+    send_blocks: int
+    projection_sms: tuple[int, int]
+
+
+def _pcp_tail_tuning(gate: str, down: str, sm_count: int) -> _PCPTailTuning | None:
     """Budget the two persistent projections that run alongside the PCP send."""
     up, w2 = json.loads(gate), json.loads(down)
     for cfg in (up, w2):
@@ -998,7 +1003,9 @@ def _pcp_tail_tuning(
     if not send_blocks:
         return None
     up["num_sms"] = w2["num_sms"] = sm_count - reserve
-    return json.dumps(up), json.dumps(w2), send_blocks
+    return _PCPTailTuning(
+        json.dumps(up), json.dumps(w2), send_blocks, (sm_count, sm_count - reserve)
+    )
 
 
 class HummingGroupedExperts(HummingExpertsBase):
@@ -1019,7 +1026,7 @@ class HummingGroupedExperts(HummingExpertsBase):
         )
         self._split_w2_tuning: str | None = None
         self._split_gate_tuning: str | None = None
-        self._tail_tuning: tuple[str, str, int] | None = None
+        self._tail_tuning: _PCPTailTuning | None = None
         if (
             os.getenv("VLLM_DSV41_PCP_AGRS_WIDE_MX") == "1"
             and self._active_mxfp4
@@ -1376,7 +1383,9 @@ class HummingGroupedExperts(HummingExpertsBase):
                         valid_shape_m=valid_shape_m,
                         expert_layout=layout,
                         compute_config=self.compute_config_str,
-                        tuning_config=tuning[0] if tuning else self._split_gate_tuning,
+                        tuning_config=tuning.gate
+                        if tuning
+                        else self._split_gate_tuning,
                     )
                     x, scales, secondary = active_silu_mxfp4(
                         gate_up, down, layout[-1:], start=layout[:1], scales=down_scale
@@ -1393,7 +1402,7 @@ class HummingGroupedExperts(HummingExpertsBase):
                     valid_shape_m=valid_shape_m,
                     expert_layout=layout,
                     compute_config=self.compute_config_str,
-                    tuning_config=tuning[1] if tuning else self._split_w2_tuning,
+                    tuning_config=tuning.down if tuning else self._split_w2_tuning,
                 )
 
             deferred.prefix_stream = deferred.project_and_send(
@@ -1402,7 +1411,8 @@ class HummingGroupedExperts(HummingExpertsBase):
                 expert_offsets,
                 project,
                 split_gate,
-                tail[2] if tail else None,
+                tail.send_blocks if tail else None,
+                tail.projection_sms if tail else None,
             )
         else:
             self.humming_forward(

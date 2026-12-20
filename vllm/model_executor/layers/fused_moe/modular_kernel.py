@@ -170,6 +170,7 @@ class DeferredUnpermute(TopKWeightAndReduce):
                 Callable[[torch.Tensor, bool], None],
                 bool,
                 int | None,
+                tuple[int, int] | None,
             ],
             torch.cuda.Stream,
         ]

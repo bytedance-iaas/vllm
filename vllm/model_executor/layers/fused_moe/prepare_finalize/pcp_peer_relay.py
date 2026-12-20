@@ -154,17 +154,60 @@ def _tile_boundary(start, stop, count, cumulative, cut):
 
 
 @triton.jit
-def _split_tiles(offsets, first, middle, last, SLOTS: tl.constexpr):
-    # Target a geometric 4:2:1 split of W13/W2 work. Each wave overlaps
-    # its completed sends with a shorter projection. Keep absolute row IDs.
+def _projection_cost(tiles, SMS: tl.constexpr):
+    # The grouped 128x256 projections use one persistent CTA per SM and
+    # no Stream-K. Count whole waves, weighted by K in units of 256.
+    gate = tl.cdiv(tiles * (4608 // 256), SMS)
+    down = tl.cdiv(tiles * (5120 // 256), SMS)
+    return gate * (5120 // 256) + down * (2304 // 256)
+
+
+@triton.jit
+def _projection_cuts(total, FULL: tl.constexpr, OVERLAP: tl.constexpr):
+    # A geometric 4:2:1 split leaves successively shorter projections
+    # alongside each send. Keep both cuts nearby to preserve the overlap.
+    first = (4 * total + 3) // 7
+    second = (6 * total + 3) // 7
+    if FULL > 0 and OVERLAP > 0:
+        # Search 16 x 8 neighboring tile boundaries. A row tile launches
+        # 18 or 20 CTAs, so moving just a few tiles can save a full wave.
+        candidate = tl.arange(0, 128)
+        a = first + candidate % 16 - 8
+        b = second + candidate // 16 - 4
+        valid = (a > 0) & (a < b) & (b < total)
+        cost = (
+            _projection_cost(a, FULL)
+            + _projection_cost(b - a, OVERLAP)
+            + _projection_cost(total - b, OVERLAP)
+        )
+        # Prefer the nearest cuts on ties, then the first candidate.
+        distance = tl.abs(first - a) + tl.abs(second - b)
+        score = (cost * 16 + distance) * 128 + candidate
+        best = tl.min(tl.where(valid, score, 2147483647), 0) % 128
+        first = tl.where(total >= 8, first + best % 16 - 8, first)
+        second = tl.where(total >= 8, second + best // 16 - 4, second)
+    return first, second
+
+
+@triton.jit
+def _split_tiles(
+    offsets,
+    first,
+    middle,
+    last,
+    SLOTS: tl.constexpr,
+    FULL: tl.constexpr = 0,
+    OVERLAP: tl.constexpr = 0,
+):
     i = tl.arange(0, 64)
     start = tl.load(offsets + i, i <= SLOTS, 0)
     stop = tl.load(offsets + i + 1, i < SLOTS, 0)
     count = tl.where(i < SLOTS, (stop - start + 127) // 128, 0)
     cumulative = tl.cumsum(count, 0)
     total = tl.sum(count, 0)
-    a = _tile_boundary(start, stop, count, cumulative, (4 * total + 3) // 7)
-    b = _tile_boundary(start, stop, count, cumulative, (6 * total + 3) // 7)
+    x, y = _projection_cuts(total, FULL, OVERLAP)
+    a = _tile_boundary(start, stop, count, cumulative, x)
+    b = _tile_boundary(start, stop, count, cumulative, y)
     tl.store(first + i, tl.minimum(start, a), i <= SLOTS)
     tl.store(middle + i, tl.minimum(tl.maximum(start, a), b), i <= SLOTS)
     tl.store(last + i, tl.maximum(start, b), i <= SLOTS)
@@ -454,6 +497,7 @@ class RelayCombine(PeerCombine):
         project: Callable[[torch.Tensor, bool], None],
         split_gate: bool = False,
         send_blocks: int | None = None,
+        projection_sms: tuple[int, int] | None = None,
     ) -> torch.cuda.Stream:
         """Overlap remote writes from complete rows with the remaining W2.
 
@@ -471,7 +515,12 @@ class RelayCombine(PeerCombine):
         middle = None
         if split_gate and self._pipeline_tiles(m):
             first, middle, second = (torch.empty_like(offsets) for _ in range(3))
-            _split_tiles[(1,)](offsets, first, middle, second, self.slots, num_warps=1)
+            # Offsets and the cuts stay on device. Only the static grid sizes
+            # come from Humming, and publishers share the same boundaries.
+            full, overlap = projection_sms or (0, 0)
+            _split_tiles[(1,)](
+                offsets, first, middle, second, self.slots, full, overlap, num_warps=1
+            )
             first.record_stream(comm)
             middle.record_stream(comm)
         elif split_gate:

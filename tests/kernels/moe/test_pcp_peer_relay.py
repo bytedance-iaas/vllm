@@ -302,16 +302,44 @@ def test_early_relay_stream_handoff(monkeypatch, fail_at):
         assert waits[-1] == (main, aux)
 
 
+def _reference_cuts(total, full, overlap):
+    a, b = (total * 4 + 3) // 7, (total * 6 + 3) // 7
+    if not full or not overlap or total < 8:
+        return a, b
+
+    def waves(rows, sms):
+        return 20 * ((18 * rows + sms - 1) // sms) + 9 * ((20 * rows + sms - 1) // sms)
+
+    _, _, right, left = min(
+        (
+            waves(x, full) + waves(y - x, overlap) + waves(total - y, overlap),
+            abs(a - x) + abs(b - y),
+            y,
+            x,
+        )
+        for y in range(b - 4, b + 4)
+        for x in range(a - 8, a + 8)
+        if 0 < x < y < total
+    )
+    return left, right
+
+
 @pytest.mark.skipif(
     not current_platform.is_device_capability(120), reason="SM120 routed PCP"
 )
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("width", [48, 49, 50, 63])
-def test_tile_boundaries_preserve_partial_and_empty_experts(dtype: torch.dtype, width):
+@pytest.mark.parametrize("grids", [(0, 0), (110, 92), (96, 80)])
+def test_tile_boundaries_preserve_partial_and_empty_experts(
+    dtype: torch.dtype, width, grids
+):
     for counts in (
         [0] * width,
         [0] * (width - 1) + [1],
         [641] + [0] * (width - 1),
+        [1] * 8 + [0] * (width - 8),
+        [13111] + [0] * (width - 1),
+        [i * i % 577 for i in range(width)],
         ([1, 128, 257, 0] * 16)[:width],
     ):
         offsets = torch.tensor([0, *counts], dtype=dtype, device="cuda").cumsum(
@@ -322,9 +350,13 @@ def test_tile_boundaries_preserve_partial_and_empty_experts(dtype: torch.dtype, 
         for count in counts:
             ends.extend(total + min(count, j + 128) for j in range(0, count, 128))
             total += count
-        cuts = [0, *[([0] + ends)[(len(ends) * i + 3) // 7] for i in (4, 6)], total]
+        cuts = [
+            0,
+            *[([0] + ends)[i] for i in _reference_cuts(len(ends), *grids)],
+            total,
+        ]
         pieces = [torch.empty_like(offsets) for _ in range(3)]
-        _split_tiles[(1,)](offsets, *pieces, width, num_warps=1)
+        _split_tiles[(1,)](offsets, *pieces, width, *grids, num_warps=1)
         for piece, left, right in zip(pieces, cuts[:-1], cuts[1:]):
             assert torch.equal(piece, offsets.clamp(left, right))
 
@@ -333,7 +365,8 @@ def test_tile_boundaries_preserve_partial_and_empty_experts(dtype: torch.dtype, 
     not current_platform.is_device_capability(120), reason="SM120 routed PCP"
 )
 @pytest.mark.parametrize("width", [48, 49, 50, 63])
-def test_staggered_relay_matches_two_fence_reference(width):
+@pytest.mark.parametrize("grids", [(0, 0), (110, 92)])
+def test_staggered_relay_matches_two_fence_reference(width, grids):
     # Stage all eight senders before each visibility fence. Leave rows on
     # both sides of a tile cut and poison all uncomputed projections.
     device = torch.device("cuda")
@@ -382,7 +415,9 @@ def test_staggered_relay_matches_two_fence_reference(width):
             args = (plan, pointers, rank, m, bank, scratch, _ROW_BYTES, 8192)
             if stagger:
                 first, middle, last = (torch.empty_like(offsets) for _ in range(3))
-                _split_tiles[(1,)](offsets, first, middle, last, width, num_warps=1)
+                _split_tiles[(1,)](
+                    offsets, first, middle, last, width, *grids, num_warps=1
+                )
                 _route_plan[(triton.cdiv(rows, 256),)](
                     ids,
                     plan,

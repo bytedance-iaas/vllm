@@ -58,7 +58,8 @@ def test_pcp_tail_reserves_room_only_for_compatible_full_grids() -> None:
     down = json.dumps(cfg | {"evict_weights_first": True})
     tuning = _pcp_tail_tuning(gate, down, 110)
     assert tuning is not None
-    up, w2, blocks = tuning
+    up, w2, blocks, grids = tuning
+    assert grids == (110, 92)
     assert blocks == 48
     assert json.loads(up) == cfg | {"num_sms": 92}
     assert json.loads(w2) == json.loads(down) | {"num_sms": 92}
