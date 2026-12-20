@@ -235,7 +235,7 @@ class GenerateRequest(BaseModel):
     @field_validator("token_ids")
     @classmethod
     def validate_token_ids(cls, v: list[int]) -> list[int]:
-        if any(t < 0 for t in v):
+        if min(v, default=0) < 0:
             raise ValueError("token_ids must not contain negative values")
         return v
 

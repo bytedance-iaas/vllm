@@ -4,10 +4,14 @@
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from http import HTTPStatus
+from typing import Any
 
+import msgspec
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
 from vllm.engine.protocol import EngineClient
@@ -41,19 +45,34 @@ def engine_client(request: Request) -> EngineClient:
     return request.app.state.engine_client
 
 
+class _TokenRequest(Request):
+    """Decode long token arrays once, leaving schema validation to FastAPI."""
+
+    async def json(self) -> Any:
+        if not hasattr(self, "_json"):
+            body = await self.body()
+            try:
+                self._json = msgspec.json.decode(body)
+            except (msgspec.DecodeError, RecursionError, OverflowError):
+                # Preserve Starlette's accepted encodings and FastAPI's JSON
+                # error locations for inputs outside the fast decoder's subset.
+                return await super().json()
+        return self._json
+
+
+class _GenerateRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            return await handler(_TokenRequest(request.scope, request.receive))
+
+        return handle
+
+
 router = APIRouter()
 
 
-@router.post(
-    "/inference/v1/generate",
-    dependencies=[Depends(validate_json_request)],
-    responses={
-        HTTPStatus.OK.value: {"content": {"text/event-stream": {}}},
-        HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
-        HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},
-        HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
-    },
-)
 @with_cancellation
 @load_aware_call
 async def generate(request: GenerateRequest, raw_request: Request):
@@ -72,6 +91,21 @@ async def generate(request: GenerateRequest, raw_request: Request):
         return JSONResponse(content=generator.model_dump())
 
     return StreamingResponse(content=generator, media_type="text/event-stream")
+
+
+router.add_api_route(
+    "/inference/v1/generate",
+    generate,
+    methods=["POST"],
+    route_class_override=_GenerateRoute,
+    dependencies=[Depends(validate_json_request)],
+    responses={
+        HTTPStatus.OK.value: {"content": {"text/event-stream": {}}},
+        HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
+        HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},
+        HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
+    },
+)
 
 
 class PDLeaseQuery(BaseModel):

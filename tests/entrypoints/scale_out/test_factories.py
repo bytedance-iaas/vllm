@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 import logging
 from argparse import Namespace
 
@@ -75,6 +76,63 @@ def test_disabled_scale_out_routes_are_logged_at_info(caplog):
         for record in caplog.records
         if "--enable-scale-out" in record.message
     ] == [logging.INFO]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
+def test_generate_preserves_body_and_sampling_params(encoding):
+    app = FastAPI()
+    app.state.args = Namespace(tokens_only=True)
+    attach_router(app)
+    payload = {
+        "token_ids": [0, 13, 127, 4096] * 4096,
+        "sampling_params": {"max_tokens": 1, "temperature": 0.75},
+        "output_mode": "tokens",
+        "cache_salt": "前缀",
+    }
+    body = json.dumps(payload, ensure_ascii=False).encode(encoding)
+
+    class Receiver:
+        async def serve_tokens(self, request, raw_request):
+            assert request.token_ids == payload["token_ids"]
+            assert request.sampling_params.temperature == 0.75
+            assert request.is_sampling_param_provided("max_tokens")
+            assert not request.is_sampling_param_provided("top_p")
+            assert request.cache_salt == "前缀"
+            assert await raw_request.body() == body
+            assert await raw_request.json() == payload
+
+            async def stream():
+                yield b"ok"
+
+            return stream()
+
+    app.state.serving_tokens = Receiver()
+    response = TestClient(app).post(
+        GENERATE_PATH, content=body, headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 200
+    assert response.content == b"ok"
+
+
+@pytest.mark.parametrize(
+    ("body", "error", "location"),
+    [
+        ('{"token_ids":[1,]}', "json_invalid", 16),
+        ('{"token_ids":[],"sampling_params":{}}', "too_short", "token_ids"),
+        ('{"token_ids":[1,-2],"sampling_params":{}}', "value_error", "token_ids"),
+    ],
+)
+def test_generate_preserves_fastapi_errors(body, error, location):
+    app = FastAPI()
+    app.state.args = Namespace(tokens_only=True)
+    attach_router(app)
+    response = TestClient(app).post(
+        GENERATE_PATH, content=body, headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 422
+    first = response.json()["detail"][0]
+    assert first["type"] == error
+    assert first["loc"] == ["body", location]
 
 
 @pytest.mark.parametrize("tokens_only", [False, True])
