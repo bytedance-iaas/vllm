@@ -159,6 +159,12 @@ This overlaps part of AllGather and ReduceScatter with the expert GEMMs.
 Use at least 16,384 batched tokens and disable NCCL symmetric memory.
 Small steps with fewer than 1,024 rows per rank stay on the single-pass path.
 
+On SM120, the PCP peer relay can also overlap its first writes with the
+remaining grouped projections. For compatible wide MX tiles, the persistent
+grid leaves one eighth of the SMs free, rounded up. On a 110-SM device this
+gives 96 projection blocks and 40 sender blocks in five groups of eight.
+Other tile shapes and Stream-K retain their existing launch settings.
+
 For an eight-GPU SM120 PCIe node, the eager full-prefill configuration
 above can use `VLLM_DSV41_PCP_AGRS_INT8_COMBINE=1` with the single-pass
 path. Leave `VLLM_DSV41_PCP_AGRS_PIPELINE` off. This experimental exchange

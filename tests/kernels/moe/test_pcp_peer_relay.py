@@ -226,7 +226,7 @@ def test_early_relay_writes_only_complete_remote_rows(dtype, split_gate, width):
             offsets,
             project,
             split_gate,
-            48 if split_gate else None,
+            40 if split_gate else None,
         )
         assert stream == comm
         torch.cuda.current_stream().wait_stream(stream)
@@ -329,7 +329,7 @@ def _reference_cuts(total, full, overlap):
 )
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("width", [48, 49, 50, 63])
-@pytest.mark.parametrize("grids", [(0, 0), (110, 92), (96, 80)])
+@pytest.mark.parametrize("grids", [(0, 0), (110, 96), (110, 92), (96, 80)])
 def test_tile_boundaries_preserve_partial_and_empty_experts(
     dtype: torch.dtype, width, grids
 ):
@@ -365,7 +365,7 @@ def test_tile_boundaries_preserve_partial_and_empty_experts(
     not current_platform.is_device_capability(120), reason="SM120 routed PCP"
 )
 @pytest.mark.parametrize("width", [48, 49, 50, 63])
-@pytest.mark.parametrize("grids", [(0, 0), (110, 92)])
+@pytest.mark.parametrize("grids", [(0, 0), (110, 96), (110, 92)])
 def test_staggered_relay_matches_two_fence_reference(width, grids):
     # Stage all eight senders before each visibility fence. Leave rows on
     # both sides of a tile cut and poison all uncomputed projections.

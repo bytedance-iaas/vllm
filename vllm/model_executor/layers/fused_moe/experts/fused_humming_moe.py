@@ -996,9 +996,10 @@ def _pcp_tail_tuning(gate: str, down: str, sm_count: int) -> _PCPTailTuning | No
 
     # The wide SM120 MX tiles use nearly a full register file. A full grid
     # can stall the other stream until the last wave, even at high priority.
-    # Leave one sixth of the SMs available. The 8-warp sender fits three
-    # CTAs per SM. Use whole groups of eight so each CTA retains its peer.
-    reserve = sm_count // 6
+    # The 8-warp sender fits three CTAs per SM. Reserve one eighth of
+    # the grid (rounded up) so the peer writes do not displace persistent tiles.
+    # Keep complete peer groups, leaving any slack for the last wave.
+    reserve = (sm_count + 7) // 8
     send_blocks = min(96, reserve * 3 // 8 * 8)
     if not send_blocks:
         return None

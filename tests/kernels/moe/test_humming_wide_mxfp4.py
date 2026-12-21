@@ -59,10 +59,11 @@ def test_pcp_tail_reserves_room_only_for_compatible_full_grids() -> None:
     tuning = _pcp_tail_tuning(gate, down, 110)
     assert tuning is not None
     up, w2, blocks, grids = tuning
-    assert grids == (110, 92)
-    assert blocks == 48
-    assert json.loads(up) == cfg | {"num_sms": 92}
-    assert json.loads(w2) == json.loads(down) | {"num_sms": 92}
+    assert grids == (110, 96)
+    assert blocks == 40
+    assert blocks % 8 == 0 and blocks <= 3 * (grids[0] - grids[1])
+    assert json.loads(up) == cfg | {"num_sms": grids[1]}
+    assert json.loads(w2) == json.loads(down) | {"num_sms": grids[1]}
 
     assert _pcp_tail_tuning(gate, down, 120) is None
     for change in ({"num_ctas_per_sm": 2}, {"use_stream_k": True}, {"use_pdl": True}):
