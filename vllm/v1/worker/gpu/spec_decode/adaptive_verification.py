@@ -13,6 +13,7 @@ import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -29,6 +30,8 @@ _PROFILE_REPLAYS = 5
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.states import RequestState
     from vllm.v1.worker.utils import AttentionGroup
@@ -224,6 +227,14 @@ class AdmittedDraftCounts:
         return self._cpu.numpy()
 
 
+def _sm120_dp_budget(num_reqs: int, draft_budget: int) -> int:
+    """Limit a local graph vote without expanding the priced draft budget."""
+    for max_reqs, target in ((16, 40), (19, 48), (22, 64)):
+        if num_reqs <= max_reqs:
+            return min(draft_budget, target - num_reqs)
+    return draft_budget
+
+
 class AdaptiveVerificationManager:
     def __init__(
         self,
@@ -233,9 +244,11 @@ class AdaptiveVerificationManager:
         max_total_logits: int,
         copy_admitted_drafts_to_host: bool = False,
         max_concurrent_batches: int = 2,
+        tune_sm120_dp: bool = False,
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
+        self.tune_sm120_dp = tune_sm120_dp
         device = req_states.device
         self._copy_stream = new_d2h_stream(device)
 
@@ -467,6 +480,13 @@ class AdaptiveVerificationManager:
             for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
         }
         draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
+        if (
+            self.tune_sm120_dp
+            and num_sampling_requests == num_reqs
+            and num_non_draft_tokens_total + draft_budget > 40
+            and np.all(num_non_draft_tokens == 1)
+        ):
+            draft_budget = _sm120_dp_budget(num_reqs, draft_budget)
         # Rank-local confidences must not select different TP execution sizes.
         draft_budget = get_tp_group().broadcast_object(draft_budget, src=0)
         self._batch_budget = (
@@ -475,6 +495,37 @@ class AdaptiveVerificationManager:
             draft_budget,
         )
         return sum(num_non_draft_tokens_per_req.values()) + draft_budget
+
+    def refill_draft_budget(
+        self,
+        batch_desc: "BatchExecutionDescriptor",
+        dp_sync_state: "DPSyncState | None",
+        num_tokens: int,
+        *,
+        decode_graph_eligible: bool,
+    ) -> int:
+        """Admit more scheduled drafts within a DP-synced varlen decode graph."""
+        batch_budget = self._batch_budget
+        if (
+            batch_budget is None
+            or dp_sync_state is None
+            or not decode_graph_eligible
+            or batch_desc.cg_mode != CUDAGraphMode.FULL
+            or batch_desc.max_query_len is None
+            or num_tokens >= batch_desc.num_tokens
+        ):
+            return num_tokens
+        drafts, non_drafts, budget = batch_budget
+        num_non_draft_tokens = sum(non_drafts.values())
+        budget_limit = min(
+            sum(drafts.values()),
+            self._max_total_logits - len(drafts) * self.num_bonus_tokens,
+            batch_desc.num_tokens - num_non_draft_tokens,
+        )
+        if budget_limit > budget:
+            self._batch_budget = (drafts, non_drafts, budget_limit)
+            budget = budget_limit
+        return num_non_draft_tokens + budget
 
     def compact_batch(
         self,
@@ -649,6 +700,22 @@ def maybe_create_adaptive_verification_manager(
             "speculative config, or use a backend that does."
         )
 
+    pc = vllm_config.parallel_config
+    spec = vllm_config.speculative_config
+    tune_sm120_dp = (
+        envs.VLLM_TK300_DP_VERIFY_TUNING
+        and spec is not None
+        and spec.use_dspark()
+        and spec.num_speculative_tokens == 5
+        and "DSparkV41DraftModel" in spec.draft_model_config.architectures
+        and pc.enable_expert_parallel
+        and pc.data_parallel_size == 32
+        and pc.tensor_parallel_size == pc.pipeline_parallel_size == 1
+        and pc.prefill_context_parallel_size == pc.decode_context_parallel_size == 1
+        and num_bonus_tokens == 1
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+    )
     return AdaptiveVerificationManager(
         req_states,
         query_start_loc,
@@ -656,4 +723,5 @@ def maybe_create_adaptive_verification_manager(
         max_total_logits=max_total_logits,
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
         max_concurrent_batches=vllm_config.max_concurrent_batches,
+        tune_sm120_dp=tune_sm120_dp,
     )
