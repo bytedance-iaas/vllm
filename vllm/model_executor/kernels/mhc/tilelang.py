@@ -1,8 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from functools import cache
+
 import torch
 
+from vllm import envs
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
+
+
+@cache
+def sm120_mhc_tuning(hidden_size: int, hc_mult: int):
+    if not (
+        envs.VLLM_TK300_MHC_TUNING
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+    ):
+        return None
+    from vllm.utils.deep_gemm import get_sm120_mhc_tuning
+
+    tuning = get_sm120_mhc_tuning()
+    return (
+        tuning if tuning is not None and tuning.supports(hidden_size, hc_mult) else None
+    )
 
 
 def _hc_prenorm_gemm_outputs(
@@ -265,6 +285,7 @@ def mhc_fused_post_pre_delayed_tilelang(
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
     capture_aux: bool = False,
+    tune_sm120: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -295,6 +316,7 @@ def mhc_fused_post_pre_delayed_tilelang(
         capture_aux: Also return the mean over the post-mapped streams, which
             draft models consume as the target's hidden state. It is folded
             into the collapse, which already reads those streams.
+        tune_sm120: Allow the optional T32/T40 SM120 schedules.
 
     Returns:
         The post-mapped residual streams, the post and residual coefficients,
@@ -309,6 +331,7 @@ def mhc_fused_post_pre_delayed_tilelang(
         _HC_PRENORM_GEMM_TILELANG_KERNEL,
         _MHC_FUSED_TILELANG_KERNEL,
         _MHC_POST_TILELANG_KERNEL,
+        _SM120_MHC_POST_TILELANG_KERNEL,
         mhc_fused_post_pre_split_config,
         mhc_pre_big_fuse_tilelang,
     )
@@ -365,7 +388,21 @@ def mhc_fused_post_pre_delayed_tilelang(
             aux,
         )
 
-    fused_config = mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
+    tuning = sm120_mhc_tuning(hidden_size, hc_mult) if tune_sm120 else None
+    tuned_fused = tuning is not None and num_tokens == tuning.FUSED_TOKENS
+    tiled_post_token_counts = (
+        getattr(tuning, "TILED_POST_TOKEN_COUNTS", (tuning.TILED_POST_TOKENS,))
+        if tuning is not None
+        else ()
+    )
+    tuned_post = num_tokens in tiled_post_token_counts
+    fused_config = (
+        None
+        if tuned_post
+        else mhc_fused_post_pre_split_config(
+            num_tokens, hidden_size, hc_mult, tuned_fused
+        )
+    )
     if fused_config is not None:
         mixes, sqrsum, residual_cur = _MHC_FUSED_TILELANG_KERNEL(
             comb_res_mix,
@@ -376,10 +413,14 @@ def mhc_fused_post_pre_delayed_tilelang(
             hc_mult,
             hidden_size,
             mix_size,
+            tune_sm120=tuned_fused,
         )
     else:
         residual_cur = torch.empty_like(residual)
-        _MHC_POST_TILELANG_KERNEL(
+        post_kernel = (
+            _SM120_MHC_POST_TILELANG_KERNEL if tuned_post else _MHC_POST_TILELANG_KERNEL
+        )
+        post_kernel(
             comb_res_mix,
             residual,
             post_layer_mix.view(num_tokens, hc_mult),
@@ -394,6 +435,8 @@ def mhc_fused_post_pre_delayed_tilelang(
         n_splits = (
             compute_mhc_pre_num_splits(input_size, num_tokens) if use_deep_gemm else 1
         )
+        if tuning is not None and tuned_post and use_deep_gemm:
+            n_splits = tuning.PRENORM_SPLITS
         mixes = torch.empty(
             n_splits, num_tokens, mix_size, dtype=torch.float32, device=residual.device
         )
@@ -496,6 +539,7 @@ def _mhc_fused_post_pre_delayed_tilelang_fake(
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
     capture_aux: bool = False,
+    tune_sm120: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:

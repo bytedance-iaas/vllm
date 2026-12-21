@@ -464,7 +464,10 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_eps = config.hc_eps
         self.hc_post_alpha = 2.0
         if vllm_config.kernel_config.enable_jit_warmup and current_platform.is_cuda():
+            from vllm.model_executor.kernels.mhc.tilelang import sm120_mhc_tuning
             from vllm.model_executor.kernels.mhc.tilelang_kernels import (
+                _MHC_FUSED_TILELANG_KERNEL,
+                _SM120_MHC_POST_TILELANG_KERNEL,
                 mhc_fused_post_pre_splits,
             )
             from vllm.model_executor.kernels.mhc.warmup import (
@@ -478,8 +481,28 @@ class DeepseekV4DecoderLayer(nn.Module):
             if self.use_sequence_parallel:
                 tp_size = vllm_config.parallel_config.tensor_parallel_size
                 max_tokens = (max_tokens + tp_size - 1) // tp_size
-            if is_deep_gemm_supported():
-                hc_dim = self.hc_mult * self.hidden_size
+            hc_dim = self.hc_mult * self.hidden_size
+            tuning = sm120_mhc_tuning(self.hidden_size, self.hc_mult)
+            tuned_splits: tuple[int, ...] = ()
+            dg_splits: tuple[int, ...] = ()
+            use_deep_gemm = is_deep_gemm_supported()
+            if tuning is not None:
+                if max_tokens >= tuning.FUSED_TOKENS:
+                    _MHC_FUSED_TILELANG_KERNEL.register_warmup(
+                        vllm_config=vllm_config,
+                        hidden_size=self.hidden_size,
+                        hc_mult=self.hc_mult,
+                        tune_sm120=True,
+                    )
+                    tuned_splits += (tuning.FUSED_CONFIG[1],)
+                if max_tokens >= tuning.TILED_POST_TOKENS:
+                    _SM120_MHC_POST_TILELANG_KERNEL.register_warmup(
+                        hidden_size=self.hidden_size,
+                        hc_mult=self.hc_mult,
+                    )
+                    if use_deep_gemm:
+                        dg_splits = (tuning.PRENORM_SPLITS,)
+            if use_deep_gemm:
                 is_broadcast_layer = (
                     get_pp_group().is_first_rank and extract_layer_index(prefix) == 0
                 )
@@ -489,6 +512,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                         n=self.hc_mult * (2 + self.hc_mult),
                         k=k,
                         num_splits=compute_mhc_pre_num_splits,
+                        extra_splits=dg_splits if k == hc_dim else (),
                     )
             # The epilogue compiles per projection width and per pre-mix mode.
             # The first layer projects the broadcast embedding, so it reads one
@@ -508,6 +532,8 @@ class DeepseekV4DecoderLayer(nn.Module):
                 "extra_splits": (
                     *mhc_fused_post_pre_splits(self.hidden_size, self.hc_mult),
                     *ampere_projection_splits(),
+                    *tuned_splits,
+                    *dg_splits,
                 ),
             }
             variants = [

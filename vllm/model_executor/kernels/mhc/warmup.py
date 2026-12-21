@@ -123,9 +123,10 @@ class HCPrenormGemmKernel(VllmJitKernel["HCPrenormGemmKernel.CompileKey"]):
         n: int,
         k: int,
         num_splits: Callable[[int, int], int],
+        extra_splits: Iterable[int] = (),
     ) -> list[CompileKey]:
         # num_splits is the caller's runtime heuristic; it moves every 64 tokens.
-        splits = {
+        splits = set(extra_splits) | {
             num_splits(k, num_tokens) for num_tokens in range(1, max_tokens + 1, 64)
         }
         return [self.CompileKey(n=n, k=k, n_splits=s) for s in sorted(splits)]

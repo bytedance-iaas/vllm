@@ -866,6 +866,7 @@ def mhc_shifted_post_pre(
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         capture_aux=capture_aux,
+        tune_sm120=not reduce_results,
     )
 
 

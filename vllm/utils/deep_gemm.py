@@ -294,6 +294,18 @@ def _import_deep_gemm():
 
 
 @functools.cache
+def get_sm120_mhc_tuning():
+    """Return the optional schedule module from the selected DeepGEMM package."""
+    module = _import_deep_gemm()
+    if module is not None:
+        try:
+            return importlib.import_module(f"{module.__name__}.sm120_mhc_tuning")
+        except ImportError:
+            pass
+    return None
+
+
+@functools.cache
 def has_deep_gemm_sm120_fp4_mqa() -> bool:
     """Check the selected package's SM120 FP4 MQA APIs and JIT assets."""
     if not is_deep_gemm_supported():

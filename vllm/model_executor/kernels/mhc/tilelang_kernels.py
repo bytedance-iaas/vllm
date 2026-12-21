@@ -77,7 +77,7 @@ def _fused_post_pre_single_pass_supported() -> bool:
 
 
 def mhc_fused_post_pre_split_config(
-    num_tokens: int, hidden_size: int, hc_mult: int
+    num_tokens: int, hidden_size: int, hc_mult: int, tune_sm120: bool = False
 ) -> tuple[int, int, int] | None:
     """Pick `(tile_n, n_splits, n_thr)` for the fused post + pre-norm GEMM.
 
@@ -86,6 +86,12 @@ def mhc_fused_post_pre_split_config(
     fused kernel's block. One source of truth for the dispatch decision, the
     compile key and the launch, which must agree.
     """
+    if tune_sm120:
+        from vllm.model_executor.kernels.mhc.tilelang import sm120_mhc_tuning
+
+        tuning = sm120_mhc_tuning(hidden_size, hc_mult)
+        if tuning is not None and num_tokens == tuning.FUSED_TOKENS:
+            return tuning.FUSED_CONFIG
     if num_tokens > _FUSED_POST_PRE_MAX_TOKENS:
         return None
     tile_n, n_splits, n_thr = _FUSED_POST_PRE_SINGLE_PASS
@@ -116,10 +122,12 @@ def mhc_fused_post_pre_split_config(
 
 
 def require_fused_post_pre_config(
-    num_tokens: int, hidden_size: int, hc_mult: int
+    num_tokens: int, hidden_size: int, hc_mult: int, tune_sm120: bool = False
 ) -> tuple[int, int, int]:
     """The config for a shape the caller has already committed to fusing."""
-    config = mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
+    config = mhc_fused_post_pre_split_config(
+        num_tokens, hidden_size, hc_mult, tune_sm120
+    )
     if config is None:
         raise ValueError(
             "the fused mHC post + pre-norm GEMM does not cover num_tokens="
@@ -1682,6 +1690,16 @@ class MhcPostTileLangKernel(VllmTileLangJitKernel["MhcPostTileLangKernel.Compile
         )
 
 
+class Sm120MhcPostTileLangKernel(MhcPostTileLangKernel):
+    @staticmethod
+    def kernel() -> Any:
+        from vllm.model_executor.kernels.mhc.tilelang import sm120_mhc_tuning
+
+        tuning = sm120_mhc_tuning(5120, 4)
+        assert tuning is not None
+        return tuning.get_tiled_post_kernel()
+
+
 class MhcFusedTileLangKernel(
     VllmTileLangJitKernel["MhcFusedTileLangKernel.CompileKey"]
 ):
@@ -1692,6 +1710,7 @@ class MhcFusedTileLangKernel(
         n_splits: int
         tile_n: int
         n_thr: int
+        tune_sm120: bool = False
 
     @staticmethod
     def kernel() -> Any:
@@ -1715,13 +1734,24 @@ class MhcFusedTileLangKernel(
             n_thr=config[2],
         )
 
+    def tuned_warmup_key(self, hidden_size: int, hc_mult: int) -> CompileKey:
+        from vllm.model_executor.kernels.mhc.tilelang import sm120_mhc_tuning
+
+        tuning = sm120_mhc_tuning(hidden_size, hc_mult)
+        assert tuning is not None
+        tile_n, n_splits, n_thr = tuning.FUSED_CONFIG
+        return self.CompileKey(hidden_size, hc_mult, n_splits, tile_n, n_thr, True)
+
     def get_warmup_keys(
         self,
         vllm_config: Any,
         *,
         hidden_size: int,
         hc_mult: int,
+        tune_sm120: bool = False,
     ) -> list[CompileKey]:
+        if tune_sm120:
+            return [self.tuned_warmup_key(hidden_size, hc_mult)]
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         return self._trace_dispatch(self.dispatch)(
             num_tokens=WarmupIntRange(1, max_tokens + 1),
@@ -1736,11 +1766,18 @@ class MhcFusedTileLangKernel(
         # __call__ derives the config from the token count, so warm with one
         # that selects this key's config.
         config = (compile_key.tile_n, compile_key.n_splits, compile_key.n_thr)
-        num_tokens = next(
-            t
-            for t in range(1, _FUSED_POST_PRE_MAX_TOKENS + 1)
-            if mhc_fused_post_pre_split_config(t, hidden_size, hc_mult) == config
-        )
+        if compile_key.tune_sm120:
+            from vllm.model_executor.kernels.mhc.tilelang import sm120_mhc_tuning
+
+            tuning = sm120_mhc_tuning(hidden_size, hc_mult)
+            assert tuning is not None
+            num_tokens = tuning.FUSED_TOKENS
+        else:
+            num_tokens = next(
+                t
+                for t in range(1, _FUSED_POST_PRE_MAX_TOKENS + 1)
+                if mhc_fused_post_pre_split_config(t, hidden_size, hc_mult) == config
+            )
         hc_mult3 = hc_mult * (2 + hc_mult)
         comb_mix = make_tilelang_warmup_tensor(
             torch.float32, num_tokens, hc_mult, hc_mult
@@ -1762,6 +1799,7 @@ class MhcFusedTileLangKernel(
             hc_mult=hc_mult,
             hidden_size=hidden_size,
             hc_mult3=hc_mult3,
+            tune_sm120=compile_key.tune_sm120,
         )
 
     @kernel_launcher
@@ -1775,10 +1813,11 @@ class MhcFusedTileLangKernel(
         hc_mult: int,
         hidden_size: int,
         hc_mult3: int,
+        tune_sm120: bool = False,
     ) -> TileLangLaunchSpec:
         num_tokens = residual_in.shape[0]
         tile_n, n_splits, n_thr = require_fused_post_pre_config(
-            num_tokens, hidden_size, hc_mult
+            num_tokens, hidden_size, hc_mult, tune_sm120
         )
         yp_out = residual_in.new_empty(
             (n_splits, num_tokens, hc_mult3), dtype=torch.float32
@@ -1901,5 +1940,6 @@ class HcHeadFusedTileLangKernel(
 _HC_PRENORM_GEMM_TILELANG_KERNEL = HcPrenormGemmTileLangKernel()
 _MHC_PRE_BIG_FUSE_TILELANG_KERNEL = MhcPreBigFuseTileLangKernel()
 _MHC_POST_TILELANG_KERNEL = MhcPostTileLangKernel()
+_SM120_MHC_POST_TILELANG_KERNEL = Sm120MhcPostTileLangKernel()
 _MHC_FUSED_TILELANG_KERNEL = MhcFusedTileLangKernel()
 _HC_HEAD_FUSED_TILELANG_KERNEL = HcHeadFusedTileLangKernel()
