@@ -657,6 +657,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """Reload weights in place."""
         vllm_config = self.vllm_config
         model = self.get_model()
+        if getattr(model, "tk300_moe_enabled", False):
+            raise RuntimeError(
+                "Reloading TK300 MegaMoE weights requires a worker restart."
+            )
         reload_weights(
             vllm_config, model, weights_iterator, weights_path, is_checkpoint_format
         )
@@ -1472,6 +1476,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             decode_graph_eligible = bool(
                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()
             )
+            if decode_graph_eligible and getattr(
+                self.model, "tk300_moe_enabled", False
+            ):
+                # The IAAS FULL graph accepts only the real prompt's last new
+                # token; other short extensions and resumed replay use stock.
+                terminal_prompt = (
+                    num_computed_prefill_tokens_np + 1 == prefill_len_np
+                ) & (prefill_len_np == self.req_states.prompt_len.np[idx_mapping_np])
+                decode_graph_eligible = bool(
+                    (terminal_prompt | ~is_prefilling_np).all()
+                )
 
         batch_state = BatchReqState(
             req_ids=req_ids,
@@ -2591,6 +2606,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             speculator.shutdown()
             self.speculator = None
         if hasattr(self, "model"):
+            if (
+                close_tk300 := getattr(self.model, "close_tk300_moe", None)
+            ) is not None:
+                close_tk300()
             clear_layer_kv_caches(self.model.modules())
             remove_bytecode_hooks(self.model)
             del self.model

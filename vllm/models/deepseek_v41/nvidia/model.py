@@ -135,6 +135,7 @@ from .quantization import DeferringMarlinExperts
 from .specialized_decode import records_decode_metadata, specialized_decode_config
 from .specialized_decode.ampere import is_ampere
 from .specialized_decode.hopper import is_hopper
+from .tk300_moe import TK300MoERunner, close_tk300_moe, prepare_tk300_moe
 
 if typing.TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
@@ -172,6 +173,9 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             reduce_results=reduce_results,
             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
         )
+
+    def _fused_moe_runner_cls(self) -> type[TK300MoERunner]:
+        return TK300MoERunner
 
     def defer_finalize(self) -> None:
         """Leave the routed top-k reduction to the next fused all-reduce + mHC.
@@ -992,6 +996,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.engram_layout = EngramLayout.from_config(config)
         engram_config = vllm_config.engram_config
         self.vllm_config = vllm_config
+        self.tk300_moe_runtime: typing.Any = None
         engram_prefetch_stream = (
             torch.cuda.Stream()
             if self.engram_layout is not None
@@ -1629,6 +1634,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         return False
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self.tk300_moe_runtime is not None:
+            raise RuntimeError(
+                "Reloading TK300 MegaMoE weights requires a worker restart."
+            )
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
             ("gate_up_proj", "w1", 0),
@@ -1901,9 +1910,16 @@ class DeepseekV41LLMForCausalLM(
     # The MTP draft head is not LoRA-adapted.
     lora_skip_prefixes = ["mtp."]
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        defer_tk300_moe_preparation: bool = False,
+    ):
         super().__init__()
 
+        self._defer_tk300_moe_preparation = defer_tk300_moe_preparation
         config = vllm_config.model_config.hf_config
         self.config = config
         # decode_backend=latency_specialized: a decode executor over self.model, built
@@ -2051,9 +2067,26 @@ class DeepseekV41LLMForCausalLM(
         forward(); valid after each target step."""
         return getattr(self.model, "_mtp_hidden_buffer", None)
 
+    @property
+    def tk300_moe_enabled(self) -> bool:
+        return self.model.tk300_moe_runtime is not None
+
+    def close_tk300_moe(self) -> None:
+        if (runtime := self.model.tk300_moe_runtime) is not None:
+            close_tk300_moe(runtime, self.moe_mlp_layers)
+            self.model.tk300_moe_runtime = None
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        loaded_weights = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        if not self._defer_tk300_moe_preparation:
+            self.prepare_tk300_moe_weights()
+        return loaded_weights
+
+    def prepare_tk300_moe_weights(self) -> None:
+        self.model.tk300_moe_runtime = prepare_tk300_moe(
+            self.model.vllm_config, self.moe_mlp_layers
+        )
 
     def process_weights_after_loading(self) -> None:
         self.model.finalize_mhc_broadcast_weights()

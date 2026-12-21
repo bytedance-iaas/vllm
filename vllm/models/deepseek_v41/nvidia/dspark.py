@@ -80,6 +80,7 @@ from .ops.mhc import (
 from .specialized_decode import decode_backend, register_draft
 from .specialized_decode.ampere import is_ampere
 from .specialized_decode.hopper import is_hopper
+from .tk300_moe import TK300MoERunner, close_tk300_moe, prepare_tk300_moe
 
 if TYPE_CHECKING:
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
@@ -368,6 +369,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         assert vllm_config.speculative_config is not None
+        self.vllm_config = vllm_config
+        self.tk300_moe_runtime = None
         self.draft_model_config = vllm_config.speculative_config.draft_model_config
         self.config = self.draft_model_config.hf_config
         self.quant_config = vllm_config.quant_config
@@ -564,6 +567,17 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         assert self.model.confidence_head is not None
         return torch.sigmoid(self.model.confidence_head(head_hidden, markov_embed))
 
+    def set_tk300_moe_capturing(self, enabled: bool) -> None:
+        if self.tk300_moe_runtime is not None:
+            for ffn in self.moe_mlp_layers:
+                assert isinstance(runner := ffn.experts, TK300MoERunner)
+                runner.tk300_capture_draft = enabled
+
+    def close_tk300_moe(self) -> None:
+        if self.tk300_moe_runtime is not None:
+            close_tk300_moe(self.tk300_moe_runtime, self.moe_mlp_layers)
+            self.tk300_moe_runtime = None
+
     # --- Weight loading ----------------------------------------------------
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -572,6 +586,10 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         Non-mtp weights (embed/head/main layers) belong to the target model and
         are skipped here. `embed_tokens`/`lm_head` are aliased from the target.
         """
+        if self.tk300_moe_runtime is not None:
+            raise RuntimeError(
+                "Reloading TK300 draft MegaMoE weights requires a worker restart."
+            )
         first_layer = self.model.layers[0]
         use_native_mega_moe = first_layer.ffn.use_native_mega_moe
         # Draft MoE layers use the dspark_* expert counts, not the
@@ -691,6 +709,12 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                 weight_loader(param, loaded_weight)
                 loaded_params.add(name)
 
+        spec_config = self.vllm_config.speculative_config
+        assert spec_config is not None
+        if not spec_config.prefill_context_kv_only:
+            self.tk300_moe_runtime = prepare_tk300_moe(
+                self.vllm_config, self.moe_mlp_layers, draft=True
+            )
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
         return loaded_params
 

@@ -452,10 +452,14 @@ class DeepseekV4MoE(nn.Module):
             image_sentinel_lo=self.image_sentinel_lo,
             swiglu_limit=self.swiglu_limit,
             router_logits_dtype=torch.float32,
+            runner_cls=self._fused_moe_runner_cls(),
             enable_eplb=parallel_config.enable_eplb,
             num_redundant_experts=eplb_config.num_redundant_experts,
             is_sequence_parallel=self.use_sequence_parallel,
         )
+
+    def _fused_moe_runner_cls(self):
+        return None
 
     def forward(
         self,

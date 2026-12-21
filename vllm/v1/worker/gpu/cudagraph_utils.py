@@ -35,7 +35,11 @@ from vllm.distributed.parallel_state import (
     graph_capture,
     is_global_first_rank,
 )
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    get_forward_context,
+    set_forward_context,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader.base import get_offloader
@@ -827,6 +831,10 @@ class ModelCudaGraphManager(CudaGraphManager):
             if pcp_manager is not None:
                 is_padding = pcp_manager.moe_is_padding(is_padding)
 
+            use_tk300_moe = desc.cg_mode == CUDAGraphMode.FULL and getattr(
+                model, "tk300_moe_enabled", False
+            )
+
             def forward_fn(cg_mode: CUDAGraphMode) -> None:
                 batch_descriptor = None
                 if cg_mode == CUDAGraphMode.PIECEWISE:
@@ -844,6 +852,10 @@ class ModelCudaGraphManager(CudaGraphManager):
                     batch_descriptor=batch_descriptor,
                     is_padding=is_padding,
                 ):
+                    if use_tk300_moe:
+                        get_forward_context().additional_kwargs[
+                            "tk300_decode_capture"
+                        ] = True
                     if cg_mode == CUDAGraphMode.PIECEWISE:
                         # PIECEWISE graph (compiled PW or breakable, chosen inside
                         # run_pw_graph).

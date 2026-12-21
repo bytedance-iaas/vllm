@@ -90,6 +90,24 @@ class DSparkSpeculator(DFlashSpeculator):
         # Whether the markov bias is fused into the Gumbel sample kernel.
         self._fuse_markov_bias: bool = False
 
+    def capture(self) -> None:
+        set_capturing = getattr(self.model, "set_tk300_moe_capturing", None)
+        if set_capturing is not None:
+            set_capturing(True)
+        try:
+            super().capture()
+        finally:
+            if set_capturing is not None:
+                set_capturing(False)
+
+    def shutdown(self) -> None:
+        # Release graphs before deregistering the draft's native windows.
+        self.query_cudagraph_manager = None
+        close_moe = getattr(getattr(self, "model", None), "close_tk300_moe", None)
+        if close_moe is not None:
+            close_moe()
+        super().shutdown()
+
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
         tp_size = get_tp_group().world_size
