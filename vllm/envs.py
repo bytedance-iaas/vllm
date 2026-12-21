@@ -331,6 +331,7 @@ if TYPE_CHECKING:
     VLLM_TK300_IAAS_MEGA_MOE: bool = False
     VLLM_TK300_FLASHINFER_CANDIDATE: bool = False
     VLLM_TK300_DP_VERIFY_TUNING: bool = False
+    VLLM_DSV41_MIXED_REPLAY_GRAPH: bool = False
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: int = 0
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
@@ -2276,6 +2277,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TK300_DP_VERIFY_TUNING": lambda: (
         os.getenv("VLLM_TK300_DP_VERIFY_TUNING") == "1"
+    ),
+    "VLLM_DSV41_MIXED_REPLAY_GRAPH": lambda: (
+        os.getenv("VLLM_DSV41_MIXED_REPLAY_GRAPH") == "1"
     ),
     # Size cap for the lm_head skinny-GEMM (wvSplitK) weight guard: weights
     # larger than this skip the skinny path at 1 < n <= 5 (see

@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
@@ -309,11 +310,26 @@ class DeepseekV41ModelState(DefaultModelState):
             ) = None
         layers = self.decoder_replay_layers
         compilation_config = vllm_config.compilation_config
+        pc = vllm_config.parallel_config
+        self._mixed_replay_graph_enabled = (
+            envs.VLLM_DSV41_MIXED_REPLAY_GRAPH
+            and layers is not None
+            and compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and pc.tensor_parallel_size
+            == pc.pipeline_parallel_size
+            == pc.prefill_context_parallel_size
+            == pc.decode_context_parallel_size
+            == 1
+            and not pc.use_ubatching
+        )
         self.replay_cudagraphs: DecoderReplayCudaGraphManager | None = None
         if (
             layers is not None
             and compilation_config.cudagraph_decoder_replay
-            and compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+            and (
+                compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+                or self._mixed_replay_graph_enabled
+            )
             and is_breakable_cudagraph_enabled(compilation_config)
             and get_pp_group().is_first_rank
             # The graphs' fixed inputs hold no LoRA mapping and no None input ids.
@@ -329,7 +345,8 @@ class DeepseekV41ModelState(DefaultModelState):
             self.replay_cudagraphs = DecoderReplayCudaGraphManager(
                 vllm_config, device, layers
             )
-            layers.trim_threshold = threshold
+            if not self._mixed_replay_graph_enabled:
+                layers.trim_threshold = threshold
         self._skip_tail_min_remaining: int | None = None
         if layers is not None:
             self._skip_tail_min_remaining = _skip_tail_min_remaining(
@@ -705,25 +722,55 @@ class DeepseekV41ModelState(DefaultModelState):
         num_tokens = int(kept_lens.sum())
         if num_padded is None:
             num_padded = num_tokens
+        vote_mixed = (
+            self._mixed_replay_graph_enabled
+            and capture_desc is None
+            and cudagraph_mode == CUDAGraphMode.NONE
+        )
+        mixed = (
+            vote_mixed
+            and not prefilling.all()
+            and bool((prefilling & (self._replay_start_np[idx_mapping_np] > 0)).any())
+        )
         dp_tokens = None
-        if self.vllm_config.parallel_config.data_parallel_size > 1:
-            needs_replay_batch, dp_tokens = self._agree_across_dp(
-                needs_replay_batch, num_padded
+        dp = self.vllm_config.parallel_config.data_parallel_size > 1
+        if dp:
+            needs_replay_batch, mixed, dp_tokens = self._agree_across_dp(
+                needs_replay_batch, num_padded, mixed if vote_mixed else None
             )
-        if not needs_replay_batch:
+        if not needs_replay_batch and not mixed:
             return
 
         cudagraphs, run_graph = self.replay_cudagraphs, None
         cg_mode = CUDAGraphMode.NONE
-        if cudagraphs is not None:
+        desc = None
+        ready = False
+        if cudagraphs is not None and (
+            not self._mixed_replay_graph_enabled or mixed or capture_desc is not None
+        ):
             # Every rank runs the graph that fits the largest rank's batch.
             dp_max_tokens = num_padded if dp_tokens is None else int(dp_tokens.max())
             desc = capture_desc or cudagraphs.dispatch(num_reqs, dp_max_tokens, None, 0)
-            if desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                num_padded, cg_mode = desc.num_tokens, desc.cg_mode
-                run_graph = cudagraphs.run
-                if dp_tokens is not None:
-                    dp_tokens.fill_(num_padded)
+            ready = desc.cg_mode == CUDAGraphMode.PIECEWISE
+            if mixed:
+                entry = cudagraphs.breakable_cg_runner.entries.get(
+                    BatchDescriptor(num_tokens=desc.num_tokens)
+                )
+                capture = entry.capture if entry is not None else None
+                ready = ready and capture is not None and capture.num_graphs > 0
+        if mixed and dp and not should_skip_dp_coordination():
+            ready = self._agree_replay_bucket(
+                desc.num_tokens if ready and desc is not None else 0
+            )
+        if ready:
+            assert desc is not None and cudagraphs is not None
+            num_padded, cg_mode = desc.num_tokens, desc.cg_mode
+            run_graph = cudagraphs.run
+            if dp_tokens is not None:
+                dp_tokens.fill_(num_padded)
+        # With no common graph, retain the existing eager trim when required.
+        if run_graph is None and not needs_replay_batch:
+            return
         dp_metadata = None
         if dp_tokens is not None:
             dp_metadata = DPMetadata.make(
@@ -893,19 +940,33 @@ class DeepseekV41ModelState(DefaultModelState):
         return kept_batch, kept_slot_mappings
 
     def _agree_across_dp(
-        self, needs_replay_batch: bool, num_tokens: int
-    ) -> tuple[bool, torch.Tensor | None]:
-        """Whether any rank needs a replay batch and, if so, each rank's token count."""
+        self, needs_replay_batch: bool, num_tokens: int, mixed: bool | None = None
+    ) -> tuple[bool, bool, torch.Tensor | None]:
+        """Agree on eager trimming, the optional mixed graph, and rank sizes."""
         parallel_config = self.vllm_config.parallel_config
-        agreed = torch.zeros(2, parallel_config.data_parallel_size, dtype=torch.int32)
-        agreed[:, parallel_config.data_parallel_rank] = torch.tensor(
-            [needs_replay_batch, num_tokens]
+        values = [int(needs_replay_batch), num_tokens]
+        if mixed is not None:
+            values.append(int(mixed))
+        agreed = torch.zeros(
+            len(values), parallel_config.data_parallel_size, dtype=torch.int32
         )
+        agreed[:, parallel_config.data_parallel_rank] = torch.tensor(values)
         if not should_skip_dp_coordination():
             dist.all_reduce(agreed, group=get_dp_group().cpu_group)
-        if not agreed[0].any():
-            return False, None
-        return True, agreed[1]
+        needs_replay_batch = bool(agreed[0].any())
+        mixed = mixed is not None and bool(agreed[2].any())
+        return (
+            needs_replay_batch,
+            mixed,
+            agreed[1] if needs_replay_batch or mixed else None,
+        )
+
+    def _agree_replay_bucket(self, local_bucket: int) -> bool:
+        pc = self.vllm_config.parallel_config
+        buckets = torch.zeros(pc.data_parallel_size, dtype=torch.int32)
+        buckets[pc.data_parallel_rank] = local_bucket
+        dist.all_reduce(buckets, group=get_dp_group().cpu_group)
+        return local_bucket > 0 and bool((buckets == local_bucket).all())
 
     def _init_replay_attn_groups(
         self,
