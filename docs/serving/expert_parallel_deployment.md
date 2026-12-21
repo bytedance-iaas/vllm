@@ -415,11 +415,13 @@ The flag is independent of the mHC tuning flag.
 
 #### DeepSeek-V4.1 output projection
 
-Set `VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED=1` on all Decode workers
-before startup to write the SM120 Humming MXFP8 grouped projection
-directly in token-major order. This removes the layout copy into WO-B
-for BF16 outputs with 8 groups, K=4096, N=1024 per group and 32 or 40
-local tokens. This option defaults to `0` and requires a Humming build
+Set `VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED=1` on all workers of a
+Prefill or Decode pool before startup to write the SM120 Humming grouped
+projection directly in token-major order. This removes the layout copy into
+WO-B for BF16 outputs with 8 groups, K=4096 and N=1024 per group.
+Prefill with `VLLM_DSV41_WOA_MX=mxfp4` supports any local row count,
+including partial chunks. Other input formats retain the 32 or 40 local
+token restriction. This option defaults to `0` and requires a Humming build
 supporting `use_grouped_interleaved_output`. Restart the workers when
 changing it so that CUDA graphs capture the new layout.
 

@@ -220,12 +220,16 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
         rows = torch.arange(max_rows + 1, dtype=torch.int32)
         groups_cpu = torch.arange(groups + 1, dtype=torch.int32)
         self.group_offsets = (rows[:, None] * groups_cpu).to(weight.device)
-        self.use_interleaved_output = False
         self._interleave_wo_a = (
             envs.VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED
             and current_platform.is_device_capability(120)
             and self.config.params_dtype == torch.bfloat16
             and (groups, n, k) == (8, 1024, 4096)
+        )
+        # MXFP4 prefill packs equal row counts per group, even for the
+        # last partial chunk. Write directly into WO-B's token-major layout.
+        self.use_interleaved_output = (
+            self._interleave_wo_a and self.mx_activation == "mxfp4"
         )
         self._dsv41_decode_tuning = self._dsv41_tuning(weight.device)
         layer._humming_bmm_kernel = self
