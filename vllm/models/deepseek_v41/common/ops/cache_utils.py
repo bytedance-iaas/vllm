@@ -735,6 +735,8 @@ def compute_global_topk_indices_and_lens(
     block_table: torch.Tensor,
     block_size: int,
     is_valid_token: torch.Tensor,
+    *,
+    unmasked_lens_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Map local topk indices to global KV cache slots and count valid entries.
 
@@ -760,6 +762,7 @@ def compute_global_topk_indices_and_lens(
         block_table.shape[1],
         block_size,
         is_valid_token,
+        unmasked_lens_out,
         TRITON_BLOCK_SIZE=1024,
     )
     return global_topk_indices, topk_lens
@@ -780,12 +783,15 @@ def _compute_global_topk_indices_and_lens_kernel(
     block_table_cols,
     block_size: tl.constexpr,
     is_valid_token_ptr,
+    unmasked_lens_ptr,
     TRITON_BLOCK_SIZE: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
     is_valid_token = tl.load(is_valid_token_ptr + token_idx).to(tl.int1)
     req_idx = tl.load(token_to_req_indices_ptr + token_idx)
-    valid_req = is_valid_token & (req_idx >= 0) & (req_idx < block_table_rows)
+    valid_req = (req_idx >= 0) & (req_idx < block_table_rows)
+    if unmasked_lens_ptr is None:
+        valid_req &= is_valid_token
     out_row = global_topk_indices_ptr + token_idx * global_topk_indices_stride
 
     count = tl.zeros((), dtype=tl.int32)
@@ -817,7 +823,9 @@ def _compute_global_topk_indices_and_lens_kernel(
     for i in range(count, topk, TRITON_BLOCK_SIZE):
         offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
         tl.store(out_row + offset, -1, mask=offset < topk)
-    tl.store(topk_lens_ptr + token_idx, count)
+    tl.store(topk_lens_ptr + token_idx, tl.where(is_valid_token, count, 0))
+    if unmasked_lens_ptr is not None:
+        tl.store(unmasked_lens_ptr + token_idx, count)
 
 
 # FlashMLA sparse prefill asserts `params.topk % B_TOPK == 0` (see
