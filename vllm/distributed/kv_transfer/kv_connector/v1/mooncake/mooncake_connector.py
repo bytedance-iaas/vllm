@@ -1930,11 +1930,15 @@ class MooncakeConnectorWorker:
                     expired_reqs.append(d_req_id)
                     continue
                 # This req is not enqueued in P side yet, create it here.
+                timeout = envs.VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT
                 self.reqs_need_send[transfer_id] = SendBlockMeta(
                     p_req_id="",
                     transfer_id=transfer_id,
                     local_block_ids=[],
                     ready=asyncio.Event(),
+                    expire_time=time.perf_counter() + timeout
+                    if timeout > 0
+                    else float("inf"),
                 )
             send_meta = self.reqs_need_send[transfer_id]
             pending_reqs[d_req_id] = send_meta
@@ -1995,11 +1999,12 @@ class MooncakeConnectorWorker:
                 else MooncakeXferResponseStatus.FINISH
             )
             ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
+            expired = []
             for task in done:
                 d_req_id, send_meta = task.result()
                 del pending_reqs[d_req_id]
-                # Do we still in reqs_need_send (not expired)?
-                if send_meta.transfer_id in self.reqs_need_send:
+                # An expired placeholder may already have been replaced by P.
+                if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
                     # Mark it sending to avoid expiration.
                     send_meta.sending += 1
                     if not send_meta.need_send:
@@ -2008,7 +2013,7 @@ class MooncakeConnectorWorker:
                         )
                     ready_reqs.append((d_req_id, send_meta))
                 else:
-                    # Otherwise (expired, very unlikely), just forget it.
+                    expired.append(d_req_id)
                     logger.warning(
                         "Request %s expired before sending on P side.", d_req_id
                     )
@@ -2025,6 +2030,10 @@ class MooncakeConnectorWorker:
                 local_regions,
                 remote_regions,
             )
+            if expired:
+                err_reqs = [*err_reqs, *expired]
+                expiry_error = "KV expired on P side before the pull."
+                err_msg = f"{err_msg}; {expiry_error}" if err_msg else expiry_error
             err_req_set = set(err_reqs)
             ok_ready_reqs = [
                 (d_req_id, send_meta)
@@ -2788,6 +2797,12 @@ class MooncakeConnectorWorker:
         # Scan every entry: renewals move deadlines, so the map is not in
         # expiry order.
         for transfer_id, send_meta in self.reqs_need_send.items():
+            if not send_meta.p_req_id and send_meta.expire_time < now:
+                # No P request owns any blocks. Wake the waiting pulls so they
+                # report expiry, without publishing a producer completion.
+                expired_transfer_id.append(transfer_id)
+                send_meta.ready.set()
+                continue
             if (
                 send_meta.p_req_id
                 and send_meta.expire_time < now
@@ -3264,6 +3279,11 @@ class MooncakeConnectorWorker:
                         local_block_ids=[],
                         ready=asyncio.Event(),
                     )
+                else:
+                    send_meta = self.reqs_need_send[transfer_id]
+                    if not send_meta.p_req_id:
+                        send_meta.p_req_id = p_req_id
+                        send_meta.expire_time = float("inf")
         for transfer_id in metadata.reqs_not_processed:
             aborted_meta = self.reqs_need_send.pop(transfer_id, None)
             if aborted_meta is not None:
