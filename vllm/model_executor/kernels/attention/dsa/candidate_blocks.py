@@ -9,6 +9,7 @@ from vllm.model_executor.layers.indexer_topk import (
     get_deep_select_stride_requirement,
     is_deep_select_supported,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 
@@ -37,6 +38,7 @@ def _block_scores_kernel(
     ROW_REPEAT: tl.constexpr,
     TILE: tl.constexpr,
     FULL_WIDTH: tl.constexpr,
+    ROW_LOCAL_TOPK: tl.constexpr,
 ):
     # Writes each row's valid block count; FULL_WIDTH also scores the -inf tail.
     row = tl.program_id(0).to(tl.int64)
@@ -46,7 +48,7 @@ def _block_scores_kernel(
     num_valid = tl.cdiv(tl.maximum(col_end - start, 0), BLOCK_SIZE)
     if tl.program_id(1) == 0:
         tl.store(valid_blocks + row, num_valid)
-    num_blocks = nblocks if FULL_WIDTH else num_valid
+    num_blocks = nblocks if FULL_WIDTH and not ROW_LOCAL_TOPK else num_valid
     offsets = tl.arange(0, triton.next_power_of_2(BLOCK_SIZE))
     num_tiles = tl.cdiv(num_blocks, TILE)
     for tile_id in range(tl.program_id(1), num_tiles, tl.num_programs(1)):
@@ -65,6 +67,16 @@ def _block_scores_kernel(
             pinned |= reduced != reduced
         reduced = tl.where(pinned, float("inf"), reduced)
         tl.store(scores + row * stride_scores + blocks, reduced, blocks < num_blocks)
+    if ROW_LOCAL_TOPK:
+        # Preserve the raw-end pin if packed logits clipped this block.
+        pin = (end - start - 1) // BLOCK_SIZE
+        if (
+            (tl.program_id(1) == 0)
+            & (end > start)
+            & (pin >= num_valid)
+            & (pin < nblocks)
+        ):
+            tl.store(scores + row * stride_scores + pin, float("inf"))
 
 
 @triton.jit(do_not_specialize=["k"])
@@ -104,13 +116,22 @@ def _candidate_flags_kernel(
     K: tl.constexpr,
     HAS_STARTS: tl.constexpr,
     ROW_REPEAT: tl.constexpr,
+    ends=None,
+    stride_end=0,
+    ROW_LOCAL: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
-    offsets = tl.arange(0, 1024)
-    for tile in range(tl.cdiv(nblocks + 1, 1024)):
-        slots = tile * 1024 + offsets
-        tl.store(flags + row * (nblocks + 1) + slots, 0, slots <= nblocks)
     start = tl.load(starts + row // ROW_REPEAT * stride_start) if HAS_STARTS else 0
+    if ROW_LOCAL:
+        end = tl.minimum(tl.load(ends + row // ROW_REPEAT * stride_end), width)
+        count = tl.cdiv(tl.maximum(end - start, 0), BLOCK_SIZE)
+        tl.store(flags + row * (nblocks + 1) + nblocks, 0)
+    else:
+        count = nblocks + 1
+    offsets = tl.arange(0, 1024)
+    for tile in range(tl.cdiv(count, 1024)):
+        slots = tile * 1024 + offsets
+        tl.store(flags + row * (nblocks + 1) + slots, 0, slots < count)
     cols = tl.arange(0, triton.next_power_of_2(K))
     block = tl.load(
         candidates + row * stride_row + cols * stride_col, cols < K, other=-1
@@ -118,7 +139,8 @@ def _candidate_flags_kernel(
     # Preserve the packed-column clamp for candidates beyond the logits width.
     block = tl.where(start + block * BLOCK_SIZE >= width, nblocks, block)
     tl.debug_barrier()
-    tl.store(flags + row * (nblocks + 1) + block, 1, (cols < K) & (block >= 0))
+    valid = (cols < K) & (block >= 0) & ((block < count) | (block == nblocks))
+    tl.store(flags + row * (nblocks + 1) + block, 1, valid)
 
 
 @triton.jit(do_not_specialize=["width", "nblocks"])
@@ -137,21 +159,27 @@ def _mask_candidates_kernel(
     HAS_STARTS: tl.constexpr,
     ROW_REPEAT: tl.constexpr,
     TILE: tl.constexpr,
+    ROW_LOCAL: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
     start = tl.load(starts + row // ROW_REPEAT * stride_start) if HAS_STARTS else 0
     end = tl.load(ends + row // ROW_REPEAT * stride_end)
-    valid = (cols >= start) & (cols < end) & (cols < width)
-    block = (cols - start) // BLOCK_SIZE
-    keep = tl.load(flags + row * (nblocks + 1) + block, valid, other=0)
+    base = tl.program_id(1) * TILE
+    step = tl.num_programs(1) * TILE
+    if ROW_LOCAL:
+        base += start
+        count = tl.cdiv(tl.maximum(tl.minimum(end, width) - base, 0), step)
+    else:
+        count = 1
     edge = tl.load(flags + row * (nblocks + 1) + nblocks)
-    keep = (keep != 0) | ((cols == width - 1) & (edge != 0))
-    tl.store(
-        logits + row * stride_row + cols * stride_col,
-        -float("inf"),
-        (cols < width) & ~(valid & keep),
-    )
+    for i in range(count):
+        cols = base + i * step + tl.arange(0, TILE)
+        valid = (cols >= start) & (cols < end) & (cols < width)
+        block = (cols - start) // BLOCK_SIZE
+        keep = tl.load(flags + row * (nblocks + 1) + block, valid, other=0)
+        keep = (keep != 0) | ((cols == width - 1) & (edge != 0))
+        write = valid & ~keep if ROW_LOCAL else (cols < width) & ~(valid & keep)
+        tl.store(logits + row * stride_row + cols * stride_col, -float("inf"), write)
 
 
 def select_candidate_blocks(
@@ -192,8 +220,15 @@ def select_candidate_blocks(
         )
     else:
         scores = logits.new_empty((rows, nblocks), dtype=score_dtype)
+    sm120 = current_platform.is_cuda() and current_platform.is_device_capability_family(
+        120
+    )
+    row_local_topk = sm120 and not use_deep_select
+    if row_local_topk:
+        scores.fill_(-float("inf"))
     valid_blocks = torch.empty(rows, dtype=torch.int32, device=logits.device)
-    _block_scores_kernel[(rows, 32)](
+    grid_cols = min(32, triton.cdiv(nblocks, 128)) if sm120 else 32
+    _block_scores_kernel[(rows, grid_cols)](
         logits,
         row_ks,
         row_ke,
@@ -210,6 +245,7 @@ def select_candidate_blocks(
         row_repeat,
         TILE=128,
         FULL_WIDTH=not use_deep_select,
+        ROW_LOCAL_TOPK=row_local_topk,
     )
     if use_deep_select:
         deep_select_topk(scores, topk_blocks, end=valid_blocks, output_idx=out)
@@ -234,14 +270,21 @@ def apply_candidate_mask(
     candidate_blocks: torch.Tensor,
     block_size: int,
     row_repeat: int = 1,
+    *,
+    in_range_only: bool = False,
 ) -> None:
-    """Mask packed logits outside causal bounds and request-local candidates."""
+    """Mask to request-local candidates; keep the tail for bounded SM120 top-k."""
     assert logits.is_cuda
     rows, width = logits.shape
     if not rows or not width:
         return
     nblocks = triton.cdiv(width, block_size)
     flags = torch.empty((rows, nblocks + 1), device=logits.device, dtype=torch.uint8)
+    row_local = (
+        in_range_only
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+    )
     start_stride = row_ks.stride(0) if row_ks is not None else 0
     _candidate_flags_kernel[(rows,)](
         candidate_blocks,
@@ -255,8 +298,12 @@ def apply_candidate_mask(
         candidate_blocks.shape[1],
         row_ks is not None,
         row_repeat,
+        ends=row_ke,
+        stride_end=row_ke.stride(0),
+        ROW_LOCAL=row_local,
     )
-    _mask_candidates_kernel[(rows, triton.cdiv(width, 1024))](
+    grid_cols = triton.cdiv(width, 1024)
+    _mask_candidates_kernel[(rows, min(32, grid_cols) if row_local else grid_cols)](
         logits,
         row_ks,
         row_ke,
@@ -270,4 +317,5 @@ def apply_candidate_mask(
         row_ks is not None,
         row_repeat,
         1024,
+        ROW_LOCAL=row_local,
     )

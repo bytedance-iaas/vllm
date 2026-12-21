@@ -3,7 +3,7 @@
 """Custom Sparse Attention Indexer layers."""
 
 import math
-from functools import partial
+from functools import cache, partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -23,6 +23,7 @@ from vllm.config import (
 from vllm.distributed import (
     get_dcp_group,
     get_pcp_group,
+    get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -613,6 +614,17 @@ def should_skip_indexer_scoring(
     )
 
 
+@cache
+def _flashinfer_candidate_indexer():
+    try:
+        from flashinfer.experimental.sm120_dsa_indexer._candidate_repair import (
+            try_tk300_candidate_topk,
+        )
+    except ImportError:
+        return None
+    return try_tk300_candidate_topk
+
+
 @eager_break_during_capture
 def sparse_attn_indexer(
     hidden_states: torch.Tensor,
@@ -644,6 +656,7 @@ def sparse_attn_indexer(
     topk_backend: str = "auto",
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
+    use_flashinfer_candidate: bool = False,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
@@ -1064,6 +1077,7 @@ def sparse_attn_indexer(
                                 row_ends,
                                 chunk_candidates,
                                 candidate_block_size,
+                                in_range_only=True,
                             )
                     if use_deep_select:
                         deep_select_topk(
@@ -1170,6 +1184,48 @@ def sparse_attn_indexer(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
+        if (
+            use_flashinfer_candidate
+            and candidate_blocks is not None
+            and not candidate_write
+            and not has_prefill
+            and not use_pcp
+            and dcp_world_size == 1
+            and decode_metadata.global_seq_lens is None
+            and decode_metadata.indices is None
+            and logits_dtype == torch.float32
+            and topk_backend in ("auto", "persistent")
+            and not needs_padded_path
+            and next_n == 1
+            and batch_size == num_decode_tokens > 0
+        ):
+            score_candidates = _flashinfer_candidate_indexer()
+            if score_candidates is not None:
+                selector = get_indexer_topk(topk_backend)
+
+                def repair(scores, lengths, indices):
+                    selector(
+                        scores,
+                        lengths,
+                        1,
+                        indices,
+                        topk_tokens,
+                        attn_metadata_narrowed.max_seq_len,
+                    )
+
+                if score_candidates(
+                    padded_q_quant_cast,
+                    kv_cache,
+                    weights[:batch_size],
+                    seq_lens,
+                    decode_metadata.block_table[:batch_size],
+                    candidate_blocks[:batch_size],
+                    candidate_block_size,
+                    topk_indices_buffer[:batch_size, :topk_tokens],
+                    repair,
+                    q_scale=padded_q_scale,
+                ):
+                    return topk_indices_buffer
         if chunk_decode:
             assert decode_metadata.indices is not None
             assert decode_metadata.global_seq_lens is None
@@ -1286,6 +1342,7 @@ def sparse_attn_indexer(
                     decode_candidates,
                     candidate_block_size,
                     row_repeat,
+                    in_range_only=True,
                 )
         topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
 
@@ -1357,6 +1414,7 @@ def sparse_attn_indexer_fake(
     topk_backend: str = "auto",
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
+    use_flashinfer_candidate: bool = False,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1434,6 +1492,21 @@ class SparseAttnIndexer(CustomOp):
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
+        model_config = getattr(vllm_config.model_config, "hf_text_config", None)
+        self.use_flashinfer_candidate = (
+            envs.VLLM_TK300_FLASHINFER_CANDIDATE
+            and candidate_blocks is not None
+            and not candidate_write
+            and getattr(model_config, "candidate_source_layer_id", -1) >= 0
+            and candidate_blocks.shape[1]
+            == getattr(model_config, "candidate_topk_blocks", 0)
+            and candidate_block_size == getattr(model_config, "candidate_block_size", 0)
+            and topk_tokens == getattr(model_config, "index_topk", 0)
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+            and get_tensor_model_parallel_world_size() == 1
+            and _flashinfer_candidate_indexer() is not None
+        )
         get_indexer_topk(self.topk_backend)
         self.logits_dtype = STR_DTYPE_TO_TORCH_DTYPE[
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
@@ -1555,6 +1628,7 @@ class SparseAttnIndexer(CustomOp):
             topk_backend=self.topk_backend,
             logits_dtype=self.logits_dtype,
             dcp_direct_topk_max_rows=self.dcp_direct_topk_max_rows,
+            use_flashinfer_candidate=self.use_flashinfer_candidate,
         )
 
     def forward_xpu(
