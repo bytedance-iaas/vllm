@@ -1350,6 +1350,9 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         self.rocm_mxfp4 = current_platform.is_rocm() and dsa_indexer_uses_fp4(
             vllm_config
         )
+        self.sm120_mxfp4 = current_platform.is_device_capability_family(
+            120
+        ) and dsa_indexer_uses_fp4(vllm_config)
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -1360,6 +1363,18 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         self.kv_cache = kv_cache.squeeze(1)
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        block_size = self.cache_config.block_size
+        if self.sm120_mxfp4:
+            if block_size != 128:
+                raise ValueError("SM120 MXFP4 indexer requires --block-size 128.")
+            if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+                raise ValueError(
+                    "SM120 MXFP4 indexer requires the hybrid KV cache manager."
+                )
+            # Store C1 in native 64-key pages so the packed K scales are
+            # local to each page. A C2 block already stores 64 keys.
+            if self.compress_ratio == 1:
+                block_size = 64
         # head_dim already carries the fp8 scale padding
         # tokens_per_state=1 for V3.2, >1 for DeepseekV4; same cache layout.
         # nvfp4_ds_mla is packed too: its compressed record is NVFP4 but the
@@ -1370,7 +1385,7 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         inline_record = _use_v41_mxfp8_kv_record(cache_dtype)
         page_alignment = 576 if uses_fp8_ds_mla_layout and not inline_record else 512
         spec = MLAAttentionSpec(
-            block_size=self.cache_config.block_size,
+            block_size=block_size,
             num_kv_heads=1,
             max_tp_shards=1,
             head_size=self.head_dim,
@@ -1674,6 +1689,13 @@ class DeepseekV4Indexer(nn.Module):
         attn_metadata = get_forward_context().attn_metadata
         if isinstance(attn_metadata, dict):
             indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
+            num_tokens = (
+                indexer_metadata.num_decode_tokens + indexer_metadata.num_prefill_tokens
+            )
+            if num_tokens == 0 and self.k_cache.sm120_mxfp4:
+                assert self.topk_indices_buffer is not None
+                self.topk_indices_buffer[: positions.shape[0]].fill_(-1)
+                return None, None, None
             if (
                 indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
                 and not torch.cuda.is_current_stream_capturing()
@@ -1683,10 +1705,6 @@ class DeepseekV4Indexer(nn.Module):
                 if self.owns_k:
                     self._produce_k(cache_latent, cache_positions, rotary_emb)
                 assert self.topk_indices_buffer is not None
-                num_tokens = (
-                    indexer_metadata.num_decode_tokens
-                    + indexer_metadata.num_prefill_tokens
-                )
                 if num_tokens > 0:
                     fill_short_context_topk_indices[(num_tokens,)](
                         self.topk_indices_buffer,
