@@ -133,6 +133,7 @@ def test_indexer_draft_decode_metadata_update_is_capture_safe():
     builder.num_sms = num_sms
     builder.arange_buffer = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
     builder.kv_cache_spec = SimpleNamespace(num_states=64)
+    builder.indexer_kernel_page_size = builder.kv_cache_spec.num_states
     metadata = DeepseekV32IndexerMetadata(
         seq_lens=seq_lens,
         max_seq_len=128,
@@ -668,3 +669,55 @@ def test_indexer_prefill_budget_matches_compressed_workspace(compress_ratio):
     assert len(chunks) > 1
     for req_slice, _ in chunks:
         assert int(compressed_seq_lens[req_slice].sum()) <= workspace_rows
+
+
+@pytest.mark.parametrize(
+    "drafts, budget, split, rows",
+    [(0, 8192, 1, 8), (5, 8192, 1, 48), (5, 8192, 2, 48), (5, 32, 2, 32)],
+)
+def test_indexer_expanded_block_table_sized_by_decode_tokens(
+    monkeypatch, drafts, budget, split, rows
+):
+    """Allocated after the memory profile, so it must not scale with the token
+    budget: only decode tokens (one per request without drafts) are expanded."""
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+    )
+    vllm_config = create_vllm_config(
+        max_model_len=1024, max_num_seqs=8, max_num_batched_tokens=budget
+    )
+    if drafts:
+        vllm_config.speculative_config = SimpleNamespace(
+            num_speculative_tokens=drafts, enable_adaptive_verification=False
+        )
+    monkeypatch.setattr(indexer_module, "dsa_indexer_uses_fp4", lambda _: True)
+    monkeypatch.setattr(
+        indexer_module.current_platform, "is_device_capability_family", lambda _: True
+    )
+    monkeypatch.setattr(
+        indexer_module, "get_paged_mqa_kernel_page_size", lambda size: size // split
+    )
+    max_num_blocks = kv_cache_spec.max_num_blocks_per_req(vllm_config, 1024)
+    block_table_width = get_block_table_width(max_num_blocks, kv_cache_spec.block_size)
+    builder = DeepseekV32IndexerMetadataBuilder(
+        kv_cache_spec=kv_cache_spec,
+        layer_names=["dummy"],
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        block_table_width=block_table_width,
+    )
+
+    table = builder.expanded_block_table_buffer
+    assert table.shape == (rows, block_table_width)
+    view = builder._kernel_block_table_buffer(table)
+    if split == 1:
+        assert view is None
+        assert builder.kernel_block_table_buffer is None
+    else:
+        assert view is not None
+        assert view.shape == (rows, block_table_width * split)
+        assert builder.kernel_block_table_buffer.shape == view.shape

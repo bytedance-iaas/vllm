@@ -1195,19 +1195,25 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.dcp_rank_tensor = torch.tensor(
             self.dcp_rank, dtype=torch.int32, device=self.device
         )
+        # Only decode tokens are expanded: at most next_n per request. Allocated
+        # after the memory profile, so it must not scale with the token budget.
+        max_decode_tokens = min(
+            scheduler_config.max_num_seqs * next_n,
+            scheduler_config.max_num_batched_tokens,
+        )
         self.expanded_block_table_buffer = torch.zeros(
-            (scheduler_config.max_num_batched_tokens, block_table_width),
+            (max_decode_tokens, block_table_width),
             dtype=torch.int32,
             device=self.device,
         )
-        self.kernel_block_table_buffer = torch.zeros(
-            (
-                scheduler_config.max_num_batched_tokens,
-                block_table_width * self.indexer_page_split,
-            ),
-            dtype=torch.int32,
-            device=self.device,
-        )
+        # Only a split page needs a second decode table with kernel page IDs.
+        self.kernel_block_table_buffer: torch.Tensor | None = None
+        if self.indexer_page_split > 1:
+            self.kernel_block_table_buffer = torch.zeros(
+                (max_decode_tokens, block_table_width * self.indexer_page_split),
+                dtype=torch.int32,
+                device=self.device,
+            )
 
         # See: DeepGMM/csrc/apis/attention.hpp. Sized for one slot per SM;
         # build() narrows it to whatever the kernel actually schedules.
@@ -1284,6 +1290,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     ) -> torch.Tensor | None:
         if self.indexer_page_split == 1:
             return None
+        assert self.kernel_block_table_buffer is not None
         rows, columns = block_table.shape
         return self.kernel_block_table_buffer[
             :rows, : columns * self.indexer_page_split
@@ -1760,6 +1767,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         decode_metadata = None
         if num_decodes > 0:
+            assert num_decode_tokens <= self.expanded_block_table_buffer.shape[0]
             if not self.use_device_decode_metadata:
                 torch.diff(
                     common_attn_metadata.query_start_loc[: num_decodes + 1],
