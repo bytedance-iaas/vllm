@@ -196,15 +196,15 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
 # Which packed fp8_ds_mla record a V4.1 layer writes. FlashMLA decodes
 # DeepSeek's V4.1 record -- all 512 dims (RoPE included) as fp8 e4m3 with one
 # UE8M0 scale per 32 dims, each token's 512 data bytes followed by its 16 scale
-# bytes -- only in its SM100 sparse-decode kernels. Every other arch keeps the
-# V4 record: 448 fp8 NoPE + 64 bf16 RoPE plus 7 UE8M0 scales of 64 dims and a
-# pad byte (584 B, 576 B pages). The Ampere kernels decode the V4.1 records
-# too (nvidia/specialized_decode/ampere).
-def _use_v41_mxfp8_kv_record() -> bool:
+# bytes -- on SM100, SM80, and in the SM120 NVFP4 profile. Other packed
+# profiles keep the 584-byte V4 record.
+def _use_v41_mxfp8_kv_record(kv_cache_dtype: str) -> bool:
     if current_platform.is_device_capability_family(100):
         return True
     if not current_platform.is_cuda():
         return False
+    if current_platform.is_device_capability_family(120):
+        return kv_cache_dtype == "nvfp4_ds_mla"
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import is_ampere
 
     return is_ampere()
@@ -607,7 +607,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             cache_config,
             self.packed_kv_cache_dtype,
         )
-        self.kv_mxfp8 = _use_v41_mxfp8_kv_record()
+        self.kv_mxfp8 = _use_v41_mxfp8_kv_record(self.kv_cache_dtype)
         self.swa_bytes_per_token = 528 if self.kv_mxfp8 else 584
         # nvfp4_ds_mla keeps the MXFP8 sliding-window record and stores the
         # compressed cache as NVFP4 (256 B of e2m1 pairs + 32 e4m3 scales).
@@ -619,10 +619,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # stride, and 512 is free (its pages are already 512 B multiples).
         self.kv_page_alignment = 512 if self.kv_mxfp8 else 576
         if self.kv_cache_dtype == "nvfp4_ds_mla" and not self.kv_mxfp8:
-            raise ValueError(
-                "nvfp4_ds_mla needs the V4.1 KV records, which FlashMLA "
-                "decodes only on SM100."
-            )
+            raise ValueError("nvfp4_ds_mla needs a backend that reads V4.1 KV records.")
 
         swa_bounded_replay = cache_config.swa_bounded_replay
         if (
@@ -1368,13 +1365,10 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         # nvfp4_ds_mla is packed too: its compressed record is NVFP4 but the
         # sliding-window record stays the V4.1 MXFP8 one, so the indexer page
         # takes the same alignment either way.
-        uses_fp8_ds_mla_layout = vllm_config.cache_config.cache_dtype in (
-            "fp8_ds_mla",
-            "nvfp4_ds_mla",
-        )
-        page_alignment = (
-            576 if uses_fp8_ds_mla_layout and not _use_v41_mxfp8_kv_record() else 512
-        )
+        cache_dtype = vllm_config.cache_config.cache_dtype
+        uses_fp8_ds_mla_layout = cache_dtype in ("fp8_ds_mla", "nvfp4_ds_mla")
+        inline_record = _use_v41_mxfp8_kv_record(cache_dtype)
+        page_alignment = 576 if uses_fp8_ds_mla_layout and not inline_record else 512
         spec = MLAAttentionSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
@@ -1392,9 +1386,7 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
             block_stride_alignment=(
                 math.lcm(
                     256,
-                    1
-                    if uses_fp8_ds_mla_layout and _use_v41_mxfp8_kv_record()
-                    else page_alignment,
+                    1 if uses_fp8_ds_mla_layout and inline_record else page_alignment,
                 )
                 if self.sparse_logits
                 and not self.rocm_mxfp4

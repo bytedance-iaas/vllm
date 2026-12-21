@@ -234,6 +234,23 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
     path.
     """
     backend = vllm_config.attention_config.backend
+    if (
+        current_platform.is_device_capability_family(120)
+        and vllm_config.cache_config.cache_dtype == "nvfp4_ds_mla"
+    ):
+        if backend not in (
+            None,
+            AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV4,
+            AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41,
+        ) or (
+            vllm_config.parallel_config.prefill_context_parallel_size != 1
+            or vllm_config.parallel_config.decode_context_parallel_size != 1
+        ):
+            raise ValueError(
+                "DeepSeek V4.1 NVFP4 on SM120 requires "
+                "FLASHINFER_MLA_SPARSE_DSV41 and PCP=DCP=1."
+            )
+        return DeepseekV4FlashInferSM120Attention
     if is_ampere():
         # No FlashMLA or DeepGEMM build runs on SM80; its own kernels do.
         if backend is not None or (
