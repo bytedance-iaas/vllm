@@ -329,6 +329,7 @@ if TYPE_CHECKING:
     VLLM_DISABLE_SHARED_EXPERTS_STREAM: bool = False
     VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION: bool = False
     VLLM_TK300_IAAS_MEGA_MOE: bool = False
+    VLLM_TK300_HUMMING_PROJECTIONS: bool = False
     VLLM_TK300_FLASHINFER_CANDIDATE: bool = False
     VLLM_TK300_DP_VERIFY_TUNING: bool = False
     VLLM_DSV41_MIXED_REPLAY_GRAPH: bool = False
@@ -2272,6 +2273,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION", "0"))
     ),
     "VLLM_TK300_IAAS_MEGA_MOE": lambda: os.getenv("VLLM_TK300_IAAS_MEGA_MOE") == "1",
+    "VLLM_TK300_HUMMING_PROJECTIONS": lambda: (
+        os.getenv("VLLM_TK300_HUMMING_PROJECTIONS") == "1"
+    ),
     "VLLM_TK300_FLASHINFER_CANDIDATE": lambda: (
         os.getenv("VLLM_TK300_FLASHINFER_CANDIDATE") == "1"
     ),

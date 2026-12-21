@@ -97,6 +97,18 @@ def dsv41_o_proj(
     wo_b_proj = wo_b_proj or layer._wo_b_proj
     o = attn_out[:, : layer.n_local_heads, :]
     cos_sin_cache = layer.rotary_emb.cos_sin_cache
+    humming_kernel = getattr(layer.wo_a, "_tk300_humming_wo_a", None)
+    if humming_kernel is not None:
+        grouped = layer.wo_a.grouped_input(
+            o,
+            positions,
+            cos_sin_cache,
+            n_groups=layer.n_local_groups,
+            heads_per_group=layer.n_local_heads // layer.n_local_groups,
+            nope_dim=layer.nope_head_dim,
+            rope_dim=layer.rope_head_dim,
+        )
+        return wo_b_proj(humming_kernel.apply_weights(layer.wo_a, grouped).flatten(1))
     if 1 <= o.shape[0] <= _fused_wo_a_max_tokens(layer) and _can_fuse_wo_a(layer):
         from .fused_wo_a import _FUSED_WO_A_KERNEL
 

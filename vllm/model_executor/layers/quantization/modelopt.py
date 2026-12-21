@@ -3339,6 +3339,11 @@ class ModelOptLinearMethod(LinearMethodBase):
                 weight_shape=(layer.weight.shape[-2], layer.weight.shape[-1]),
                 bmm_batch_size=layer.bmm_batch_size,
                 activation_quant_key=self.spec.activation,
+                prefer_humming_bmm=(
+                    getattr(layer, "_allow_tk300_humming_wo_a", False)
+                    and layer.params_dtype == torch.bfloat16
+                    and not is_weights_pre_processed()
+                ),
             )
         if is_weights_pre_processed():
             if not self.supports_pre_processed_weights:
