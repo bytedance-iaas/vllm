@@ -576,6 +576,10 @@ class KVConnectorBase_V1(ABC):
         """
         return self._kv_cache_config.prefix_cacheable_group_ids
 
+    def get_local_cache_hit_limit_for_replay(self, request: "Request") -> int | None:
+        """Limit local reuse when a P/D load can restore replayed KV groups."""
+        return None
+
     @abstractmethod
     def get_num_new_matched_tokens(
         self,
