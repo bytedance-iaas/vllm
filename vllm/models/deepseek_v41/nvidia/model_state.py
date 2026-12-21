@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections import defaultdict
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -19,6 +20,8 @@ from vllm.models.deepseek_v41.decoder_replay_layers import (
 from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
+from vllm.models.deepseek_v41.nvidia.swa_metadata import fill_decode_swa_siblings
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -258,6 +261,14 @@ class DeepseekV41ModelState(DefaultModelState):
         # The replay window and the indices of the prefix-cacheable groups, from
         # the KV cache config on first use; None until then.
         self._replay: tuple[int, torch.Tensor] | None = None
+        self._swa_fusion_enabled = (
+            self.pcp_size == 1
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+            and current_platform.is_device_capability_family(120)
+        )
+        self._swa_group_source: list[list[AttentionGroup]] | None = None
+        self._swa_groups: dict[int, list[list[int]]] = {}
+        self._swa_sibling_ptrs: dict[tuple[int, ...], torch.Tensor] = {}
 
         self.decoder_replay_layers: DecoderReplayLayers | None = getattr(
             model, "decoder_replay_layers", None
@@ -447,17 +458,68 @@ class DeepseekV41ModelState(DefaultModelState):
                 )
             assert model_specific_attn_metadata is None
             model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
+        siblings: list[list[int]] = []
+        if (
+            not for_capture
+            and self._swa_fusion_enabled
+            and input_batch.num_reqs
+            and input_batch.num_tokens
+            and not input_batch.is_prefilling_np[: input_batch.num_reqs].any()
+        ):
+            max_query_len = input_batch.max_query_len
+            if max_query_len is None:
+                max_query_len = int(input_batch.num_scheduled_tokens.max())
+            if attn_groups is not self._swa_group_source:
+                self._swa_group_source = attn_groups
+                self._swa_groups.clear()
+            if ubatch_idx not in self._swa_groups:
+                self._swa_groups[ubatch_idx] = self._find_swa_siblings(
+                    attn_groups, ubatch_idx
+                )
+            for ids in self._swa_groups[ubatch_idx]:
+                builder = cast(
+                    DeepseekSparseSWAMetadataBuilder,
+                    attn_groups[ids[0]][0].get_metadata_builder(ubatch_idx),
+                )
+                if max_query_len <= builder.decode_threshold:
+                    siblings.append(ids)
+        skipped = {i for ids in siblings for i in ids[1:]}
+        target_groups = (
+            [[] if i in skipped else groups for i, groups in enumerate(attn_groups)]
+            if skipped
+            else attn_groups
+        )
         attn_metadata = self._build_attn_metadata(
             input_batch,
             cudagraph_mode,
             block_tables,
             slot_mappings,
-            attn_groups,
+            target_groups,
             kv_cache_config,
             for_capture=for_capture,
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
+        for first, *rest in siblings:
+            leader = attn_metadata[attn_groups[first][0].layer_names[0]]
+            filled = fill_decode_swa_siblings(
+                leader,
+                [
+                    (
+                        cast(
+                            DeepseekSparseSWAMetadataBuilder,
+                            attn_groups[i][0].get_metadata_builder(ubatch_idx),
+                        ),
+                        block_tables[i],
+                        slot_mappings[i],
+                    )
+                    for i in rest
+                ],
+                self._swa_sibling_ptrs,
+            )
+            for i, metadata in zip(rest, filled, strict=True):
+                for layer_name in attn_groups[i][0].layer_names:
+                    attn_metadata[layer_name] = metadata
         if self.decoder_replay_layers is not None:
             assert replay_start is not None
             self._prepare_replay_batch(
@@ -470,6 +532,39 @@ class DeepseekV41ModelState(DefaultModelState):
                 replay_start,
             )
         return attn_metadata
+
+    def _find_swa_siblings(
+        self,
+        attn_groups: list[list[AttentionGroup]],
+        ubatch_idx: int,
+    ) -> list[list[int]]:
+        # Only these builders use the base causal decode layout unchanged.
+        from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
+            DeepseekSparseSWAFlashInferMetadataBuilder,
+        )
+
+        by_spec: dict[tuple, list[int]] = defaultdict(list)
+        layers = self.vllm_config.compilation_config.static_forward_context
+        for i, groups in enumerate(attn_groups):
+            if len(groups) != 1 or not groups[0].metadata_builders:
+                continue
+            group = groups[0]
+            builder = group.get_metadata_builder(ubatch_idx)
+            if type(builder) is not DeepseekSparseSWAFlashInferMetadataBuilder or any(
+                getattr(layers.get(name), "is_draft_layer", False)
+                for name in group.layer_names
+            ):
+                continue
+            key = (
+                group.kv_cache_spec,
+                builder.block_size,
+                builder.window_size,
+                builder.decode_threshold,
+                builder.decode_swa_indices.shape,
+                frozenset(builder._layer_types),
+            )
+            by_spec[key].append(i)
+        return [ids for ids in by_spec.values() if len(ids) > 1]
 
     def _upload_replay_start(self, values: np.ndarray, num_reqs: int) -> torch.Tensor:
         """Copy the batch's replay starts to their device buffer."""
