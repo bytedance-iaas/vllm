@@ -331,6 +331,7 @@ if TYPE_CHECKING:
     VLLM_TK300_IAAS_MEGA_MOE: bool = False
     VLLM_TK300_HUMMING_PROJECTIONS: bool = False
     VLLM_TK300_MHC_TUNING: bool = False
+    VLLM_TK300_PEER_LM_HEAD: bool = False
     VLLM_TK300_FLASHINFER_CANDIDATE: bool = False
     VLLM_TK300_DP_VERIFY_TUNING: bool = False
     VLLM_DSV41_MIXED_REPLAY_GRAPH: bool = False
@@ -2278,6 +2279,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_TK300_HUMMING_PROJECTIONS") == "1"
     ),
     "VLLM_TK300_MHC_TUNING": lambda: os.getenv("VLLM_TK300_MHC_TUNING") == "1",
+    "VLLM_TK300_PEER_LM_HEAD": lambda: os.getenv("VLLM_TK300_PEER_LM_HEAD") == "1",
     "VLLM_TK300_FLASHINFER_CANDIDATE": lambda: (
         os.getenv("VLLM_TK300_FLASHINFER_CANDIDATE") == "1"
     ),

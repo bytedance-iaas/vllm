@@ -2013,6 +2013,11 @@ class DeepseekV41LLMForCausalLM(
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def create_collective_lm_head(self, vllm_config: VllmConfig):
+        from .tk300_lm_head import TK300PeerLMHead
+
+        return TK300PeerLMHead(vllm_config, self.lm_head, self.logits_processor)
+
     def compute_logits(
         self,
         hidden_states: torch.Tensor,

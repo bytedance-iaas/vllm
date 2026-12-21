@@ -113,6 +113,17 @@ class DSparkSpeculator(DFlashSpeculator):
         # Whether the markov bias is fused into the Gumbel sample kernel.
         self._fuse_markov_bias: bool = False
 
+        self.collective_lm_head = None
+
+    def bind_collective_lm_head(self, head) -> None:
+        # Only DeepSeek-V4.1's full-vocabulary draft with the same head can
+        # reuse the already-packed target projection.
+        if (
+            self._draft_topk is None
+            and getattr(self.model, "lm_head", None) is head.head
+        ):
+            self.collective_lm_head = head
+
     def capture(self) -> None:
         set_capturing = getattr(self.model, "set_tk300_moe_capturing", None)
         if set_capturing is not None:
@@ -126,6 +137,7 @@ class DSparkSpeculator(DFlashSpeculator):
     def shutdown(self) -> None:
         # Release graphs before deregistering the draft's native windows.
         self.query_cudagraph_manager = None
+        self.collective_lm_head = None
         close_moe = getattr(getattr(self, "model", None), "close_tk300_moe", None)
         if close_moe is not None:
             close_moe()
@@ -366,7 +378,13 @@ class DSparkSpeculator(DFlashSpeculator):
             return self.model.markov_step(prev, draft_hidden, state)
         return self.model.markov_embed(prev), None
 
-    def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
+    def _sample_sequential(
+        self,
+        num_reqs: int,
+        head_hidden: torch.Tensor,
+        *,
+        use_collective_lm_head: bool = False,
+    ) -> None:
         if self._draft_topk is not None:
             self._sample_sequential_topk(num_reqs, head_hidden)
             return
@@ -385,7 +403,13 @@ class DSparkSpeculator(DFlashSpeculator):
         # Per-(req, position) head hidden, ordered (req, step).
         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
         # Draft-vocab logits; sampled ids are remapped to target vocab below.
-        base_logits = self.model.compute_draft_logits(sample_hidden)
+        if use_collective_lm_head and self.collective_lm_head is not None:
+            # A FULL draft graph uses the DP-agreed padded request count.
+            # The target and draft run on the same ordered execution stream.
+            normalized = self.model.model.norm(sample_hidden)
+            base_logits = self.collective_lm_head.project_graph(normalized, num_sample)
+        else:
+            base_logits = self.model.compute_draft_logits(sample_hidden)
         vocab_size = base_logits.shape[-1]
         base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
 
@@ -625,4 +649,14 @@ class DSparkSpeculator(DFlashSpeculator):
         if self._sharded_sequential_comm is not None:
             self._sample_sequential_sharded(num_reqs, head_hidden)
         else:
-            self._sample_sequential(num_reqs, head_hidden)
+            self._sample_sequential(
+                num_reqs,
+                head_hidden,
+                use_collective_lm_head=(
+                    cudagraph_runtime_mode == CUDAGraphMode.FULL
+                    and num_tokens_across_dp is not None
+                    and self.collective_lm_head is not None
+                    and num_reqs * self.num_speculative_steps
+                    <= self.collective_lm_head.max_rows
+                ),
+            )

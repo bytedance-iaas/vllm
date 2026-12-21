@@ -1673,6 +1673,7 @@ class Worker(WorkerBase):
             uniform_decode=True,
             randomize_inputs=self.randomize_dummy_inputs,
             num_active_loras=0,
+            idle_dp_rank=True,
         )
 
     def probe_forward(self) -> str | None:

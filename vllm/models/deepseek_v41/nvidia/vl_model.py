@@ -22,6 +22,7 @@ from typing import Annotated
 import torch
 from torch import nn
 
+from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
@@ -317,6 +318,9 @@ class DeepseekV41ForCausalLM(
             inputs_embeds,
             lookback_token_ids=lookback_token_ids,
         )
+
+    def create_collective_lm_head(self, vllm_config: VllmConfig):
+        return self.language_model.create_collective_lm_head(vllm_config)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
