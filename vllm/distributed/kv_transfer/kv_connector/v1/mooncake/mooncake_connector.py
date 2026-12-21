@@ -1608,6 +1608,23 @@ class MooncakeConnectorWorker:
         self._heartbeat_decoder = msgspec.msgpack.Decoder(MooncakeLeaseHeartbeat)
 
     def _sync_block_size_with_kernel(self) -> None:
+        # A packed group can have smaller compute views inside its manager
+        # pages. The connector transfers the original views, one page per ID.
+        layout = self.cache_config.get_resolved_kv_cache_layout()
+        manager_sizes = {
+            group.block_size
+            for group in self.kv_cache_config.transfer_groups
+            if any(
+                isinstance(spec, AttentionSpec)
+                for spec in group.kv_cache_specs.values()
+            )
+        }
+        self._native_mixed_transfer_pages = (
+            layout.is_block_outermost and len(manager_sizes) > 1
+        )
+        if self._native_mixed_transfer_pages:
+            return
+
         # When speculative decoding (e.g. Eagle) is enabled, the main model
         # and draft model may use different attention backends with different
         # physical block sizes. Pick the common (smallest) block size so that
@@ -2498,6 +2515,27 @@ class MooncakeConnectorWorker:
             storage = cache.untyped_storage()
             storage_addr = storage.data_ptr()
             host_group = self.kv_cache_config.transfer_groups[group_index].host_resident
+            if (
+                self._native_mixed_transfer_pages
+                and isinstance(layer_spec, AttentionSpec)
+                and layer_spec.has_layer_views
+            ):
+                expected_blocks = (
+                    self.kv_cache_config.hisparse_host_num_blocks
+                    if host_group
+                    else self.kv_cache_config.num_blocks
+                )
+                if (
+                    cache.ndim != 4
+                    or cache.shape[0] != expected_blocks
+                    or cache.shape[-2] != layer_spec.num_states
+                ):
+                    raise ValueError(
+                        "Mooncake mixed packed KV transfer requires native physical "
+                        f"pages: {layer_name} has shape {tuple(cache.shape)}, expected "
+                        f"{expected_blocks} pages with {layer_spec.num_states} "
+                        f"states each for group {group_index}."
+                    )
             if not (skip_host and host_group) and storage_addr not in seen_storage_ptrs:
                 seen_storage_ptrs.add(storage_addr)
                 kv_data_ptrs.append(storage_addr)
