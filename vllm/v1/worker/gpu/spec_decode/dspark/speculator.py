@@ -29,6 +29,7 @@ across TP ranks: each rank runs the Markov loop only for the requests it owns
 
 from typing import Any
 
+import numpy as np
 import torch
 
 from vllm.config import VllmConfig
@@ -39,6 +40,15 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.batch_shard import (
     all_to_all_vocab_shards,
     batch_sharded_sampling_enabled,
@@ -47,8 +57,21 @@ from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
+from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
+
+
+def _trailing_context_rows(
+    query_start_loc: np.ndarray, window: int
+) -> np.ndarray | None:
+    lens = np.diff(query_start_loc)
+    if lens.size == 0 or lens.max() <= window:
+        return None
+    keep = np.minimum(lens, window)
+    window_start = query_start_loc[1:] - keep
+    kept_start = np.cumsum(keep) - keep
+    return np.repeat(window_start - kept_start, keep) + np.arange(int(keep.sum()))
 
 
 class DSparkSpeculator(DFlashSpeculator):
@@ -192,6 +215,84 @@ class DSparkSpeculator(DFlashSpeculator):
             # is available.
             self.use_acceptance_estimator = False
         return model
+
+    def set_attn(
+        self,
+        model_state: ModelState,
+        kv_cache_config: KVCacheConfig,
+        block_tables: BlockTables,
+        target_input_buffers: InputBuffers,
+        target_attn_groups: list[list[AttentionGroup]],
+        kernel_block_sizes: list[int],
+    ) -> None:
+        super().set_attn(
+            model_state,
+            kv_cache_config,
+            block_tables,
+            target_input_buffers,
+            target_attn_groups,
+            kernel_block_sizes,
+        )
+        self.context_window: int | None = None
+        transfer = self.vllm_config.kv_transfer_config
+        draft_groups = [
+            kv_cache_config.kv_cache_groups[gid]
+            for gid in self.draft_kv_cache_group_ids
+        ]
+        windows = [
+            params.sliding_window
+            if isinstance(params, SlidingWindowManager.Params)
+            else None
+            for params in (group.manager_config.params for group in draft_groups)
+        ]
+        window = windows[0] if windows else None
+        if (
+            isinstance(window, int)
+            and window >= self.num_speculative_steps + 1
+            and len(set(windows)) == 1
+            and self.vllm_config.cache_config.swa_bounded_replay
+            and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and not any(
+                group.prefix_cacheable
+                or (
+                    group.enable_kv_transfer
+                    and transfer is not None
+                    and transfer.is_kv_producer
+                )
+                for group in draft_groups
+            )
+        ):
+            # Retain the allocator's rejection margin where it has one.
+            tails = [window]
+            for group in draft_groups:
+                params = group.manager_config.params
+                if isinstance(params, DFlashSlidingWindowManager.Params):
+                    tails.append(params.tail_tokens + params.extra_retained_tokens)
+                elif isinstance(params, SlidingWindowManager.Params):
+                    tails.append(window + params.extra_retained_tokens)
+            self.context_window = max(tails)
+            self._context_row_pool = UvaBufferPool(self.max_num_tokens, torch.int64)
+
+    def _context_rows(self, input_batch: InputBatch) -> torch.Tensor | None:
+        """Keep only scheduled rows within each request's draft context window.
+
+        Adaptive verification shortens leading Decode requests only. Their query
+        lengths already fit the window, so CPU boundaries remain valid here.
+        """
+        if (
+            self.context_window is None
+            or input_batch.num_reqs == 0
+            or (
+                input_batch.max_query_len is not None
+                and input_batch.max_query_len <= self.context_window
+            )
+        ):
+            return None
+        rows = _trailing_context_rows(
+            input_batch.query_start_loc_np[: input_batch.num_reqs + 1],
+            self.context_window,
+        )
+        return None if rows is None else self._context_row_pool.copy_to_uva(rows)
 
     def supports_batch_sharded_draft_logits(self) -> bool:
         # A model's own sample_sequential kernels write the full-size cache.
