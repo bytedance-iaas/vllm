@@ -29,6 +29,7 @@ import json
 import os
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from contextvars import ContextVar
 from time import perf_counter
 
@@ -61,6 +62,24 @@ MAX_ENTRIES = 256
 MAX_CUTS = 1024  # also bound digest index metadata per entry
 VERIFY_FIRST = 8
 SUPERSEDE_FRACTION = 0.9  # see `encode`: a hit entry reused this much is dropped
+
+
+class IdOnlyText(str):
+    """A rendered text prompt with an optional stateless ID encoder.
+
+    Only the renderer executor can use the encoder. Preserve plain text
+    across serialization, and never carry a prompt cache across requests.
+    """
+
+    encode_ids: Callable[[str], list[int]]
+
+    def __new__(cls, text: str, encode_ids: Callable[[str], list[int]]):
+        result = super().__new__(cls, text)
+        result.encode_ids = encode_ids
+        return result
+
+    def __reduce__(self):
+        return str, (str(self),)
 
 
 class PrefixCacheText(str):

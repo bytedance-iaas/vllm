@@ -25,6 +25,7 @@ from .params import ChatParams, TokenizeParams
 from .prefix_token_cache import (
     LOG_PREFIX_TOKEN_CACHE_TIMING,
     PREFIX_TOKEN_CACHE_ENABLED,
+    IdOnlyText,
     PrefixCacheText,
 )
 from .render_stage_timing import RENDER_STAGE_HEADERS, render_stage_timing
@@ -178,7 +179,7 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
         started = perf_counter() if LOG_PREFIX_TOKEN_CACHE_TIMING else 0.0
         tagged = prompt["prompt"]
         ids = None
-        if isinstance(tagged, PrefixCacheText):
+        if isinstance(tagged, (PrefixCacheText, IdOnlyText)):
             text = prompt["prompt"] = str(tagged)
             if (
                 not params.add_special_tokens
@@ -187,13 +188,20 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
                 and not params.do_lower_case
                 and not prompt.get("multi_modal_data")
                 and not prompt.get("multi_modal_uuids")
-                and tagged.cache.applies(text)
             ):
-                # The common post-tokenization checks enforce the exact token
-                # limit. Keep the verified IDs to avoid a second encode.
-                ids = tagged.cache.encode(
-                    text, tagged.scope, max_tokens=params.max_input_tokens
-                )
+                if isinstance(tagged, IdOnlyText):
+                    ids = tagged.encode_ids(text)
+                    # Use the ordinary path for an overlength prompt. It
+                    # enforces the caller's exact truncation and error policy.
+                    if (
+                        params.max_input_tokens is not None
+                        and len(ids) > params.max_input_tokens
+                    ):
+                        ids = None
+                elif tagged.cache.applies(text):
+                    ids = tagged.cache.encode(
+                        text, tagged.scope, max_tokens=params.max_input_tokens
+                    )
         result = (
             self._build_tokens_prompt(ids, prompt)
             if ids is not None
@@ -204,7 +212,7 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
                 "DSV41 tokenize chars=%d tokens=%d cache_path=%s tokenize_ms=%.3f",
                 len(prompt["prompt"]),
                 len(result["prompt_token_ids"]),
-                ids is not None,
+                isinstance(tagged, PrefixCacheText) and ids is not None,
                 (perf_counter() - started) * 1_000,
             )
         return result
@@ -212,5 +220,6 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
     def _apply_chat_template(self, *args, **kwargs):
         image_order: list[int] = []
         kwargs["image_order"] = image_order
+        kwargs["_defer_text_ids"] = True
         prompt_raw = self.get_tokenizer().apply_chat_template(*args, **kwargs)
         return prompt_raw, image_order
