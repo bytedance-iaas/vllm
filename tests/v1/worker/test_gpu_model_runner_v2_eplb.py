@@ -7,7 +7,7 @@ from typing import Any
 
 import torch
 
-from vllm.config import CompilationConfig, CompilationMode
+from vllm.config import CompilationConfig, CompilationMode, DeviceConfig, VllmConfig
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 from vllm.v1.worker.gpu import eplb_utils as eplb
@@ -249,7 +249,14 @@ def test_v2_load_model_registers_dspark_speculator_with_eplb(monkeypatch):
 
 def test_v2_sample_tokens_runs_eplb_on_non_last_pp_rank(monkeypatch):
     events = []
-    runner = _make_runner(is_last_pp_rank=False, num_speculative_steps=0)
+    # sample_tokens checks both encoder-only modes before receiving PP tokens.
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+    )
+    runner = _make_runner(
+        is_last_pp_rank=False, num_speculative_steps=0, vllm_config=config
+    )
     runner.execute_model_state = SimpleNamespace(
         input_batch=SimpleNamespace(
             num_reqs=2, idx_mapping=torch.zeros(2, dtype=torch.int32)
