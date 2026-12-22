@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
@@ -38,6 +39,10 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dspark.tk300 import (
+    _quantize_proposal,
+    _sample_sparse_draft,
+)
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -94,6 +99,10 @@ class DSparkSpeculator(DFlashSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = load_dspark_model(target_model, self.vllm_config)
+        self._has_combined_aux = (
+            envs.VLLM_TK300_FP4_DECODE
+            and self._use_local_aux_projection(target_model, model)
+        )
         # Reduced draft vocab: probabilistic rejection sampling indexes draft
         # logits by target id, so precompute the draft->target column map and a
         # scratch buffer to scatter logits into target vocab before sampling.
@@ -118,6 +127,73 @@ class DSparkSpeculator(DFlashSpeculator):
             # The acceptance estimator is not needed when a trained confidence head
             # is available.
             self.use_acceptance_estimator = False
+        self._subset_tp = None
+        self._last_support = None
+        self._integer_draft = None
+        if not envs.VLLM_TK300_FP4_DECODE:
+            return model
+
+        from vllm.distributed.parallel_state import get_tp_group
+
+        tp = get_tp_group()
+        if (
+            tp.world_size == 4
+            and self.vocab_size == 129280
+            and self.speculative_config.draft_parallel_config.tensor_parallel_size == 4
+            and type(model).__module__ == "vllm.models.deepseek_v41.nvidia.dspark"
+            and type(model).__name__ == "DSparkDeepseekV4ForCausalLM"
+            and self.use_confidence_head
+            and self._draft_topk is None
+            and self.draft_logits is not None
+            and self.draft_watermarker is None
+            and self._d2t_scatter_index is None
+            and not hasattr(model, "apply_output_logit_transform")
+            and self.dcp_size == 1
+            and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+        ):
+            w2 = model.model.markov_head.markov_w2.weight
+            head = model.lm_head.weight
+            if (
+                w2.is_contiguous()
+                and w2.dtype == head.dtype == torch.bfloat16
+                and model.logits_processor.head_dtype in (None, torch.bfloat16)
+                and model.logits_processor.soft_cap is None
+                and model.logits_processor.scale == 1.0
+                and w2.shape == (129280, 256)
+                and head.shape == (32320, 5120)
+            ):
+                self._subset_tp = tp
+                logger.info("DSpark compact Markov proposal exchange enabled")
+        if (
+            self._subset_tp is not None
+            and self.num_speculative_steps == 4
+            and self.draft_logits is not None
+            and self.draft_logits.is_contiguous()
+            and self.draft_logits.dtype == torch.bfloat16
+            and self.draft_logits.shape[1:] == (4, 129280)
+        ):
+            self._last_support = self.draft_logits.new_full(
+                (*self.draft_logits.shape[:2], 4 * 512),
+                -1,
+                dtype=torch.int32,
+            )
+            logger.info("DSpark packed support sampling enabled")
+            logger.info("DSpark proposal rescaling active")
+        projection = getattr(model, "logits_processor", None)
+        if (
+            projection is not None
+            and projection.soft_cap is None
+            and projection.scale == 1.0
+            and projection.head_dtype in (None, torch.bfloat16)
+            and getattr(model.lm_head, "weight", None) is not None
+            and model.lm_head.weight.dtype == torch.bfloat16
+            and model.lm_head.weight.shape == (32320, 5120)
+            and model.lm_head.weight.is_contiguous()
+        ):
+            # The target and draft may share the original projection. Never
+            # edit either module or its weight; retain only a separate cache.
+            self._integer_draft = _quantize_proposal(model.lm_head.weight.detach())
+            logger.info("Created separate signed INT8 draft projection")
         return model
 
     def set_attn(
@@ -158,6 +234,75 @@ class DSparkSpeculator(DFlashSpeculator):
             self.context_window = windows[0]
         # Rows of each request's trailing window (see _context_rows).
         self._context_row_pool = UvaBufferPool(self.max_num_tokens, torch.int64)
+
+    def _use_local_aux_projection(self, target_model, draft):
+        # The model owner sets the auxiliary layers before DSpark is loaded.
+        # No PP/CP, partial layer relay, bounded replay, or alternate draft ABI.
+        target = (
+            target_model.get_language_model()
+            if hasattr(target_model, "get_language_model")
+            else target_model
+        )
+        m = getattr(target, "model", None)
+        if (
+            m is None
+            or type(m).__module__ != "vllm.models.deepseek_v41.nvidia.model"
+            or type(draft).__module__ != "vllm.models.deepseek_v41.nvidia.dspark"
+            or not m.use_sequence_parallel
+            or m.decoder_replay_layers is not None
+            or m.encoder_only_boundary is not None
+            or m.pipeline_relay is not None
+            or m._mtp_hidden_buffer is not None
+            or m.vllm_config.lora_config is not None
+        ):
+            return False
+        p = m.vllm_config.parallel_config
+        if (
+            p.tensor_parallel_size != 4
+            or p.pipeline_parallel_size != 1
+            or p.prefill_context_parallel_size != 1
+            or p.decode_context_parallel_size != 1
+            or p.use_ubatching
+            or self._aux_staging is None
+            or self._aux_staging.shape[1] != 15360
+            or draft.model.hidden_size != 5120
+            or type(draft.model.main_proj).__name__ != "ReplicatedLinear"
+            or self.speculative_config.draft_parallel_config.tensor_parallel_size != 4
+            or len(m.aux_hidden_state_layers) != 3
+            or not all(
+                m.start_layer < i <= m.end_layer for i in m.aux_hidden_state_layers
+            )
+        ):
+            return False
+        # Bind the replicated row-wise function, never register a new submodule.
+        # Only the auxiliary draft features flow through this projection.
+        m._sp_aux_combine = draft.model.combine_hidden_states
+        self._aux_staging = None
+        logger.info("DSpark TP4 local auxiliary projection enabled")
+        return True
+
+    def _store_hidden_states(
+        self,
+        num_tokens: int,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_graph_tokens: int = 0,
+    ) -> None:
+        if not self._has_combined_aux:
+            return super()._store_hidden_states(
+                num_tokens,
+                last_hidden_states,
+                aux_hidden_states,
+                num_graph_tokens,
+            )
+        # Full graph and eager tail consume the same buffer. _aux_staging=None
+        # disables the second projection inside the inherited draft graph.
+        assert self._aux_staging is None
+        assert aux_hidden_states is not None and len(aux_hidden_states) == 1
+        combined = aux_hidden_states[0]
+        assert combined.shape[1] == self.hidden_states.shape[1]
+        assert combined.shape[0] >= num_tokens
+        self.hidden_states[:num_tokens].copy_(combined[:num_tokens])
 
     def _context_rows(self, input_batch: InputBatch) -> torch.Tensor | None:
         """Target rows whose draft context KV can still be read, or None for all.
@@ -221,6 +366,13 @@ class DSparkSpeculator(DFlashSpeculator):
         )
 
     def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
+        if self._subset_tp is not None and self.pcp_manager is None and num_reqs >= 8:
+            _sample_sparse_draft(
+                self, num_reqs, head_hidden, self._subset_tp, 512, False
+            )
+            return
+        if self._last_support is not None:
+            self._last_support[:, :, 0].fill_(-1)
         if self._draft_topk is not None:
             self._sample_sequential_topk(num_reqs, head_hidden)
             return

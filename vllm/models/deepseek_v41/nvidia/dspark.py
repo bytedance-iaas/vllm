@@ -54,8 +54,11 @@ from vllm.models.deepseek_v4.nvidia.dspark import _duplicate_context_wkv_weights
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 from .model import (
     DeepseekV4DecoderLayer,
+    DeepseekV4MixtureOfExperts,
     DeepseekV4Model,
+    DeepseekV4MoE,
     _linear_scale_param_name,
+    _read_vocab_rows,
     _use_sequence_parallel,
     make_deepseek_v4_expert_params_mapping,
     maybe_init_gemm_rs,
@@ -133,6 +136,11 @@ class DSparkDeepseekV4Model(nn.Module):
             ]
         )
 
+        # Only the drafter may use a differently ordered BF16 reduction
+        # on the larger shards. Target-model projection order is unchanged.
+        for layer in self.layers:
+            layer._local_latent_limit = 48
+
         self.context_wkv_proj = MergedColumnParallelLinear(
             config.hidden_size,
             [config.head_dim] * self.num_dspark_layers,
@@ -166,6 +174,15 @@ class DSparkDeepseekV4Model(nn.Module):
             )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        peers = getattr(self.embed_tokens, "_tk300_peer_rows", None)
+        if (
+            peers is not None
+            and input_ids.dtype in (torch.int32, torch.int64)
+            and input_ids.device == peers.device
+            and 1 <= input_ids.numel() <= 256
+            and not torch.compiler.is_compiling()
+        ):
+            return _read_vocab_rows(self.embed_tokens, input_ids, tile=1024)
         return self.embed_tokens(input_ids)
 
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
@@ -288,7 +305,7 @@ def _insert_context_kv(
     )
 
 
-class DSparkDeepseekV4ForCausalLM(nn.Module):
+class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
     # Draft weights ship in the target checkpoint (mtp.*) without embed/head, so
     # load_dspark_model always aliases the target's.
     has_own_embed_tokens = False
@@ -318,6 +335,18 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
             prefix=maybe_prefix(prefix, "lm_head"),
         )
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
+        self._draft_placement_config = None
+        if envs.VLLM_TK300_FP4_DECODE and vllm_config.parallel_config.enable_eplb:
+            from vllm.models.deepseek_v4.common.eplb_util import collect_moe_layers
+
+            collect_moe_layers(
+                self,
+                self.model.layers,
+                self.config,
+                decoder_layer_type=DeepseekV4DecoderLayer,
+                moe_type=DeepseekV4MoE,
+            )
+            self._draft_placement_config = vllm_config.parallel_config
 
     # --- Hooks used by the speculator -------------------------------------
 
@@ -401,6 +430,11 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
                 ckpt_down_proj_name="w2",
                 ckpt_up_proj_name="w3",
                 num_experts=n_draft_experts,
+                num_redundant_experts=(
+                    first_layer.ffn.n_redundant_experts
+                    if envs.VLLM_TK300_FP4_DECODE
+                    else 0
+                ),
             )
         expert_scale_suffix = (
             ".weight_scale"

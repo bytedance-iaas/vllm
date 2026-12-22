@@ -90,29 +90,32 @@ class EPLBController:
         self.parallel_config = parallel_config
         self.device = device
         self.state: EplbState | None = None
+        self.draft_state: EplbState | None = None
         self.suppressed = False
         self._has_registered_models = False
 
     @contextmanager
     def suppress(self) -> Iterator[None]:
         """Keep warmup forwards from stepping EPLB or recording expert load."""
-        should_record = (
-            self.state.should_record_tensor if self.state is not None else None
-        )
+        records = [
+            (q.should_record_tensor, q.should_record_tensor.clone())
+            for q in (self.state, self.draft_state)
+            if q is not None and q.should_record_tensor is not None
+        ]
         was_suppressed = self.suppressed
-        was_recording = should_record.clone() if should_record is not None else None
         self.suppressed = True
-        if should_record is not None:
-            should_record.fill_(False)
+        for flag, _ in records:
+            flag.fill_(False)
         try:
             yield
         finally:
-            if should_record is not None and was_recording is not None:
-                should_record.copy_(was_recording)
+            for flag, saved in records:
+                flag.copy_(saved)
             self.suppressed = was_suppressed
 
     def prepare_load(self) -> None:
         self.state = None
+        self.draft_state = None
         self._has_registered_models = False
         if self.parallel_config.enable_eplb:
             self.state = EplbState(self.parallel_config, self.device)
@@ -133,6 +136,26 @@ class EPLBController:
             return False
 
         draft_model = speculator.model
+        draft_config = getattr(draft_model, "_draft_placement_config", None)
+        if draft_config is not None:
+            # A shared EplbState requires matching logical expert counts.
+            # The two layouts differ. Only use the same synchronization point.
+            assert not draft_config.eplb_config.use_async
+            assert draft_model.num_logical_experts == 128
+            assert speculative_config is not None
+            draft = speculative_config.draft_model_config
+            self.draft_state = EplbState(draft_config, self.device)
+            self.draft_state.add_model(
+                draft_model, draft, model_name=eplb_draft_model_name(draft)
+            )
+            speculator.set_eplb_state(self.draft_state)
+            self._has_registered_models = True
+            logger.info(
+                "Calibrating independent DSpark experts: layers=%d slots=%d",
+                draft_model.num_moe_layers,
+                draft_model.num_physical_experts,
+            )
+            return True
         draft_moe_model = get_mixture_of_experts_model(draft_model)
         if not draft_model_supports_eplb(speculative_config, draft_moe_model):
             return False
@@ -195,6 +218,8 @@ class EPLBController:
 
         log_stats = self.parallel_config.eplb_config.log_balancedness
         self.state.step(is_dummy, is_profile, log_stats=log_stats)
+        if self.draft_state is not None:
+            self.draft_state.step(is_dummy, is_profile, log_stats=log_stats)
 
     def prepare_forward(
         self,
