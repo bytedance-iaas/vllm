@@ -33,6 +33,7 @@ from dataclasses import dataclass
 import torch
 from torch.distributed import ProcessGroup, all_reduce
 
+import vllm.envs as envs
 from vllm.config import ModelConfig, ParallelConfig
 from vllm.config.utils import compute_hash_cached
 from vllm.distributed.parallel_state import (
@@ -54,6 +55,7 @@ from .async_worker import start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
 from .policy import EPLB_POLICIES, AbstractEplbPolicy, DefaultEplbPolicy
+from .policy.tk300 import affinity_exchange, build_partition
 from .rebalance_execute import (
     AsyncEplbLayerResult,
     move_from_buffer,
@@ -236,6 +238,16 @@ class EplbState:
 
     def __init__(self, parallel_config: ParallelConfig, device: torch.device):
         self.parallel_config = parallel_config
+        self._tk300_decode = (
+            envs.VLLM_TK300_FP4_DECODE
+            and parallel_config.tensor_parallel_size == 4
+            and parallel_config.data_parallel_size == 8
+            and not parallel_config.enable_elastic_ep
+            and not parallel_config.eplb_config.use_async
+        )
+        self._calibrated_once = False
+        self._refit_done = False
+        self._recalibrating = False
         self.device = device
         self.model_states: dict[str, EplbModelState] = {}
         self.policy: type[AbstractEplbPolicy] = DefaultEplbPolicy
@@ -489,6 +501,18 @@ class EplbState:
             logical_replica_count,
         )
         self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
+        if (
+            self._tk300_decode
+            and logical_to_physical_map.shape[1] == 384
+            and model.num_physical_experts == 416
+        ):
+            self._pairs = torch.zeros(
+                (model.num_moe_layers, 384, 384), dtype=torch.int32, device=self.device
+            )
+            for layer in model.moe_layers:
+                ls = getattr(layer, "eplb_state", None)
+                if isinstance(ls, EplbLayerState) and ls.pair_index >= 0:
+                    ls.pair_histogram = self._pairs[ls.pair_index]
         expert_buffer = [torch.empty_like(w) for w in model.expert_weights[0]]
 
         assert self.parallel_config.eplb_config.communicator is not None, (
@@ -583,6 +607,30 @@ class EplbState:
             - `balancedness`: The ratio of average load to maximum load.
 
         """
+        # Freeze the EP32 map after the synchronous calibration window.
+        if self._calibrated_once and not is_profile:
+            # One optional second calibration, explicitly armed at a fully
+            # drained boundary on all ranks.
+            if self._refit_done:
+                return
+            import os
+
+            ctl = os.environ.get("D512_PLACEMENTS")
+            if not ctl or not os.path.exists(ctl + ".arm"):
+                return
+            self._recalibrating = True
+            if hasattr(self, "_pairs"):
+                self._pairs.zero_()
+            self._calibrated_once = False
+            self.expert_load_window_step = 0
+            self.expert_rearrangement_step = (
+                self.expert_rearrangement_step_interval - self.expert_load_window_size
+            )
+            for entry in self.model_states.values():
+                entry.expert_load_window.zero_()
+                entry.expert_load_pass.zero_()
+            self._update_layer_should_record(log_stats=False)
+            return
         ep_group = get_ep_group().device_group
         if is_dummy:
             # Do not record load metrics for dummy steps
@@ -691,6 +739,14 @@ class EplbState:
                 return
             self.expert_rearrangement_step = 0
             self.rearrange()
+            if self._tk300_decode:
+                self._calibrated_once = True
+                if self._recalibrating:
+                    self._refit_done = True
+                    self._recalibrating = False
+                if self.should_record_tensor is not None:
+                    self.should_record_tensor.fill_(False)
+                return
 
         self._update_layer_should_record(log_stats=log_stats)
 
@@ -820,6 +876,20 @@ class EplbState:
                 src=expert_load_window,
             )
 
+            if (
+                self._recalibrating
+                and not is_profile
+                and len(self.model_states) == 1
+                and invalid_idx in (128, 384)
+            ):
+                # Aggregate per-step logical assignments for this warm-up
+                # window on EP ranks. Count padded 16-row Humming tiles.
+                history = logical_expert_load_window[..., :-1].contiguous()
+                self._allreduce_list([history])
+                warm_tiles = ((history + 15) // 16).sum(dim=0)
+                warm_peak = history.amax(dim=0)
+                if invalid_idx == 384 and hasattr(self, "_pairs"):
+                    self._allreduce_list([self._pairs])
             global_expert_load_window = logical_expert_load_window[..., :-1].sum(dim=0)
             global_expert_load_windows.append(global_expert_load_window)
         # Perform all-reduce to get the expert load across all ranks for each model
@@ -865,15 +935,112 @@ class EplbState:
                 # Get new expert mappings for the model. The policy runs on the
                 # host, so the load window and current map have to come back.
                 with gpu_sync_allowed():
-                    new_physical_to_logical_map = self.policy.rebalance_experts(
-                        global_expert_load_window.cpu(),
-                        num_replicas,
-                        num_groups,
-                        num_nodes,
-                        num_gpus,
-                        eplb_model_state.physical_to_logical_map.cpu(),
-                    )
+                    load = global_expert_load_window.cpu()
+                    if (
+                        self._tk300_decode
+                        and not is_profile
+                        and 384 <= num_replicas <= 512
+                        and load.size(-1) == 384
+                    ):
+                        # 8 DP groups, ~32 rows/group and top-6 => mean
+                        # 4 assignments per expert per target step. Estimate
+                        # chance of reading the weights plus per-row work.
+                        avg = load.float().mean(-1, keepdim=True).clamp(min=1.0)
+                        mu = 4.0 * load / avg
+                        if self._recalibrating and len(self.model_states) == 1:
+                            # Work per active GEMM tile plus communication
+                            # cost per routed row and a small tail penalty.
+                            tcount = warm_tiles.cpu()
+                            peak = warm_peak.cpu()
+                            load = (
+                                tcount.float()
+                                + load.float() / 32.0
+                                + peak.float() * (self.expert_load_window_size / 320.0)
+                            )
+                        else:
+                            load = -torch.expm1(-mu) + 0.04 * mu
+                    if (
+                        self._recalibrating
+                        and not is_profile
+                        and len(self.model_states) == 1
+                        and num_gpus == 32
+                        and 384 < num_replicas <= 512
+                        and load.size(-1) == 384
+                    ):
+                        placed = build_partition(
+                            global_expert_load_window.cpu().numpy(),
+                            tcount.numpy(),
+                            peak.numpy(),
+                            self.expert_load_window_size,
+                            num_replicas,
+                            network=1.0,
+                            max_copies=8,
+                        )
+                        if hasattr(self, "_pairs"):
+                            pairs = self._pairs.cpu().numpy()
+                            placed, swaps, gain = affinity_exchange(
+                                placed,
+                                pairs,
+                                global_expert_load_window.cpu().numpy(),
+                                tcount.numpy(),
+                                peak.numpy(),
+                                self.expert_load_window_size,
+                                history.cpu().numpy(),
+                                cost_weight=96,
+                                arrival_weight=5,
+                                fabric_weight=6,
+                                sharing_weight=2,
+                                sweeps=4,
+                            )
+                            if is_main_rank:
+                                logger.info(
+                                    "Coactivated pairs=%d swaps=%d projected_gain=%.2f",
+                                    int(pairs.sum()),
+                                    swaps,
+                                    gain,
+                                )
+                        old = eplb_model_state.physical_to_logical_map.cpu().numpy()
+                        new_physical_to_logical_map = torch.from_numpy(
+                            DefaultEplbPolicy.preserve_intragpu_slots(
+                                placed, num_gpus, old
+                            )
+                        )
+                    else:
+                        new_physical_to_logical_map = self.policy.rebalance_experts(
+                            load,
+                            num_replicas,
+                            num_groups,
+                            num_nodes,
+                            num_gpus,
+                            eplb_model_state.physical_to_logical_map.cpu(),
+                        )
 
+                    if not is_profile and load.size(-1) == 128 and self._recalibrating:
+                        tcount = warm_tiles.cpu()
+                        peak = warm_peak.cpu()
+                if self._tk300_decode and not is_profile and is_main_rank:
+                    # Optional calibration evidence. No tokens or request data.
+                    import json
+                    import os
+
+                    if path := os.environ.get("D512_PLACEMENTS"):
+                        with gpu_sync_allowed():
+                            record = {
+                                "counts": global_expert_load_window.cpu().tolist(),
+                                "layout": new_physical_to_logical_map.cpu().tolist(),
+                            }
+                        suffix = ".experts"
+                        if self._recalibrating:
+                            suffix = ".balance"
+                            record.update(
+                                tiles=tcount.tolist(),
+                                peak=peak.tolist(),
+                                steps=self.expert_load_window_size,
+                            )
+                        if model.num_logical_experts == 128:
+                            path += ".draft"
+                        with open(path + suffix, "a") as f:
+                            print(json.dumps(record), file=f)
                 skip_rearrange = False
                 if (
                     current_platform.is_rocm()
@@ -1212,6 +1379,9 @@ class EplbLayerState:
     router can read the correct per-[u]batch unpadded token count.
     """
 
+    pair_histogram: torch.Tensor | None = None
+    pair_index: int = -1
+
     def set_layer_state(
         self,
         moe_layer_idx: int,
@@ -1219,6 +1389,7 @@ class EplbLayerState:
         logical_to_physical_map: torch.Tensor,
         logical_replica_count: torch.Tensor,
     ) -> None:
+        self.pair_index = moe_layer_idx
         self.expert_load_view = expert_load_view[moe_layer_idx]
         self.logical_to_physical_map = logical_to_physical_map[moe_layer_idx]
         self.logical_replica_count = logical_replica_count[moe_layer_idx]

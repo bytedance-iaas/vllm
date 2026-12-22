@@ -177,6 +177,43 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
             gemm_type=self.humming_gemm_type(),
         )
+        if (
+            envs.VLLM_TK300_FP4_DECODE
+            and self.num_experts == 13
+            and self.global_num_experts == 416
+        ):
+            for role, proj in self.humming_configs.items():
+                if (
+                    proj.a_dtype.dtype_str == "float4e2m1"
+                    and proj.b_dtype.dtype_str == "float4e2m1"
+                    and proj.input_scale_group_size == 32
+                    and proj.as_dtype.dtype_str == "float8e8m0"
+                    and self.compute_config["gemm_type"] == "indexed"
+                ):
+                    _mx4_roles[role] += 1
+                    if _mx4_roles[role] == 40:
+                        logger.info(
+                            "Humming INDEXED MXFP4 activations role=%s layers=40", role
+                        )
+            old = self.w13_tuning_config
+            self.w13_tuning_config = _indexed_pair_config(
+                self.humming_configs["w13"],
+                "w13",
+                self.compute_config,
+                old,
+                "stages",
+            )
+            self.w2_tuning_config = _indexed_pair_config(
+                self.humming_configs["w2"],
+                "w2",
+                self.compute_config,
+                self.w2_tuning_config,
+                "stages",
+            )
+            global _indexed_tile_logged
+            if old is not self.w13_tuning_config and not _indexed_tile_logged:
+                logger.info("Humming INDEXED tile change applied")
+                _indexed_tile_logged = True
         self.compute_config_str = json.dumps(self.compute_config)
         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
         self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)
@@ -688,11 +725,46 @@ class HummingIndexedExperts(HummingExpertsBase):
 
         return HummingGemmType.INDEXED
 
+    def _prepare_magic_routes(self, raw_ids, psum, offset):
+        if (
+            self.num_experts != 13
+            or self.global_num_experts != 416
+            or raw_ids.dtype != torch.int32
+            or not raw_ids.is_contiguous()
+            or raw_ids.ndim != 2
+            or raw_ids.shape[1] != 6
+            or not 512 <= raw_ids.shape[0] <= 1536
+            or psum.numel() != 32
+            or psum.dtype != torch.int32
+            or not psum.is_contiguous()
+            or not current_platform.is_device_capability(120)
+            or num_compute_units(raw_ids.get_device()) != 110
+            or not torch.cuda.is_current_stream_capturing()
+            or envs.VLLM_BATCH_INVARIANT
+        ):
+            return None
+        m = self.estimate_local_valid_shape_m(raw_ids)
+        for lo, hi, cfg in self.w13_tuning_config:
+            if lo < m <= hi:
+                block = cfg["block_shape"][0]
+                if block not in (16, 32):
+                    return None
+                ids, order, experts, padded = _gas_compact(
+                    raw_ids,
+                    psum,
+                    offset,
+                    block,
+                    global_source=True,
+                )
+                return ids, (block, order, experts, padded)
+        return None
+
     def prepare_humming_moe_kwargs(
         self,
         topk_ids: torch.Tensor,
         expert_map: torch.Tensor | None,
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        skip_identity: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any], torch.Tensor | None]:
         valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
 
@@ -712,7 +784,7 @@ class HummingIndexedExperts(HummingExpertsBase):
         use_scatter = False
         if expert_map is not None:
             num_sms = num_compute_units(topk_ids.get_device())
-            use_scatter = topk_ids.numel() > 2 * num_sms
+            use_scatter = not skip_identity and topk_ids.numel() > 2 * num_sms
 
         # When DeepEP-v2 deferred globalization, fuse globalize + align + sort
         # into one launch (topk_ids globalized in place); else align only.
@@ -726,20 +798,45 @@ class HummingIndexedExperts(HummingExpertsBase):
             if expert_tokens_meta is not None
             else None
         )
-        if (
+        ready = getattr(expert_tokens_meta, "magic_alignment", None)
+        if ready is not None and skip_identity and ready[0] == moe_block_size:
+            global _magic_sorted_logged
+            if not _magic_sorted_logged:
+                logger.info("Humming uses prealigned Magic routes")
+                _magic_sorted_logged = True
+            _, sorted_ids, expert_ids, num_tokens_padded = ready
+            scatter_idx = None
+        elif (
             current_platform.is_cuda()
             and rank_expert_offset is not None
             and psum is not None
         ):
-            alignment = fused_globalize_align_block_size(
-                recv_topk_idx=topk_ids,
-                psum_recv_per_rank=psum,
-                rank_expert_offset=rank_expert_offset,
-                global_num_experts=self.global_num_experts,
-                local_num_experts=self.num_experts,
-                block_size=moe_block_size,
-                return_scatter_idx=use_scatter,
-            )
+            if (
+                skip_identity
+                and moe_block_size in (16, 32)
+                and topk_ids.dtype == torch.int64
+                and topk_ids.is_contiguous()
+                and self.num_experts == 13
+                and self.global_num_experts == 416
+                and topk_ids.shape[1] == 6
+                and 512 <= topk_ids.shape[0] <= 1536
+                and psum.numel() == 32
+                and psum.is_contiguous()
+                and psum.dtype == torch.int32
+            ):
+                alignment = _gas_compact(
+                    topk_ids, psum, rank_expert_offset, moe_block_size
+                )
+            else:
+                alignment = fused_globalize_align_block_size(
+                    recv_topk_idx=topk_ids,
+                    psum_recv_per_rank=psum,
+                    rank_expert_offset=rank_expert_offset,
+                    global_num_experts=self.global_num_experts,
+                    local_num_experts=self.num_experts,
+                    block_size=moe_block_size,
+                    return_scatter_idx=use_scatter,
+                )
             _, sorted_ids, expert_ids, num_tokens_padded = alignment[:4]
             scatter_idx = alignment[4] if use_scatter else None
         else:
@@ -828,10 +925,20 @@ class HummingIndexedExperts(HummingExpertsBase):
         )
         buffers["output"] = output
 
+        live_input = envs.VLLM_TK300_FP4_DECODE and _live_w2_allowed(
+            self,
+            topk_ids,
+            expert_tokens_meta,
+            activation,
+            buffers["gate_up_output"],
+            buffers["quanted_down_input"],
+            expert_map,
+        )
         moe_kwargs1, moe_kwargs2, scatter_idx = self.prepare_humming_moe_kwargs(
             topk_ids=topk_ids,
             expert_map=expert_map,
             expert_tokens_meta=expert_tokens_meta,
+            skip_identity=live_input,
         )
 
         inputs, input_scale, input_scale_2 = self.process_input(
@@ -851,13 +958,20 @@ class HummingIndexedExperts(HummingExpertsBase):
             **moe_kwargs1,
         )
 
-        inputs, input_scale, input_scale_2 = self.process_input(
-            "w2",
-            inputs=buffers["gate_up_output"],
-            quanted_input=buffers["quanted_down_input"],
-            activation=activation,
-            scatter_idx=scatter_idx,
-        )
+        if live_input:
+            inputs, input_scale, input_scale_2 = _run_live_w2(
+                buffers["gate_up_output"],
+                buffers["quanted_down_input"],
+                moe_kwargs1,
+            )
+        else:
+            inputs, input_scale, input_scale_2 = self.process_input(
+                "w2",
+                inputs=buffers["gate_up_output"],
+                quanted_input=buffers["quanted_down_input"],
+                activation=activation,
+                scatter_idx=scatter_idx,
+            )
 
         self.humming_forward(
             "w2",
@@ -865,7 +979,12 @@ class HummingIndexedExperts(HummingExpertsBase):
             weight=w2,
             input_scale=input_scale,
             input_scale_2=input_scale_2,
-            outputs=buffers["down_output"].view(-1, hidden_states.size(-1)),
+            # Packed activations are half-width, but the W2 output is BF16.
+            outputs=(
+                buffers["down_output"]
+                if envs.VLLM_TK300_FP4_DECODE
+                else buffers["down_output"].view(-1, hidden_states.size(-1))
+            ),
             **moe_kwargs2,
         )
 
@@ -876,6 +995,39 @@ class HummingIndexedExperts(HummingExpertsBase):
         if expert_tokens_meta and expert_tokens_meta.psum_recv_per_rank is not None:
             valid_tokens = expert_tokens_meta.psum_recv_per_rank[-1:]
 
+        # The prealigned route map has already excluded non-local IDs.
+        # Keep the ordinary BF16 output contract for every downstream caller.
+        ticket = getattr(expert_tokens_meta, "pcie_handle", None)
+        if (
+            ticket is not None
+            and valid_tokens is not None
+            and self.num_experts == 13
+            and self.global_num_experts == 416
+            and topk_ids.shape[1] == 6
+            and topk_ids.is_contiguous()
+            and topk_weights.shape == topk_ids.shape
+            and topk_weights.is_contiguous()
+            and output.shape == (topk_ids.shape[0], 5120)
+            and output.dtype == torch.bfloat16
+            and output.is_contiguous()
+            and buffers["down_output"].is_contiguous()
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            global _magic_sum_logged
+            if not _magic_sum_logged:
+                logger.info("Magic fused weighted return active")
+                _magic_sum_logged = True
+            ticket.packed_return = _packed_moe_sum(
+                buffers["down_output"],
+                topk_weights,
+                topk_ids,
+                valid_tokens,
+                output,
+                128,
+                1024,
+                1100,
+            )
+            return
         moe_fused_mul_sum(
             inputs=buffers["down_output"].view(*topk_ids.shape, -1),
             topk_weights=topk_weights,
@@ -1123,3 +1275,466 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             compute_config=self.compute_config_str,
             tuning_config=self.w2_tuning_config_str,
         )
+
+
+def _live_w2_allowed(layer, topk_ids, info, activation, x, y, expert_map):
+    # Only the DeepEP-v2 fused GLOBALIZE + INDEXED align path produces the
+    # masked identity route map. All other layouts use process_input unchanged.
+    if (
+        not current_platform.is_cuda()
+        or not current_platform.is_device_capability(120)
+        or layer.global_num_experts != 416
+        or layer.num_experts != 13
+        or info is None
+        or (
+            info.rank_expert_offset is None
+            and getattr(info, "magic_alignment", None) is None
+        )
+        or info.psum_recv_per_rank is None
+        or info.psum_recv_per_rank.numel() != 32
+        or topk_ids.ndim != 2
+        or topk_ids.shape[1] != 6
+        or not (32 * 16 <= topk_ids.shape[0] <= 32 * 48)
+        or not topk_ids.is_contiguous()
+        or expert_map is None
+        or activation != MoEActivation.SILU
+        or getattr(layer.activation_config, "clamp_limit", None) != 10.0
+        or envs.VLLM_BATCH_INVARIANT
+        or not torch.cuda.is_current_stream_capturing()
+        or num_compute_units(topk_ids.get_device()) != 110
+    ):
+        return False
+    spec = layer.humming_configs["w2"]
+    rows = topk_ids.numel()
+    return (
+        spec.input_quant_mode.value == "dynamic_group"
+        and spec.input_scale_group_size == 32
+        and spec.as_dtype.dtype_str == "float8e8m0"
+        and layer.quant_config.w2_hadamard_block_size in (None, 0, 1)
+        and x.dtype == torch.bfloat16
+        and x.shape == (rows, 4608)
+        and x.is_contiguous()
+        and y.is_contiguous()
+        and (
+            (
+                spec.a_dtype.dtype_str == "float8e4m3"
+                and y.dtype == torch.float8_e4m3fn
+                and y.shape == (rows, 2304)
+            )
+            or (
+                spec.a_dtype.dtype_str == "float4e2m1"
+                and y.dtype == torch.uint8
+                and y.shape == (rows, 1152)
+            )
+        )
+        and x.device == y.device == topk_ids.device
+    )
+
+
+_mx4_live_logged = False
+
+
+def _run_live_w2(x, y, metadata):
+    rows = x.shape[0]
+    scales = x.new_empty((rows, 18), dtype=torch.int32)
+    global _mx4_live_logged
+    if y.dtype == torch.uint8 and not _mx4_live_logged:
+        logger.info("Humming fused W2 E2M1 active")
+        _mx4_live_logged = True
+    quantize = _fx_down_indexed if y.dtype == torch.uint8 else _w2_live_indexed
+    quantize[(1760,)](
+        x,
+        y.view(torch.uint8),
+        scales.view(torch.uint8),
+        metadata["sorted_ids"],
+        metadata["num_tokens_padded"],
+        rows,
+        2304,
+        256,
+        num_warps=1,
+        num_stages=1,
+        enable_fp_fusion=True,
+    )
+    return y, scales, None
+
+
+if current_platform.is_cuda():
+    from vllm.triton_utils import tl, triton
+
+    @triton.jit
+    def _fx_down_values(X, Y, S, row, start, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+        # Keep FP32 through the clamped SiLU, dynamic group scale and conversion.
+        cols = start + tl.arange(0, BLOCK)
+        valid = cols < WIDTH
+        ix = row * (2 * WIDTH) + cols
+        a = tl.load(X + ix, valid, other=0.0).to(tl.float32)
+        b = tl.load(X + (ix + WIDTH), valid, other=0.0).to(tl.float32)
+        gate = tl.minimum(a, 10.0)
+        up = tl.maximum(tl.minimum(b, 10.0), -10.0)
+        z = tl.div_rn(gate, 1.0 + tl.extra.cuda.libdevice.exp(-gate)) * up
+        groups = tl.reshape(z, (BLOCK // 32, 32))
+        peak = tl.max(tl.abs(groups), 1)
+        raw = tl.maximum(
+            tl.div_rn(peak, tl.full([BLOCK // 32], 6.0, tl.float32)), 1.0e-30
+        )
+        exp = (raw.to(tl.int32, bitcast=True) + 0x007FFFFF) >> 23
+        sc = start // 32 + tl.arange(0, BLOCK // 32)
+        tl.store(S + (row * (WIDTH // 32) + sc), exp, sc < WIDTH // 32)
+        # With the floor 1.e-30 and clamp 10 the scale and inverse are
+        # both normal powers of two. This is exactly 1 / decode_e8m0(exp).
+        mul = ((254 - exp) << 23).to(tl.float32, bitcast=True)
+        value = tl.reshape(groups * mul[:, None], (BLOCK,))
+        # Humming packs two adjacent E2M1 values per byte, low nibble first.
+        even, odd = tl.split(tl.reshape(value, (BLOCK // 2, 2)))
+        packed = tl.inline_asm_elementwise(
+            "{ .reg .b8 q; .reg .b32 w;"
+            " cvt.rn.satfinite.e2m1x2.f32 q, $2, $1;"
+            " mov.b32 w, {q, q, q, q}; and.b32 $0, w, 255; }",
+            "=r,f,f",
+            [even, odd],
+            dtype=tl.int32,
+            is_pure=True,
+            pack=1,
+        ).to(tl.uint8)
+        dst = start // 2 + tl.arange(0, BLOCK // 2)
+        tl.store(Y + row * (WIDTH // 2) + dst, packed, dst < WIDTH // 2)
+
+    @triton.jit
+    def _fx_down_indexed(
+        X, Y, S, Sorted, Padded, rows, WIDTH: tl.constexpr, BLOCK: tl.constexpr
+    ):
+        # num_tokens_post_pad bounds reads of sorted_ids. A padded tile may
+        # contain sentinel ids and valid ids in any order. A valid route is
+        # present exactly once and its input/output row is the same.
+        work = tl.program_id(0)
+        tiles: tl.constexpr = (WIDTH + BLOCK - 1) // BLOCK
+        bound = tl.load(Padded) * tiles
+        while work < bound:
+            row = tl.load(Sorted + work // tiles)
+            if (row >= 0) & (row < rows):
+                _fx_down_values(X, Y, S, row, work % tiles * BLOCK, WIDTH, BLOCK)
+            work += tl.num_programs(0)
+
+    @triton.jit
+    def _sum_pack_magic(
+        X,
+        W,
+        Ids,
+        Ends,
+        Output,
+        Bytes,
+        Floats,
+        G: tl.constexpr,
+        TILE: tl.constexpr,
+        KEEP: tl.constexpr,
+    ):
+        H: tl.constexpr = 5120
+        STRIDE: tl.constexpr = H + (H // G) * 4
+        work = tl.program_id(0)
+        bound = tl.load(Ends).to(tl.int32) * (H // TILE)
+        while work < bound:
+            row = work // (H // TILE)
+            first = work % (H // TILE) * TILE
+            cols = first + tl.arange(0, TILE)
+            # Prealigned Magic metadata has already dropped non-local IDs.
+            acc = tl.zeros((TILE,), dtype=tl.float32)
+            ok = ()  # type: tuple[Any, ...]
+            ws = ()  # type: tuple[Any, ...]
+            for k in tl.static_range(6):
+                ok += (tl.load(Ids + row * 6 + k) >= 0,)
+                ws += (tl.load(W + row * 6 + k).to(tl.float32),)
+            for k in tl.static_range(6):
+                if ok[k]:
+                    z = tl.load(X + (row * 6 + k) * H + cols)
+                    acc += z.to(tl.float32) * ws[k]
+            y = acc.to(tl.bfloat16)
+            if KEEP:
+                tl.store(Output + row * H + cols, y)
+            blocks = tl.reshape(y.to(tl.float32), (TILE // G, G))
+            scale = tl.maximum(tl.max(tl.abs(blocks), 1), 1.0e-32) * (1.0 / 127.0)
+            v = blocks / scale[:, None]
+            code = tl.extra.cuda.libdevice.rint(
+                tl.maximum(-127.0, tl.minimum(127.0, v))
+            )
+            tl.store(
+                Bytes + row * STRIDE + cols,
+                tl.reshape(code.to(tl.int8), (TILE,)).to(tl.uint8, bitcast=True),
+            )
+            sc = first // G + tl.arange(0, TILE // G)
+            tl.store(Floats + row * (STRIDE // 4) + H // 4 + sc, scale)
+            work += tl.num_programs(0)
+
+    def _packed_moe_sum(
+        x, scores, ids, ends, out, group, tile=1024, ctas=1100, keep=True
+    ):
+        count = scores.shape[0]
+        pack = x.new_empty((count, 5120 + 4 * (5120 // group)), dtype=torch.uint8)
+        _sum_pack_magic[(ctas,)](
+            x,
+            scores,
+            ids,
+            ends,
+            out,
+            pack,
+            pack.view(torch.float32),
+            group,
+            tile,
+            keep,
+            num_warps=tile // 256,
+            num_stages=1,
+        )
+        return pack
+
+    @triton.jit
+    def _w2_values(X, Y, S, row, start, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+        # Keep FP32 through the clamped SiLU, dynamic group scale and conversion.
+        cols = start + tl.arange(0, BLOCK)
+        valid = cols < WIDTH
+        ix = row * (2 * WIDTH) + cols
+        a = tl.load(X + ix, valid, other=0.0).to(tl.float32)
+        b = tl.load(X + (ix + WIDTH), valid, other=0.0).to(tl.float32)
+        gate = tl.minimum(a, 10.0)
+        up = tl.maximum(tl.minimum(b, 10.0), -10.0)
+        z = tl.div_rn(gate, 1.0 + tl.extra.cuda.libdevice.exp(-gate)) * up
+        groups = tl.reshape(z, (BLOCK // 32, 32))
+        peak = tl.max(tl.abs(groups), 1)
+        raw = tl.maximum(
+            tl.div_rn(peak, tl.full([BLOCK // 32], 448.0, tl.float32)), 1.0e-30
+        )
+        exp = (raw.to(tl.int32, bitcast=True) + 0x007FFFFF) >> 23
+        sc = start // 32 + tl.arange(0, BLOCK // 32)
+        tl.store(S + (row * (WIDTH // 32) + sc), exp, sc < WIDTH // 32)
+        # With the floor 1.e-30 and clamp 10 the scale and inverse are
+        # both normal powers of two. This is exactly 1 / decode_e8m0(exp).
+        mul = ((254 - exp) << 23).to(tl.float32, bitcast=True)
+        value = tl.reshape(groups * mul[:, None], (BLOCK,))
+        packed = value.to(tl.float8e4nv)
+        tl.store(Y + (row * WIDTH + cols), packed.to(tl.uint8, bitcast=True), valid)
+
+    @triton.jit
+    def _w2_live_indexed(
+        X, Y, S, Sorted, Padded, rows, WIDTH: tl.constexpr, BLOCK: tl.constexpr
+    ):
+        # num_tokens_post_pad bounds reads of sorted_ids. A padded tile may
+        # contain sentinel ids and valid ids in any order. A valid route is
+        # present exactly once and its input/output row is the same.
+        work = tl.program_id(0)
+        tiles: tl.constexpr = (WIDTH + BLOCK - 1) // BLOCK
+        bound = tl.load(Padded) * tiles
+        while work < bound:
+            row = tl.load(Sorted + work // tiles)
+            if (row >= 0) & (row < rows):
+                _w2_values(X, Y, S, row, work % tiles * BLOCK, WIDTH, BLOCK)
+            work += tl.num_programs(0)
+
+
+if current_platform.is_cuda():
+
+    @triton.jit(do_not_specialize=["offset"])
+    def _gas_rank_ids(
+        Source,
+        Ps,
+        Global,
+        Sorted,
+        Experts,
+        Padded,
+        elements,
+        offset,
+        MOE: tl.constexpr,
+        B: tl.constexpr,
+        ORD: tl.constexpr,
+        RAW: tl.constexpr,
+    ):
+        # Magic sends global int32, the compatibility path reads local int64.
+        # Keep the input immutable through the prefix calculation.
+        base = offset if RAW else 0
+        expert = tl.program_id(0)
+        live = tl.minimum(tl.load(Ps + 31).to(tl.int32) * 6, elements)
+        if expert >= 13:
+            idx = (expert - 13) * B + tl.arange(0, B)
+            v = tl.load(Source + idx, idx < live, other=-1).to(tl.int32) - base
+            tl.store(
+                Global + idx,
+                tl.where((v >= 0) & (v < 13), v + offset, -1),
+                idx < elements,
+            )
+            return
+        r = tl.arange(0, B)
+        first = tl.load(Source + r, r < live, other=-1).to(tl.int32) - base
+        valid = (first >= 0) & (first < 13)
+        hist = tl.histogram(tl.where(valid, first, 15), 16)
+        for lo in range(B, live, B):
+            v = tl.load(Source + lo + r, lo + r < live, other=-1).to(tl.int32) - base
+            hist += tl.histogram(tl.where((v >= 0) & (v < 13), v, 15), 16)
+        j = tl.arange(0, 16)
+        lengths = tl.where(j < 13, (hist + MOE - 1) // MOE, 0)
+        start = tl.sum(tl.where(j < expert, lengths, 0), 0)
+        total = tl.sum(tl.where(j == expert, lengths, 0), 0)
+        if expert == 0:
+            tl.store(Padded, tl.sum(lengths, 0) * MOE)
+        if total > 0:
+            # The independent rank slot determines the order of each padded group.
+            e = tl.arange(0, ORD)
+            for b in range(0, total, ORD):
+                tl.store(Experts + start + b + e, expert, b + e < total)
+            mask = first == expert
+            prefix = tl.cumsum(mask.to(tl.int32), 0)
+            tl.store(Sorted + start * MOE + prefix - 1, r, mask)
+            head = tl.sum(mask.to(tl.int32), 0)
+            for lo in range(B, live, B):
+                v = (
+                    tl.load(Source + lo + r, lo + r < live, other=-1).to(tl.int32)
+                    - base
+                )
+                hit = v == expert
+                seq = tl.cumsum(hit.to(tl.int32), 0)
+                tl.store(Sorted + start * MOE + head + seq - 1, lo + r, hit)
+                head += tl.sum(hit.to(tl.int32), 0)
+            # All genuine ids for this expert are written before its padding.
+            gap = tl.arange(0, MOE)
+            tl.store(
+                Sorted + start * MOE + head + gap, elements, head + gap < total * MOE
+            )
+
+    def _gas_compact(source, ps, offset, block, b=1024, warps=4, global_source=False):
+        if global_source:
+            ids = source
+            glob = torch.empty_like(source, dtype=torch.int64)
+        else:
+            ids = source.clone()
+            glob = source
+        elements = ids.numel()
+        limit = elements + 13 * (block - 1)
+        out = ids.new_empty((limit,), dtype=torch.int32)
+        which = ids.new_empty((triton.cdiv(limit, block),), dtype=torch.int32)
+        padded = ids.new_empty((1,), dtype=torch.int32)
+        _gas_rank_ids[(13 + triton.cdiv(elements, b),)](
+            ids,
+            ps,
+            glob,
+            out,
+            which,
+            padded,
+            elements,
+            offset,
+            MOE=block,
+            B=b,
+            ORD=64,
+            RAW=global_source,
+            num_warps=warps,
+            num_stages=1,
+        )
+        return glob, out, which, padded
+
+
+_indexed_tile_logged = False
+_mx4_roles = {"w13": 0, "w2": 0}
+
+_INDEXED_MXFP4_SPEC = {
+    "a_dtype": "float8e4m3",
+    "as_dtype": "float8e8m0",
+    "b_dtype": "float4e2m1",
+    "bs_dtype": "float8e8m0",
+    "c_dtype": "bfloat16",
+    "has_bias": False,
+    "has_zero_point": False,
+    "input_quant_mode": "dynamic_group",
+    "input_scale_group_size": 32,
+    "is_fp_zero_point": False,
+    "pad_shape_k": 0,
+    "pad_shape_n": 0,
+    "sm_version": 120,
+    "use_fused_e8m0_scale": False,
+    "use_int_weight_scale": False,
+    "use_packed_k_layout": False,
+    "weight_scale_2_type": "none",
+    "weight_scale_group_size": 32,
+    "weight_scale_group_size_n": 0,
+    "weight_scale_type": "group",
+}
+_INDEXED_MXFP4_TILE = {
+    "block_shape": [16, 256, 128],
+    "mma_type": "mxmma",
+    "num_ctas_per_sm": 1,
+    "num_sms": 110,
+    "num_stages": 3,
+    "output_chunk_rows": 0,
+    "use_f16_accum": False,
+    "use_pdl": True,
+    "use_stream_k": True,
+    "use_tma": False,
+    "use_tma_a": False,
+    "use_tma_as": False,
+    "use_tma_as2": False,
+    "use_tma_c": False,
+    "use_warp_spec": False,
+    "warp_shape": [16, 32, 128],
+}
+
+
+def _indexed_pair_config(layer, role, flags, initial, mode):
+    # Restrict edits to the audited 13-expert mixed MXFP8/MXFP4 projections.
+    # Native FP4 only: route with 32-row blocks and one K reduction order.
+    if (
+        flags
+        != dict(use_batch_invariant=False, use_f16_accum=False, gemm_type="indexed")
+        or layer.num_experts != 13
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability(120)
+        or torch.cuda.get_device_properties(0).multi_processor_count != 110
+    ):
+        return initial
+    n, k = (4608, 5120) if role == "w13" else (5120, 2304)
+    if json.loads(layer.to_str()) == dict(
+        _INDEXED_MXFP4_SPEC,
+        num_experts=13,
+        shape_n=n,
+        shape_k=k,
+        a_dtype="float4e2m1",
+    ):
+        result = []
+        hit = False
+        for lo, hi, tile in initial:
+            for end in [*(x for x in (95, 288) if lo < x < hi), hi]:
+                chosen = tile
+                if 95 <= lo < end <= 288:
+                    chosen = dict(
+                        _INDEXED_MXFP4_TILE,
+                        block_shape=[32, 128, 128],
+                        warp_shape=[32, 32, 128],
+                        num_ctas_per_sm=2,
+                        num_stages=4,
+                        use_stream_k=False,
+                        evict_weights_first=True,
+                    )
+                    hit = True
+                result.append((lo, end, chosen))
+                lo = end
+        return result if hit else initial
+    if json.loads(layer.to_str()) != dict(
+        _INDEXED_MXFP4_SPEC, num_experts=13, shape_n=n, shape_k=k
+    ):
+        return initial
+    result = []
+    hit = False
+    for lo, hi, tile in initial:
+        baseline = json.loads(json.dumps(tile))
+        evict = baseline.pop("evict_weights_first", None)
+        if baseline != _INDEXED_MXFP4_TILE or evict is None or hi <= 95 or lo >= 288:
+            result.append((lo, hi, tile))
+            continue
+        for end in [*(s for s in (95, 288) if lo < s < hi), hi]:
+            chosen = tile
+            if 95 <= lo < end <= 288:
+                if mode == "both" or (mode == "first" and role == "w13"):
+                    chosen = dict(tile, block_shape=[16, 128, 128], num_ctas_per_sm=2)
+                elif mode == "stages" and role == "w13":
+                    chosen = dict(tile, num_stages=4)
+            result.append((lo, end, chosen))
+            hit |= chosen is not tile
+            lo = end
+    return result if hit else initial
+
+
+_magic_sorted_logged = False
+_magic_sum_logged = False

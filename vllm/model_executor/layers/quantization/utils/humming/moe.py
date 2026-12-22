@@ -498,6 +498,43 @@ def _process_single_sublayer(
         param_dtype=param_dtype,
         allow_fallback=allow_input_schema_fallback,
     )
+    # Choose the input format before packing weights. Humming uses
+    # different SM120 MMA layouts for the two MXFP4-weight configurations.
+    from vllm.platforms import current_platform
+
+    if (
+        envs.VLLM_TK300_FP4_DECODE
+        and sublayer_name in ("w13", "w2")
+        and num_experts == 13
+        and layer.moe_config.num_experts == 416
+        and (shape_n, shape_k)
+        == {"w13": (4608, 5120), "w2": (5120, 2304)}[sublayer_name]
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+        and torch.cuda.get_device_properties(0).multi_processor_count == 110
+        and param_dtype == torch.bfloat16
+        and not has_bias
+        and not envs.VLLM_BATCH_INVARIANT
+        and current_weight_schema.b_dtype.dtype_str == "float4e2m1"
+        and current_weight_schema.weight_scale_group_size == 32
+        and current_weight_schema.bs_dtype.dtype_str == "float8e8m0"
+        and current_weight_schema.hadamard_block_size in (0, 1, None)
+        and current_input_schema.a_dtype is not None
+        and current_input_schema.a_dtype.dtype_str == "float8e4m3"
+        and current_input_schema.input_scale_group_size == 32
+        and current_input_schema.input_scale_dtype.dtype_str == "float8e8m0"
+        and current_input_schema.input_quant_mode.value == "dynamic_group"
+    ):
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kMxfp4Dynamic,
+        )
+
+        current_input_schema = humming_schema.check_and_fallback_input_schema(
+            weight_schema=current_weight_schema,
+            input_schema=humming_schema.quant_key_to_input_schema(kMxfp4Dynamic),
+            param_dtype=param_dtype,
+            allow_fallback=False,
+        )
     config = _prepare_and_transform_sublayer(
         layer=layer,
         sublayer_name=sublayer_name,

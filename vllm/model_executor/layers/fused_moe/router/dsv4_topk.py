@@ -48,6 +48,15 @@ if current_platform.is_cuda():
         input_ids_ptr,
         bias_vl_ptr,
         image_sentinel_lo,
+        mapping_ptr,
+        loads_ptr,
+        record_ptr,
+        real_rows_ptr,
+        replicas_ptr,
+        affinity_ptr,
+        SOURCE: tl.constexpr,
+        PHYSICAL: tl.constexpr,
+        MAP_STRIDE: tl.constexpr,
         NUM_EXPERTS: tl.constexpr,
         BLOCK_N: tl.constexpr,
         HAS_PADDING: tl.constexpr,
@@ -113,6 +122,46 @@ if current_platform.is_cuda():
             selected_weights = tl.where(is_padding, 0.0, selected_weights)
             selected_ids = tl.where(is_padding, -1, selected_ids)
 
+        if MAP_STRIDE > 0:
+            # The top-k and its normalization are complete. Resolve only
+            # the physical slot of each selected logical expert. Capture
+            # the mapping addresses so EPLB can relocate weights at drain.
+            valid = output_mask & (selected_ids >= 0) & (selected_ids < NUM_EXPERTS)
+            safe = tl.where(valid, selected_ids, 0)
+            map_idx = safe * MAP_STRIDE
+            if PHYSICAL > NUM_EXPERTS:
+                count = tl.load(replicas_ptr + safe, mask=valid, other=1)
+                row_hash = (row.to(tl.int64) * 2654435769) & 0xFFFFFFFF
+                if SOURCE >= 0:
+                    # Copy ordering is physical-rank order. Restrict traffic
+                    # to the subdomain containing this source when possible.
+                    replica_idx = (count * SOURCE) // 32
+                else:
+                    replica_idx = row_hash % tl.maximum(count, 1)
+                map_idx = map_idx + replica_idx.to(tl.int32)
+            physical = tl.load(mapping_ptr + map_idx, mask=valid, other=-1).to(tl.int32)
+            record = tl.load(record_ptr) != 0
+            if real_rows_ptr is not None:
+                record = record & (row < tl.load(real_rows_ptr))
+            take = valid & record & (physical >= 0) & (physical < PHYSICAL)
+            tl.atomic_add(loads_ptr + tl.maximum(physical, 0), 1, mask=take)
+            if affinity_ptr is not None:
+                affinity_stride: tl.constexpr = NUM_EXPERTS
+                if record:
+                    # Only the on-device aggregate over the calibration
+                    # window is needed, no token or request information.
+                    # One upper triangle in the original *top-k order*.
+                    for j in tl.static_range(0, 5):
+                        src = tl.sum(tl.where(topk_offsets == j, safe, 0), 0)
+                        pair = take & (topk_offsets > j)
+                        tl.atomic_add(
+                            affinity_ptr + src * affinity_stride + safe,
+                            1,
+                            mask=pair,
+                            sem="relaxed",
+                        )
+            selected_ids = physical
+
         if launch_pdl:
             tl.extra.cuda.gdc_launch_dependents()
 
@@ -129,6 +178,13 @@ def dsv4_topk(
     input_ids: torch.Tensor | None = None,
     bias_vl: torch.Tensor | None = None,
     image_sentinel_lo: int = 0,
+    mapping: torch.Tensor | None = None,
+    loads: torch.Tensor | None = None,
+    record: torch.Tensor | None = None,
+    real_rows: torch.Tensor | None = None,
+    replicas: torch.Tensor | None = None,
+    source_rank: int = -1,
+    affinity: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_tokens, num_experts = gating_output.shape
     if is_padding is not None:
@@ -159,6 +215,15 @@ def dsv4_topk(
             input_ids,
             bias_vl,
             image_sentinel_lo,
+            mapping,
+            loads,
+            record,
+            real_rows,
+            replicas,
+            affinity,
+            SOURCE=source_rank,
+            PHYSICAL=loads.numel() if loads is not None else 0,
+            MAP_STRIDE=mapping.stride(0) if mapping is not None else 0,
             NUM_EXPERTS=num_experts,
             BLOCK_N=triton.next_power_of_2(num_experts),
             HAS_PADDING=is_padding is not None,

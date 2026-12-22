@@ -1,0 +1,488 @@
+diff --git a/humming/kernel/humming.py b/humming/kernel/humming.py
+--- a/humming/kernel/humming.py
++++ b/humming/kernel/humming.py
+@@ -767,6 +767,21 @@
+                                 selected_config["use_stream_k"] = False
+                             selected_ranges.append((begin, end, selected_config))
+                     tuning_obj = selected_ranges
++                original_tuning = tuning_obj
++                tuning_obj = _small_gemm_tuning(
++                    layer_config_obj, compute_obj, tuning_obj, device_index
++                )
++                if (interleaved_output and original_tuning is not tuning_obj
++                        and (layer_config_obj.shape_n, layer_config_obj.shape_k,
++                             layer_config_obj.num_experts) == (1024, 4096, 2)):
++                    global _woa_tiles_reported
++                    if not _woa_tiles_reported:
++                        import logging
++                        logging.getLogger("vllm").info("Humming WO-A interleaved tiles active")
++                        _woa_tiles_reported = True
++                tuning_obj = _local_projection_policy(
++                    layer_config_obj, compute_obj, tuning_obj, device_index
++                )
+         return layer_obj, compute_obj, tuning_obj
+
+     @classmethod
+@@ -818,3 +833,462 @@
+         res = torch.tensor(res, dtype=torch.int64, device="cpu")
+         cls._str2kernel_cache[cache_key] = res
+         return res
++
++
++_woa_tiles_reported = False
++
++_MEASURED_SMALL_GEMMS = {(1024, 4096, 2): ({'a_dtype': 'bfloat16',
++                    'as_dtype': None,
++                    'b_dtype': 'float8e4m3',
++                    'bs_dtype': 'float8e8m0',
++                    'c_dtype': 'bfloat16',
++                    'has_bias': False,
++                    'has_zero_point': False,
++                    'input_quant_mode': 'none',
++                    'input_scale_group_size': 0,
++                    'is_fp_zero_point': False,
++                    'num_experts': 2,
++                    'pad_shape_k': 0,
++                    'pad_shape_n': 0,
++                    'shape_k': 4096,
++                    'shape_n': 1024,
++                    'sm_version': 120,
++                    'use_fused_e8m0_scale': False,
++                    'use_int_weight_scale': False,
++                    'use_packed_k_layout': False,
++                    'weight_scale_2_type': 'none',
++                    'weight_scale_group_size': 32,
++                    'weight_scale_group_size_n': 0,
++                    'weight_scale_type': 'group'},
++                   {'gemm_type': 'grouped_contiguous'},
++                   [(135,
++                     192,
++                     {'block_shape': [32, 64, 128],
++                      'evict_weights_first': False,
++                      'mma_type': 'mma',
++                      'num_ctas_per_sm': 1,
++                      'num_sms': 110,
++                      'num_stages': 4,
++                      'output_chunk_rows': 0,
++                      'use_f16_accum': False,
++                      'use_pdl': False,
++                      'use_stream_k': False,
++                      'use_tma': True,
++                      'use_warp_spec': True,
++                      'warp_shape': [32, 32, 32]}),
++                    (192,
++                     224,
++                     {'block_shape': [112, 64, 128],
++                      'evict_weights_first': False,
++                      'mma_type': 'mma',
++                      'num_ctas_per_sm': 1,
++                      'num_sms': 110,
++                      'num_stages': 2,
++                      'output_chunk_rows': 0,
++                      'use_f16_accum': False,
++                      'use_pdl': False,
++                      'use_stream_k': True,
++                      'use_tma': True,
++                      'use_warp_spec': True,
++                      'warp_shape': [112, 32, 64]})]),
++ (1792, 5120, 0): ({'a_dtype': 'float8e4m3',
++                    'as_dtype': 'float8e8m0',
++                    'b_dtype': 'float8e4m3',
++                    'bs_dtype': 'float8e8m0',
++                    'c_dtype': 'bfloat16',
++                    'has_bias': False,
++                    'has_zero_point': False,
++                    'input_quant_mode': 'dynamic_group',
++                    'input_scale_group_size': 32,
++                    'is_fp_zero_point': False,
++                    'num_experts': 0,
++                    'pad_shape_k': 0,
++                    'pad_shape_n': 0,
++                    'shape_k': 5120,
++                    'shape_n': 1792,
++                    'sm_version': 120,
++                    'use_fused_e8m0_scale': False,
++                    'use_int_weight_scale': False,
++                    'use_packed_k_layout': False,
++                    'weight_scale_2_type': 'none',
++                    'weight_scale_group_size': 32,
++                    'weight_scale_group_size_n': 0,
++                    'weight_scale_type': 'group'},
++                   {'gemm_type': 'dense', 'use_batch_invariant': False, 'use_f16_accum': False},
++                   [(67,
++                     96,
++                     {'block_shape': [96, 64, 128],
++                      'consumer_stage_unroll': 2,
++                      'evict_weights_first': True,
++                      'mma_type': 'mxmma',
++                      'num_ctas_per_sm': 1,
++                      'num_stages': 4,
++                      'output_chunk_rows': 0,
++                      'producer_stage_unroll': 2,
++                      'raster_group_m': 1,
++                      'smem_reuse_mode': 'last_stage',
++                      'use_f16_accum': False,
++                      'use_pdl': True,
++                      'use_stream_k': True,
++                      'use_tma': False,
++                      'use_warp_spec': False,
++                      'warp_shape': [48, 32, 128]})]),
++ (4608, 5120, 0): ({'a_dtype': 'float8e4m3',
++                    'as_dtype': 'float8e8m0',
++                    'b_dtype': 'float8e4m3',
++                    'bs_dtype': 'float8e8m0',
++                    'c_dtype': 'bfloat16',
++                    'has_bias': False,
++                    'has_zero_point': False,
++                    'input_quant_mode': 'dynamic_group',
++                    'input_scale_group_size': 32,
++                    'is_fp_zero_point': False,
++                    'num_experts': 0,
++                    'pad_shape_k': 0,
++                    'pad_shape_n': 0,
++                    'shape_k': 5120,
++                    'shape_n': 4608,
++                    'sm_version': 120,
++                    'use_fused_e8m0_scale': False,
++                    'use_int_weight_scale': False,
++                    'use_packed_k_layout': False,
++                    'weight_scale_2_type': 'none',
++                    'weight_scale_group_size': 32,
++                    'weight_scale_group_size_n': 0,
++                    'weight_scale_type': 'group'},
++                   {'gemm_type': 'dense', 'use_batch_invariant': False, 'use_f16_accum': False},
++                   [(19,
++                     28,
++                     {'block_shape': [32, 64, 256],
++                      'evict_weights_first': True,
++                      'mma_type': 'mxmma',
++                      'num_ctas_per_sm': 1,
++                      'num_stages': 3,
++                      'output_chunk_rows': 0,
++                      'raster_group_m': 1,
++                      'smem_reuse_mode': 'last_stage',
++                      'use_f16_accum': False,
++                      'use_pdl': True,
++                      'use_stream_k': False,
++                      'use_tma': False,
++                      'use_warp_spec': False,
++                      'warp_shape': [16, 32, 256]})]),
++ (5120, 2048, 0): ({'a_dtype': 'float8e4m3',
++                    'as_dtype': 'float8e8m0',
++                    'b_dtype': 'float8e4m3',
++                    'bs_dtype': 'float8e8m0',
++                    'c_dtype': 'bfloat16',
++                    'has_bias': False,
++                    'has_zero_point': False,
++                    'input_quant_mode': 'dynamic_group',
++                    'input_scale_group_size': 32,
++                    'is_fp_zero_point': False,
++                    'num_experts': 0,
++                    'pad_shape_k': 0,
++                    'pad_shape_n': 0,
++                    'shape_k': 2048,
++                    'shape_n': 5120,
++                    'sm_version': 120,
++                    'use_fused_e8m0_scale': False,
++                    'use_int_weight_scale': False,
++                    'use_packed_k_layout': False,
++                    'weight_scale_2_type': 'none',
++                    'weight_scale_group_size': 32,
++                    'weight_scale_group_size_n': 0,
++                    'weight_scale_type': 'group'},
++                   {'gemm_type': 'dense', 'use_batch_invariant': False, 'use_f16_accum': False},
++                   [(67,
++                     96,
++                     {'block_shape': [96, 64, 128],
++                      'consumer_stage_unroll': 2,
++                      'evict_weights_first': True,
++                      'mma_type': 'mxmma',
++                      'num_ctas_per_sm': 1,
++                      'num_stages': 3,
++                      'output_chunk_rows': 0,
++                      'producer_stage_unroll': 2,
++                      'raster_group_m': 1,
++                      'smem_reuse_mode': 'last_stage',
++                      'use_f16_accum': False,
++                      'use_pdl': True,
++                      'use_stream_k': False,
++                      'use_tma': False,
++                      'use_warp_spec': False,
++                      'warp_shape': [48, 32, 128]}),
++                    (96,
++                     128,
++                     {'block_shape': [64, 128, 128],
++                      'consumer_stage_unroll': 2,
++                      'evict_weights_first': True,
++                      'mma_type': 'mxmma',
++                      'num_ctas_per_sm': 1,
++                      'num_stages': 3,
++                      'output_chunk_rows': 0,
++                      'producer_stage_unroll': 2,
++                      'raster_group_m': 1,
++                      'smem_reuse_mode': 'last_stage',
++                      'use_f16_accum': False,
++                      'use_pdl': False,
++                      'use_stream_k': False,
++                      'use_tma': False,
++                      'use_warp_spec': False,
++                      'warp_shape': [64, 32, 128]}),
++                    (128,
++                     160,
++                     {'block_shape': [80, 128, 128],
++                      'consumer_stage_unroll': 2,
++                      'evict_weights_first': True,
++                      'mma_type': 'mxmma',
++                      'num_ctas_per_sm': 1,
++                      'num_stages': 2,
++                      'output_chunk_rows': 0,
++                      'producer_stage_unroll': 2,
++                      'raster_group_m': 1,
++                      'smem_reuse_mode': 'last_stage',
++                      'use_f16_accum': False,
++                      'use_pdl': False,
++                      'use_stream_k': False,
++                      'use_tma': False,
++                      'use_warp_spec': False,
++                      'warp_shape': [80, 32, 128]})])}
++
++
++# SM120 query projection. For this small MXFP8 reduction the
++# full K tile sequence fits in a single CTA per output tile.
++# This avoids split-output rounding and the large local stack at M=192.
++_MEASURED_SMALL_GEMMS[(8192, 1280, 0)] = ({'a_dtype': 'float8e4m3',
++  'as_dtype': 'float8e8m0',
++  'b_dtype': 'float8e4m3',
++  'bs_dtype': 'float8e8m0',
++  'c_dtype': 'bfloat16',
++  'has_bias': False,
++  'has_zero_point': False,
++  'input_quant_mode': 'dynamic_group',
++  'input_scale_group_size': 32,
++  'is_fp_zero_point': False,
++  'num_experts': 0,
++  'pad_shape_k': 0,
++  'pad_shape_n': 0,
++  'shape_k': 1280,
++  'shape_n': 8192,
++  'sm_version': 120,
++  'use_fused_e8m0_scale': False,
++  'use_int_weight_scale': False,
++  'use_packed_k_layout': False,
++  'weight_scale_2_type': 'none',
++  'weight_scale_group_size': 32,
++  'weight_scale_group_size_n': 0,
++  'weight_scale_type': 'group'},
++ {'gemm_type': 'dense', 'use_batch_invariant': False, 'use_f16_accum': False},
++ [(96, 128,
++   {'block_shape': [128, 128, 64],
++    'warp_shape': [64, 32, 64],
++    'use_stream_k': False,
++    'use_f16_accum': False,
++    'num_stages': 4,
++    'num_ctas_per_sm': 1,
++    'output_chunk_rows': 0,
++    'use_pdl': True,
++    'use_tma': True,
++    'use_warp_spec': True,
++    'smem_reuse_mode': 'last_stage',
++    'evict_weights_first': True,
++    'mma_type': 'mxmma',
++    'raster_group_m': 1}),
++  (128, 160,
++   {'block_shape': [160, 128, 64],
++    'warp_shape': [80, 32, 64],
++    'use_stream_k': False,
++    'use_f16_accum': False,
++    'num_stages': 4,
++    'num_ctas_per_sm': 1,
++    'output_chunk_rows': 0,
++    'use_pdl': True,
++    'use_tma': True,
++    'use_warp_spec': True,
++    'smem_reuse_mode': 'last_stage',
++    'evict_weights_first': True,
++    'mma_type': 'mxmma',
++    'raster_group_m': 1}),
++  (160, 192,
++   {'block_shape': [192, 128, 64],
++    'warp_shape': [96, 32, 64],
++    'use_stream_k': False,
++    'use_f16_accum': False,
++    'num_stages': 3,
++    'num_ctas_per_sm': 1,
++    'output_chunk_rows': 0,
++    'use_pdl': True,
++    'use_tma': True,
++    'use_warp_spec': True,
++    'smem_reuse_mode': 'last_stage',
++    'evict_weights_first': True,
++    'mma_type': 'mxmma',
++    'raster_group_m': 1})])
++
++
++# Only for the two-group interleaved output below. These tiles do not
++# split the reduction. Interleaving requires legacy C stores.
++_BMM_INTERLEAVED = [(135,
++  158,
++  {'block_shape': [32, 64, 128],
++   'evict_weights_first': False,
++   'mma_type': 'mma',
++   'num_ctas_per_sm': 1,
++   'num_sms': 110,
++   'num_stages': 4,
++   'output_chunk_rows': 0,
++   'use_f16_accum': False,
++   'use_pdl': False,
++   'use_stream_k': False,
++   'use_tma': True,
++   'use_warp_spec': True,
++   'warp_shape': [32, 32, 32],
++   'use_tma_c': False}),
++ (158,
++  192,
++  {'block_shape': [32, 64, 128],
++   'evict_weights_first': False,
++   'mma_type': 'mma',
++   'num_ctas_per_sm': 1,
++   'num_sms': 110,
++   'num_stages': 5,
++   'output_chunk_rows': 0,
++   'use_f16_accum': False,
++   'use_pdl': False,
++   'use_stream_k': False,
++   'use_tma': True,
++   'use_warp_spec': True,
++   'warp_shape': [32, 32, 64],
++   'use_tma_c': False}),
++ (192,
++  288,
++  {'block_shape': [48, 64, 128],
++   'evict_weights_first': False,
++   'mma_type': 'mma',
++   'num_ctas_per_sm': 1,
++   'num_sms': 110,
++   'num_stages': 4,
++   'output_chunk_rows': 0,
++   'use_f16_accum': False,
++   'use_pdl': False,
++   'use_stream_k': False,
++   'use_tma': True,
++   'use_warp_spec': True,
++   'warp_shape': [48, 32, 64],
++   'use_tma_c': False}),
++ (288,
++  320,
++  {'block_shape': [32, 64, 128],
++   'evict_weights_first': False,
++   'mma_type': 'mma',
++   'num_ctas_per_sm': 1,
++   'num_sms': 110,
++   'num_stages': 5,
++   'output_chunk_rows': 0,
++   'use_f16_accum': False,
++   'use_pdl': False,
++   'use_stream_k': False,
++   'use_tma': True,
++   'use_warp_spec': True,
++   'warp_shape': [32, 32, 64],
++   'use_tma_c': False}),
++ (320,
++  384,
++  {'block_shape': [64, 64, 64],
++   'evict_weights_first': False,
++   'mma_type': 'mma',
++   'num_ctas_per_sm': 1,
++   'num_sms': 110,
++   'num_stages': 4,
++   'output_chunk_rows': 0,
++   'use_f16_accum': False,
++   'use_pdl': False,
++   'use_stream_k': False,
++   'use_tma': True,
++   'use_warp_spec': True,
++   'warp_shape': [64, 32, 32],
++   'use_tma_c': False})]
++
++
++def _small_gemm_tuning(layer, compute, default, device):
++    key = (layer.shape_n, layer.shape_k, layer.num_experts)
++    if key not in _MEASURED_SMALL_GEMMS:
++        return default
++    expected, flags, measured = _MEASURED_SMALL_GEMMS[key]
++    if (key == (1024, 4096, 2)
++            and compute == {**flags, "use_grouped_interleaved_output": True}):
++        flags = {**flags, "use_grouped_interleaved_output": True}
++        measured = _BMM_INTERLEAVED
++    if (torch.cuda.get_device_properties(device).multi_processor_count != 110
++            or json.loads(layer.to_str()) != expected
++            or compute != flags):
++        return default
++    ranges = [(0, 1 << 30, default)] if isinstance(default, dict) else default
++    # Humming uses lower < M <= upper, where M counts both groups in BMM.
++    output = []
++    for lower, upper, config in ranges:
++        upper = upper if upper > 0 else 1 << 30
++        start = lower
++        for left, right, candidate in measured:
++            if start >= right or upper <= left:
++                continue
++            if start < left:
++                output.append((start, left, config))
++                start = left
++            end = min(right, upper)
++            output.append((start, end, candidate.copy()))
++            start = end
++        if start < upper:
++            output.append((start, upper, config))
++    return output
++
++
++_LOCAL_QA_KV = [{'a_dtype': 'float8e4m3',
++  'as_dtype': 'float8e8m0',
++  'b_dtype': 'float8e4m3',
++  'bs_dtype': 'float8e8m0',
++  'c_dtype': 'bfloat16',
++  'has_bias': False,
++  'has_zero_point': False,
++  'input_quant_mode': 'dynamic_group',
++  'input_scale_group_size': 32,
++  'is_fp_zero_point': False,
++  'num_experts': 0,
++  'pad_shape_k': 0,
++  'pad_shape_n': 0,
++  'shape_k': 5120,
++  'shape_n': 1792,
++  'sm_version': 120,
++  'use_fused_e8m0_scale': False,
++  'use_int_weight_scale': False,
++  'use_packed_k_layout': False,
++  'weight_scale_2_type': 'none',
++  'weight_scale_group_size': 32,
++  'weight_scale_group_size_n': 0,
++  'weight_scale_type': 'group'},
++ {'gemm_type': 'dense', 'use_batch_invariant': False, 'use_f16_accum': False}]
++
++
++def _local_projection_policy(layer, flags, default, device):
++    # The gathered projection uses the unfractionated K reduction at
++    # 36..48 and 100..128 rows. Keep that reduction for the TP4 shard.
++    # Explicit external tuning passes through the caller unchanged.
++    if (layer.shape_n, layer.shape_k, layer.num_experts) != (1792, 5120, 0):
++        return default
++    spec, expected = _LOCAL_QA_KV
++    if (torch.cuda.get_device_properties(device).multi_processor_count != 110
++            or flags != expected or json.loads(layer.to_str()) != spec):
++        return default
++    output = []
++    ranges = [(0, 1 << 30, default)] if isinstance(default, dict) else default
++    for lower, upper, config in ranges:
++        upper = upper if upper > 0 else 1 << 30
++        cut = [k for k in (8, 12, 24, 32) if lower < k < upper]
++        for end in [*cut, upper]:
++            adjusted = config
++            if (8 <= lower < end <= 12 or 24 <= lower < end <= 32):
++                adjusted = dict(config, use_stream_k=False)
++            output.append((lower, end, adjusted))
++            lower = end
++    return output

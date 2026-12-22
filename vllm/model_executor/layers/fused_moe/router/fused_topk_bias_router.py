@@ -423,6 +423,93 @@ class FusedTopKBiasRouter(BaseRouter):
             has_e_score_bias=True,
         )
 
+    def _select_experts(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        topk_indices_dtype: torch.dtype | None = None,
+        *,
+        input_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        state = self.eplb_state
+        dtype = torch.int32 if topk_indices_dtype is None else topk_indices_dtype
+        if (
+            envs.VLLM_TK300_FP4_DECODE
+            and state is not None
+            and self.capture_fn is None
+            and self.scoring_func == "sqrtsoftplus"
+            and self._hash_indices_table is None
+            and self.num_fused_shared_experts == 0
+            and (
+                self.bias_vl is None
+                or (
+                    input_ids is not None
+                    and input_ids.is_contiguous()
+                    and input_ids.numel() >= router_logits.shape[0]
+                    and self.bias_vl.dtype == torch.float32
+                    and self.bias_vl.is_contiguous()
+                    and self.bias_vl.shape == (384,)
+                )
+            )
+            and hidden_states.size(0) == router_logits.size(0)
+            and router_logits.shape[-1] == 384
+            and can_use_dsv4_topk(
+                router_logits,
+                self.e_score_correction_bias,
+                self.top_k,
+                self.renormalize,
+                dtype,
+            )
+        ):
+            self._validate_eplb_state()
+            mapping = state.logical_to_physical_map
+            loads = state.expert_load_view
+            if (
+                mapping is not None
+                and loads is not None
+                and state.logical_replica_count is not None
+                and state.should_record_tensor is not None
+                and state.num_unpadded_tokens_tensors is not None
+                and mapping.ndim == 2
+                and mapping.shape[0] == 384
+                and mapping.shape[1] >= 1
+                and mapping.stride(1) == 1
+                and loads.ndim == 1
+                and loads.is_contiguous()
+                and 384 <= loads.shape[0] <= 512
+                and state.logical_replica_count.shape == (384,)
+                and state.logical_replica_count.is_contiguous()
+            ):
+                from vllm.distributed.parallel_state import get_ep_group
+                from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+
+                ep = get_ep_group()
+                assert self.e_score_correction_bias is not None
+                return dsv4_topk(
+                    router_logits,
+                    self.e_score_correction_bias.data,
+                    dtype,
+                    self.routed_scaling_factor,
+                    is_padding=_get_padding_mask(router_logits.size(0)),
+                    # Preserve the original per-token text/image bias, including
+                    # mixed batches. Only fuse the logical-to-physical lookup.
+                    input_ids=input_ids,
+                    bias_vl=self.bias_vl.data if self.bias_vl is not None else None,
+                    image_sentinel_lo=self.image_sentinel_lo,
+                    mapping=mapping,
+                    loads=loads,
+                    affinity=state.pair_histogram,
+                    replicas=state.logical_replica_count,
+                    source_rank=ep.rank_in_group if ep.world_size == 32 else -1,
+                    record=state.should_record_tensor,
+                    real_rows=state.num_unpadded_tokens_tensors[
+                        dbo_current_ubatch_id()
+                    ],
+                )
+        return super()._select_experts(
+            hidden_states, router_logits, topk_indices_dtype, input_ids=input_ids
+        )
+
     def _compute_routing(
         self,
         hidden_states: torch.Tensor,

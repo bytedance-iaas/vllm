@@ -5,6 +5,7 @@ from collections.abc import Callable
 import deep_ep
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -26,6 +27,7 @@ from vllm.v1.worker.ubatching import (
 )
 
 logger = init_logger(__name__)
+_route32_seen = False
 
 
 def _quantize_before_dispatch(
@@ -68,6 +70,34 @@ def _unpack_mxfp8_scale(
     if is_scale_swizzled:
         scale = swizzle_mxfp8_scale(scale, M=scale.size(0), K=hidden_size)
     return scale
+
+
+def _magic_route_options(instance, n, num_experts):
+    process = instance._tk300_dispatch_process_input
+    if (
+        not envs.VLLM_TK300_FP4_DECODE
+        or process is None
+        or not instance.use_cudagraph
+        or not instance.defer_globalize
+        or instance.sp_size != 4
+        or instance.buffer.world_size != 32
+        or num_experts != 416
+        or instance.buffer.num_topk != 6
+        or instance.rank_expert_offset != instance.buffer.rank * 13
+        or n is None
+        or not 16 <= n <= 48
+        or not torch.cuda.is_current_stream_capturing()
+    ):
+        return {}
+    prepare = getattr(process.__self__, "_prepare_magic_routes", None)
+    return {} if prepare is None else {"align_received_ids": prepare}
+
+
+class _MagicRouteMetadata(mk.ExpertTokensMetadata):
+    """Optional fast path. The IDs are global already, including on fallback."""
+
+    magic_alignment: tuple
+    pcie_handle: object | None
 
 
 class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
@@ -142,6 +172,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # is built once per device instead of once per layer per step.
         self._global_expert_ids_cache: torch.Tensor | None = None
         self._tk300_dispatch_process_input: Callable | None = None
+        self._tk300_mxfp4_dispatch = False
 
     def enable_tk300_dispatch_packing(self, process_input: Callable) -> None:
         """Move indexed Humming's row-local W13 quantization before dispatch."""
@@ -149,7 +180,9 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             DeepEPV2PCIeBuffer,
         )
 
-        owner = process_input.__self__
+        owner = getattr(process_input, "__self__", None)
+        if owner is None:
+            raise ValueError("Expected Humming dispatch packing to be a bound method")
         config = owner.humming_configs["w13"]
         if (
             not self.use_cudagraph
@@ -157,7 +190,13 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             or (config.shape_n, config.shape_k) != (4608, 5120)
             or config.pad_shape_n != 0
             or config.pad_shape_k != 0
-            or config.a_dtype.dtype_str != "float8e4m3"
+            or not (
+                config.a_dtype.dtype_str == "float8e4m3"
+                or (
+                    envs.VLLM_TK300_FP4_DECODE
+                    and config.a_dtype.dtype_str == "float4e2m1"
+                )
+            )
             or config.as_dtype is None
             or config.as_dtype.dtype_str != "float8e8m0"
             or config.input_quant_mode.value != "dynamic_group"
@@ -166,11 +205,17 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             or owner.quant_config.w1_hadamard_block_size not in (None, 0, 1)
         ):
             raise ValueError(
-                "TK300 dispatch packing requires indexed group32 MXFP8; "
+                "TK300 dispatch packing requires indexed group32 MXFP8/MXFP4; "
                 f"graph={self.use_cudagraph}, buffer={type(self.buffer).__name__}, "
                 f"W13={config}, hadamard={owner.quant_config.w1_hadamard_block_size}"
             )
         self._tk300_dispatch_process_input = process_input
+        self._tk300_mxfp4_dispatch = config.a_dtype.dtype_str == "float4e2m1"
+        if self._tk300_mxfp4_dispatch:
+            logger.info_once(
+                "TK300 W13 MXFP4 dispatch enabled, E2M1[2560 bytes] + UE8M0x4[40]"
+            )
+            return
         logger.info_once(
             "TK300 W13 MXFP8 dispatch enabled: rank=%d topk=%d "
             "E4M3[5120] + UE8M0x4[40], Humming source quantization, "
@@ -203,6 +248,18 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return None
 
     def topk_indices_dtype(self) -> torch.dtype | None:
+        # The PCIe transport consumes signed INT32 global physical IDs.
+        # A validated packed W13 dispatch implies DeepEPV2PCIeBuffer.
+        # Keep the general path and the receive-side types unchanged.
+        if (
+            self._tk300_mxfp4_dispatch
+            and self.num_experts == 416
+            and self.num_topk == 6
+            and self.use_cudagraph
+            and self.sp_size == 4
+            and self.buffer.world_size == 32
+        ):
+            return torch.int32
         return torch.int64
 
     def _do_dispatch(
@@ -216,6 +273,16 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool,
     ) -> Callable:
+        global _route32_seen
+        if (
+            not _route32_seen
+            and self._tk300_mxfp4_dispatch
+            and num_experts == 416
+            and rank_topk_ids.dtype == torch.int32
+            and rank_topk_ids.is_contiguous()
+        ):
+            _route32_seen = True
+            logger.info("Magic32 FP4 direct INT32 route IDs")
         has_scales = token_scales is not None
 
         token_data = tokens
@@ -250,6 +317,21 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             else:
                 n = tokens.shape[0]
             num_max_tokens_per_rank = 1 << max(n - 1, 0).bit_length()
+            # The PCIe runtime allocates its network workspace at startup;
+            # the receive tensors below have a separate, per-graph extent.
+            # Each peer can send at most n rows on the small-shard path.
+            # Keep the original policy for eager and mixed shard shapes.
+            if (
+                envs.VLLM_TK300_FP4_DECODE
+                and dp_meta is not None
+                and self.sp_size == 4
+                and 9 <= n <= 48
+                and tokens.shape[0] == n
+                and self._tk300_dispatch_process_input is not None
+                and self.buffer.world_size == 32
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                num_max_tokens_per_rank = n
 
         (
             recv_x,
@@ -266,6 +348,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             do_expand=do_expand,
             do_cpu_sync=do_cpu_sync,
             async_with_compute_stream=False,
+            **_magic_route_options(self, num_max_tokens_per_rank, num_experts),
         )
 
         a2a_idx = dbo_current_ubatch_id()
@@ -283,6 +366,8 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             a1_scale,
             quant_config,
             defer_input_quant=defer_input_quant,
+            magic_alignment=getattr(handle, "magic_alignment", None),
+            pcie_handle=handle if hasattr(handle, "packed_return") else None,
         )
 
     def _receiver(
@@ -298,12 +383,23 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         a1_scale: torch.Tensor | None,
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool,
+        magic_alignment: tuple | None = None,
+        pcie_handle=None,
     ) -> mk.PrepareResultType:
         if event.event is not None:
             event.current_stream_wait()
 
         if isinstance(recv_x, tuple):
             expert_x, expert_x_scale = recv_x
+            if self._tk300_mxfp4_dispatch:
+                # The Magic byte carrier is never used in arithmetic.
+                if (
+                    expert_x.dtype != torch.float8_e4m3fn
+                    or expert_x.size(1) != 2560
+                    or expert_x_scale.size(1) != 40
+                ):
+                    raise ValueError("Invalid packed MXFP4 receive layout")
+                expert_x = expert_x.view(torch.uint8)
         else:
             expert_x, expert_x_scale = recv_x, None
 
@@ -321,7 +417,16 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             expert_tokens_meta = None
 
         globalize_deferred = False
-        if recv_topk_idx is None:
+        if magic_alignment is not None:
+            assert self.defer_globalize and self.use_cudagraph
+            assert recv_topk_idx is not None and expert_tokens_meta is None
+            expert_tokens_meta = _MagicRouteMetadata(
+                expert_num_tokens=None,
+                expert_num_tokens_cpu=None,
+            )
+            expert_tokens_meta.magic_alignment = magic_alignment
+            expert_tokens_meta.pcie_handle = pcie_handle
+        elif recv_topk_idx is None:
             # do_expand=True (prefill mode): build topk_ids from
             # per-expert token counts.
             assert expert_tokens_meta is not None
@@ -441,8 +546,10 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             # Humming already emits row-major UE8M0x4 int32 packs. Preserve
             # them through the receiver; W13 consumes these without requant.
             if (
-                a1q.dtype != torch.float8_e4m3fn
-                or a1q.shape != a1.shape
+                a1q.dtype
+                != (torch.uint8 if self._tk300_mxfp4_dispatch else torch.float8_e4m3fn)
+                or a1q.shape
+                != (a1.size(0), 2560 if self._tk300_mxfp4_dispatch else 5120)
                 or not a1q.is_contiguous()
                 or a1q_scale is None
                 or a1q_scale.dtype != torch.int32
@@ -452,9 +559,10 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 or a1q_scale.device != a1.device
                 or secondary_scale is not None
             ):
-                raise ValueError(
-                    "Unexpected Humming MXFP8 dispatch payload or scale layout"
-                )
+                raise ValueError("Unexpected Humming dispatch payload or scale layout")
+            if self._tk300_mxfp4_dispatch:
+                # Preserve both E2M1 nibbles. Magic transfers the bytes unchanged.
+                a1q = a1q.view(torch.float8_e4m3fn)
             a1_post_scale = None
         elif _quantize_before_dispatch(quant_config, defer_input_quant):
             # Scales must be row-major [num_tokens, ...] here so each token's
@@ -551,12 +659,26 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # DBO drives its own hook/receiver schedule; keep the combine
         # synchronous there (the receiver then only performs the copy).
         combine_async = do_async and not dbo_enabled()
+        # Only the PCIe implementation opts in. The shared FFN consumes
+        # hidden_states and has no alias with this freshly allocated output.
+        direct = (
+            envs.VLLM_TK300_FP4_DECODE
+            and getattr(self.buffer, "supports_direct_combine", False)
+            and self.use_cudagraph
+            and combine_async
+            and output.is_contiguous()
+            and output.dtype == fused_expert_output.dtype
+            and output.device == fused_expert_output.device
+            and output.shape == (handle.num_source_tokens, self.buffer.hidden)
+            and torch.cuda.is_current_stream_capturing()
+        )
         combined_x, _, event = self.buffer.combine(
             x=fused_expert_output,
             handle=handle,
             topk_weights=None,
             async_with_compute_stream=combine_async,
             allocate_on_comm_stream=combine_async,
+            **({"output_buffer": output} if direct else {}),
         )
 
         if do_async:
@@ -567,7 +689,8 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             def _receiver():
                 if event.event is not None:
                     event.current_stream_wait()
-                output.copy_(combined_x, non_blocking=True)
+                if not direct:
+                    output.copy_(combined_x, non_blocking=True)
 
             return _receiver
         else:

@@ -516,3 +516,46 @@ def test_preserve_intragpu_slots(
         num_ranks,
         slots_per_gpu,
     )
+
+
+def test_tk300_replicas_cover_each_source_domain():
+    """Even a cold layer must route every expert from every EP32 sender."""
+    from vllm.distributed.eplb.policy.tk300 import affinity_exchange, build_partition
+
+    steps = 160
+    history = np.zeros((steps, 2, 384), dtype=np.int32)
+    # One cold layer and one skewed layer with repeated top-6 destinations.
+    history[:, 1, :6] = 32
+    history[::2, 1, 6:12] = 1
+    counts = history.sum(0)
+    tiles = ((history + 15) // 16).sum(0)
+    peak = history.max(0)
+    pairs = np.zeros((2, 384, 384), dtype=np.int32)
+    i, j = np.triu_indices(6, 1)
+    pairs[1, i, j] = 32 * steps
+    pairs[1, i + 6, j + 6] = steps // 2
+    initial = build_partition(counts, tiles, peak, steps, physical=416)
+    placed, _, _ = affinity_exchange(
+        initial,
+        pairs,
+        counts,
+        tiles,
+        peak,
+        steps,
+        history,
+        cost_weight=96,
+        arrival_weight=5,
+        fabric_weight=6,
+        sharing_weight=2,
+        sweeps=4,
+    )
+    layout = torch.from_numpy(placed)
+    slots, copies = compute_logical_maps(layout, 384)
+    assert torch.isin(copies, torch.tensor([1, 2, 4, 8])).all()
+    assert torch.equal(copies.sum(1), torch.tensor([416, 416]))
+    assert (copies[1, :6] > 1).all()
+    for sender in range(32):
+        domain = sender * copies // 32
+        dest = slots.gather(2, domain.unsqueeze(-1)).squeeze(-1)
+        assert torch.equal(layout.gather(1, dest), torch.arange(384).expand(2, -1))
+        assert torch.equal((dest // 13) * copies // 32, domain)
