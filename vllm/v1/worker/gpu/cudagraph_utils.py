@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphWrapper,
     is_breakable_cudagraph_enabled,
@@ -183,6 +184,34 @@ class CudaGraphManager:
         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
+        self.short_graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
+        self.short_graph_logged = False
+        self.cover_graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
+        self.cover_graph_logged = False
+        cfg = getattr(vllm_config.model_config, "hf_text_config", None)
+        parallel = vllm_config.parallel_config
+        start = getattr(cfg, "candidate_source_layer_id", -1)
+        layers = getattr(cfg, "num_hidden_layers", 0)
+        ratios = getattr(cfg, "compress_ratios", ())
+        blocks = getattr(cfg, "candidate_topk_blocks", 0)
+        block_size = getattr(cfg, "candidate_block_size", 0)
+        # This optimization does not prune keys. It can only elide a no-op
+        # publisher + mask when the union is identical to the full valid set.
+        compatible = (
+            envs.VLLM_TK300_FP4_DECODE
+            and parallel.tensor_parallel_size == 4
+            and parallel.decode_context_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and not vllm_config.attention_config.indexer_sparse_logits
+            and layers == 40
+            and start == 20
+            and len(ratios) >= layers
+            and all(r == 1 for r in ratios[start:layers])
+            and blocks == 2048
+            and block_size == 8
+            and getattr(cfg, "index_topk", 0) == 512
+        )
+        self.cover_capacity = blocks * block_size if compatible else 0
         self.humming_mega_moe_session: HummingMegaMoESession | None = None
         self.humming_mega_moe_inventory: tuple = ()
         self.humming_mega_moe_replay_hits = 0
@@ -435,6 +464,8 @@ class CudaGraphManager:
         kept, so `needs_capture()` still reports the work to redo.
         """
         self.graphs.clear()
+        self.short_graphs.clear()
+        self.cover_graphs.clear()
         self._graphs_captured = False
         if self.breakable_cg_runner is not None:
             BreakableCUDAGraphWrapper.clear_all_graphs()
@@ -550,6 +581,65 @@ class CudaGraphManager:
                             self._capture_mem_samples.append(free_before - free_after)
                         self.graphs[desc] = graph
                         compilation_counter.num_cudagraph_captured += 1
+                        if (
+                            envs.VLLM_TK300_FP4_DECODE
+                            and type(self) is ModelCudaGraphManager
+                            and desc.num_ubatches == 1
+                            and desc.num_tokens > 0
+                            and not desc.humming_mega_moe_pure_decode
+                        ):
+                            # The same input buffers, graph pool and model
+                            # outputs are safe since only one graph is replayed.
+                            from vllm.model_executor.layers.indexer_topk import (
+                                short_topk_capture,
+                            )
+
+                            # On this model, both the candidate publisher and
+                            # every later indexer address uncompressed positions.
+                            model_config = self.vllm_config.model_config.hf_text_config
+                            first = getattr(
+                                model_config, "candidate_source_layer_id", -1
+                            )
+                            ratios = getattr(model_config, "compress_ratios", ())
+                            attn_cfg = self.vllm_config.attention_config
+                            use_full_list = (
+                                not attn_cfg.indexer_sparse_logits
+                                and first == 20
+                                and len(ratios) >= 40
+                                and all(r == 1 for r in ratios[first:40])
+                                and getattr(model_config, "num_hidden_layers", 0) == 40
+                            )
+                            variants = []
+                            if 4 <= desc.num_tokens <= 48:
+                                variants.append(
+                                    (2 if use_full_list else 1, self.short_graphs)
+                                )
+                            if self.cover_capacity > 0:
+                                variants.append((3, self.cover_graphs))
+                            for variant, graphs in variants:
+                                token = short_topk_capture.set(variant)
+                                try:
+                                    short_fn = create_forward_fn(desc, warmup=True)
+                                    short_fn(CUDAGraphMode.NONE)
+                                    short_fn = create_forward_fn(desc, warmup=False)
+                                    extra = torch.cuda.CUDAGraph()
+                                    get_offloader().sync_prev_onload()
+                                    with (
+                                        capture_pool(
+                                            self.pool, self.vllm_config
+                                        ) as pool,
+                                        torch.cuda.graph(
+                                            extra,
+                                            pool,
+                                            stream=self._capture_stream(desc),
+                                        ),
+                                    ):
+                                        short_fn(CUDAGraphMode.NONE)
+                                        get_offloader().join_after_forward()
+                                    graphs[desc] = extra
+                                    compilation_counter.num_cudagraph_captured += 1
+                                finally:
+                                    short_topk_capture.reset(token)
 
         self._graphs_captured = True
 
@@ -597,7 +687,7 @@ class CudaGraphManager:
             num_ubatches=num_ubatches,
         )
 
-    def run_fullgraph(self, desc: BatchExecutionDescriptor):
+    def run_fullgraph(self, desc: BatchExecutionDescriptor, short: int = 0):
         """Replay a captured FULL cudagraph."""
         assert desc.cg_mode == CUDAGraphMode.FULL, (
             f"Expected FULL mode, got {desc.cg_mode}"
@@ -610,7 +700,21 @@ class CudaGraphManager:
         # cannot see. Without this, replay could overwrite static buffers
         # while those copies are still in flight.
         get_offloader().sync_prev_onload()
-        self.graphs[desc].replay()
+        if short == 2 and desc in self.cover_graphs:
+            if not self.cover_graph_logged:
+                logger.info(
+                    "Replaying full-coverage candidate graph with %d rows",
+                    desc.num_tokens,
+                )
+                self.cover_graph_logged = True
+            self.cover_graphs[desc].replay()
+        elif short == 1 and desc in self.short_graphs:
+            if not self.short_graph_logged:
+                logger.info("Replaying bounded-context top-k graph on TK300")
+                self.short_graph_logged = True
+            self.short_graphs[desc].replay()
+        else:
+            self.graphs[desc].replay()
         if desc.humming_mega_moe_pure_decode:
             assert self.humming_mega_moe_session is not None
             self.humming_mega_moe_replay_hits += 1
@@ -847,10 +951,10 @@ class ModelCudaGraphManager(CudaGraphManager):
         super().capture(create_forward_fn, progress_bar_desc)
 
     def run_fullgraph(
-        self, desc: BatchExecutionDescriptor
+        self, desc: BatchExecutionDescriptor, short: int = 0
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         """Replay a captured FULL cudagraph and return hidden states."""
-        super().run_fullgraph(desc)
+        super().run_fullgraph(desc, short=short)
         if not self.is_last_pp_rank:
             assert self.intermediate_tensors is not None
             return self.intermediate_tensors[: desc.num_tokens]

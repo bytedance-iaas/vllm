@@ -36,6 +36,7 @@ from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
     get_indexer_topk,
+    short_topk_capture,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
@@ -970,7 +971,25 @@ def sparse_attn_indexer(
             if topk_backend != "deep_select" or dcp_world_size != 1:
                 logits = as_fp32_logits(logits, seq_lens.view(-1))
         num_rows = logits.shape[0]
-        if candidate_blocks is not None:
+
+        # All valid rows fit into the full candidate set. The writer
+        # and readers use the same row layout and positions. Keep the
+        # full per-position logits, top-512 and cache stores intact.
+        complete_list = (
+            envs.VLLM_TK300_FP4_DECODE
+            and short_topk_capture.get() in (2, 3)
+            and publisher_covers_topk
+            and not has_prefill
+            and not use_pcp
+            and dcp_world_size == 1
+            and get_tp_group().world_size == 4
+            and not use_fp4_cache
+            and candidate_blocks is not None
+            and candidate_block_size == 8
+            and candidate_blocks.shape[1] == 2048
+            and topk_tokens == 512
+        )
+        if candidate_blocks is not None and not complete_list:
             # Two-level selection (v4.1) on the decode logits; columns are
             # request-local compressed positions. seq_lens is (B, next_n)
             # for native spec decode (per-row effective lens) and (B, 1)

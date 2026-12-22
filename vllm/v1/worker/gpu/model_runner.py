@@ -293,6 +293,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             device=self.device,
             num_prefill_lookahead=num_prefill_lookahead,
             use_dense_all_token_ids=use_dense_all_token_ids,
+            prefer_device_token_state=(
+                envs.VLLM_TK300_FP4_DECODE
+                and self.speculative_config is not None
+                and self.speculative_config.use_dspark()
+            ),
         )
 
         # Speculative decoding.
@@ -1155,6 +1160,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             ):
                                 self._dummy_run(**batch)
                         self.adaptive_verification.set_initial_cost_curves(timings)
+                        # Profile the same graph families that are replayed for
+                        # real batches. Space probes relative to the publisher
+                        # capacity and cap their sizes at the model's limit.
+                        cap = self.cudagraph_manager.cover_capacity
+                        if cap and self.max_model_len > 1:
+                            av = self.adaptive_verification
+                            av.set_reference_context(cap)
+                            sizes = self.cudagraph_manager.captured_token_counts()
+                            for ctx in av.extra_contexts(self.max_model_len):
+                                with self.step_timing.collect() as extra_timings:
+                                    for batch in av.batches_to_profile(sizes):
+                                        if batch["num_tokens"] > av._cudagraph_limit:
+                                            continue
+                                        batch["context_len"] = ctx
+                                        self._dummy_run(**batch)
+                                av.set_extra_curve(ctx, extra_timings)
                         # Release the profiling runs' activations, or the
                         # allocator cache is counted as graph memory below.
                         torch.accelerator.empty_cache()
@@ -1660,7 +1681,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # produces full-vocab logits for just the locally-owned requests.
             sample_hidden_states = hidden_states[sorted_logits_indices]
             local_logits = self.model.compute_logits_local(sample_hidden_states)
-            logits = all_to_all_logits(local_logits, shard_metadata)
+            logits = (
+                _exchange_tp4_logits(local_logits, shard_metadata)
+                if envs.VLLM_TK300_FP4_DECODE
+                else all_to_all_logits(local_logits, shard_metadata)
+            )
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
@@ -2082,7 +2107,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            # This host upper bound includes all scheduled drafts, even
+            # ones dropped by adaptive verification. Keep 128 positions of
+            # slack. Dummy and long batches retain the full-length graph.
+            bounds = input_batch.seq_lens_cpu_upper_bound
+            short = 0
+            mgr = self.cudagraph_manager
+            if (
+                envs.VLLM_TK300_FP4_DECODE
+                and (not dummy_run or context_len > 0)
+                and bounds is not None
+                and bounds.numel() > 0
+            ):
+                extent = int(bounds.numpy().max())
+                if 0 < extent <= 1920 and batch_desc in mgr.short_graphs:
+                    short = 1
+                elif (
+                    0 < extent <= mgr.cover_capacity and batch_desc in mgr.cover_graphs
+                ):
+                    short = 2
+            model_output = self.cudagraph_manager.run_fullgraph(batch_desc, short=short)
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
@@ -2379,7 +2423,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
-                    self.speculator.draft_token_confidence_probs, input_batch
+                    self.speculator.draft_token_confidence_probs,
+                    input_batch,
+                    num_sampled,
                 )
 
         if self.num_speculative_steps > 0:
@@ -2570,3 +2616,14 @@ def sort_batch_req_ids(
         num,
     )
     return sorted(num_tokens_per_req, key=key)
+
+
+def _exchange_tp4_logits(local_logits, shard_metadata):
+    from vllm.distributed.parallel_state import get_tp_group
+
+    adapter = getattr(get_tp_group().device_communicator, "_tp4_vocab", None)
+    if adapter is not None:
+        result = adapter.exchange(local_logits, shard_metadata)
+        if result is not None:
+            return result
+    return all_to_all_logits(local_logits, shard_metadata)

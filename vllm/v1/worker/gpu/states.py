@@ -17,6 +17,7 @@ class RequestState:
         device: torch.device,
         num_prefill_lookahead: int = 1,
         use_dense_all_token_ids: bool = False,
+        prefer_device_token_state: bool = False,
     ):
         self.max_num_reqs = max_num_reqs
         self.max_model_len = max_model_len
@@ -34,6 +35,17 @@ class RequestState:
         # To save GPU memory, we use UVA instead of GPU by default, but
         # ngram_gpu benefits from dense device residency because it scans
         # active rows repeatedly during proposal.
+        # Use the existing dense staged-write implementation when the
+        # complete context capacity of all slots fits in the memory budget.
+        # Preserve the CPU and UVA paths for unsupported or larger tables.
+        self._device_state = (
+            prefer_device_token_state
+            and device.type == "cuda"
+            and 0 < max_num_reqs <= 1024
+            and max_model_len > 0
+            and 4 * max_num_reqs * (max_model_len + 2) <= (256 << 20)
+        )
+        use_dense_all_token_ids = use_dense_all_token_ids or self._device_state
         self.all_token_ids = StagedWriteTensor(
             (self.max_num_reqs, self.max_model_len),
             dtype=torch.int32,
@@ -51,6 +63,14 @@ class RequestState:
         # must treat prompt and output tokens separately.
         self.prompt_len = UvaBackedTensor(self.max_num_reqs, dtype=torch.int32)
         self.prefill_len = UvaBackedTensor(self.max_num_reqs, dtype=torch.int32)
+        if self._device_state:
+            from vllm.logger import init_logger
+
+            # Persistent addresses also cover graph replay. CPU numpy
+            # mirrors remain authoritative for scheduling and slot resets.
+            for field in (self.prompt_len, self.prefill_len):
+                field.gpu = torch.zeros(max_num_reqs, dtype=field.dtype, device=device)
+            init_logger(__name__).info("DSpark device request state active")
         # total_len = prompt_len + output_len. It grows as the request progresses.
         self.total_len = StagedWriteTensor(
             self.max_num_reqs, dtype=torch.int32, device=device
@@ -118,8 +138,14 @@ class RequestState:
             self.draft_tokens[req_idx].zero_()
 
     def apply_staged_writes(self) -> None:
-        self.prompt_len.copy_to_uva()
-        self.prefill_len.copy_to_uva()
+        if self._device_state:
+            # Use the original pool rotation and issue same-stream device
+            # copies at request insertion, before any consuming kernels.
+            for field in (self.prompt_len, self.prefill_len):
+                field.pool.copy_to_gpu(field.np, out=field.gpu)
+        else:
+            self.prompt_len.copy_to_uva()
+            self.prefill_len.copy_to_uva()
         self.total_len.apply_write()
         self.all_token_ids.apply_write()
         self.num_computed_tokens.apply_write()

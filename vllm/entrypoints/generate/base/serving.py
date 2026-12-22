@@ -10,6 +10,7 @@ from typing import ClassVar, Generic, TypeVar
 from fastapi import Request
 from pydantic import ConfigDict
 
+import vllm.envs as envs
 from vllm import RequestOutput
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import (
@@ -223,7 +224,9 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
             return None
 
         try:
-            return int(rank_str)
+            # The two PD routers use 32 ingress slots. Map each to a TP group.
+            slot = int(rank_str)
+            return slot % 8 if envs.VLLM_TK300_FP4_DECODE and 0 <= slot < 32 else slot
         except ValueError:
             return None
 

@@ -13,6 +13,7 @@ import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport
@@ -43,6 +44,145 @@ def resolve_adaptive_cudagraph_mode(
     if mode == CUDAGraphMode.FULL_DECODE_ONLY or not piecewise_capture_available:
         return CUDAGraphMode.FULL_DECODE_ONLY
     return CUDAGraphMode.FULL_AND_PIECEWISE
+
+
+@triton.jit(do_not_specialize=["n"])
+def _update_rate(rate, slots, delivered, n, BLOCK: tl.constexpr):
+    row = tl.arange(0, BLOCK)
+    slot = tl.load(slots + row, mask=row < n, other=-1)
+    count = tl.load(delivered + row, mask=row < n, other=0)
+    update = (slot >= 0) & (count > 0)
+    old = tl.load(rate + slot, mask=update, other=0.0)
+    value = old + (count.to(tl.float32) - old) * (1.0 / 64.0)
+    tl.store(rate + slot, value, mask=update)
+
+
+@triton.jit(do_not_specialize=["n", "budget"])
+def _small_budget_kernel(
+    confidence, slots, counts, rate, n, budget, FAIR: tl.constexpr
+):
+    i = tl.arange(0, 128)
+    r, j = i // 4, i % 4
+    active = r < n
+    slot = tl.load(slots + r, mask=active, other=0)
+    cap = tl.load(counts + r, mask=active, other=0)
+    valid = active & (j < cap) & (j < 4)
+    p = tl.full((128,), 1.0, tl.float32)
+    for k in tl.static_range(0, 4):
+        # Confidence k uses only earlier positions. Do not read stale slots.
+        q = tl.load(confidence + slot * 4 + k, mask=valid & (j >= k), other=1.0)
+        p *= q
+    # Constant over the four positions of a request. Favor slower
+    # requests by the marginal benefit of reducing inverse throughput.
+    # Bound the multiplier and use only prior observed generation steps.
+    mean = tl.load(rate + slot, mask=active, other=3.0)
+    # Compress rates around a common delivery-rate target.
+    # The weight is positive and shared by every draft in a request.
+    # The small draining batch retains its original allocation.
+    if FAIR == 2:
+        bounded = tl.maximum(1.875, tl.minimum(mean, 4.0))
+        offset = bounded - 2.5
+        slope = tl.where(offset < 0.0, 0.75, 0.75)
+        mean = tl.maximum(1.25, bounded + (slope - 1.0) * offset)
+    else:
+        mean = tl.maximum(1.875, tl.minimum(mean, 4.0))
+    squared = mean * mean
+    denom = squared
+    for k in tl.static_range(1, FAIR // 2):
+        denom *= squared
+    score = p / denom
+    score = tl.where(valid, tl.where(score >= 0.0, score, 0.0), -1.0)
+    better = score[None, :] > score[:, None]
+    tied = (score[None, :] == score[:, None]) & (i[None, :] < i[:, None])
+    rank = tl.sum((better | tied).to(tl.int32), 1)
+    wins = (valid & (rank < budget)).to(tl.int32)
+    total = tl.sum(tl.reshape(wins, (32, 4)), 1)
+    tl.debug_barrier()
+    rows = tl.arange(0, 32)
+    tl.store(counts + rows, total, mask=rows < n)
+
+
+@triton.jit(do_not_specialize=["n", "budget"])
+def _wider_budget_kernel(
+    confidence, slots, counts, rate, n, budget, FAIR: tl.constexpr, K: tl.constexpr
+):
+    i = tl.arange(0, 256)
+    r, j = i // 4, i % 4
+    active = r < n
+    slot = tl.load(slots + r, mask=active, other=0)
+    cap = tl.load(counts + r, mask=active, other=0)
+    valid = active & (j < cap) & (j < K)
+    p = tl.full((256,), 1.0, tl.float32)
+    for k in tl.static_range(0, K):
+        # Confidence k uses only earlier positions. Do not read stale slots.
+        q = tl.load(confidence + slot * K + k, mask=valid & (j >= k), other=1.0)
+        p *= q
+    # Constant over all positions of a request. Favor slower
+    # requests by the marginal benefit of reducing inverse throughput.
+    # Bound the multiplier and use only prior observed generation steps.
+    mean = tl.load(rate + slot, mask=active, other=3.0)
+    # Compress rates around a common delivery-rate target.
+    # The weight is positive and shared by every draft in a request.
+    # The small draining batch retains its original allocation.
+    if FAIR == 2:
+        bounded = tl.maximum(1.875, tl.minimum(mean, 4.0))
+        offset = bounded - 2.5
+        slope = tl.where(offset < 0.0, 0.75, 0.75)
+        mean = tl.maximum(1.25, bounded + (slope - 1.0) * offset)
+    else:
+        mean = tl.maximum(1.875, tl.minimum(mean, 4.0))
+    squared = mean * mean
+    if FAIR == 0:
+        denom = 1.0
+    elif FAIR == 1:
+        denom = mean
+    else:
+        denom = squared
+    for k in tl.static_range(1, FAIR // 2):
+        denom *= squared
+    score = p / denom
+    # Positive FP32 bit patterns preserve order. Pack a distinct inverse
+    # position as the tie-breaker so equal scores keep contiguous prefixes.
+    # Use a 256-element sorting network and compare the original scores
+    # to the cutoff, avoiding a 256 x 256 pairwise comparison.
+    score = tl.where(score > 0.0, score, 0.0).to(tl.float32)
+    bits = score.to(tl.int32, bitcast=True).to(tl.int64)
+    packed = tl.where(valid, bits * 256 + (255 - i), -1)
+    sorted_keys = tl.sort(packed, descending=True)
+    cutoff = tl.max(tl.where(i == budget - 1, sorted_keys, -1), axis=0)
+    wins = (valid & (budget > 0) & (packed >= cutoff)).to(tl.int32)
+    total = tl.sum(tl.reshape(wins, (64, 4)), 1)
+    tl.debug_barrier()
+    rows = tl.arange(0, 64)
+    tl.store(counts + rows, total, mask=rows < n)
+
+
+def _wider_budget(confidence, slots, counts, rate, budget, fair):
+    _wider_budget_kernel[(1,)](
+        confidence,
+        slots,
+        counts,
+        rate,
+        slots.shape[0],
+        budget,
+        FAIR=fair,
+        K=confidence.shape[1],
+        num_warps=4,
+    )
+
+
+def _small_budget(confidence, slots, counts, rate, budget, fair):
+    n = slots.shape[0]
+    if n > 32:
+        assert n <= 64 and confidence.shape[1] == 4
+        return _wider_budget(confidence, slots, counts, rate, budget, fair)
+    if n == 1 and budget == 0:
+        # Initialization also materializes the wider specialization for
+        # every fairness exponent, before requests and graph capture.
+        _wider_budget(confidence, slots, counts, rate, budget, fair)
+    _small_budget_kernel[(1,)](
+        confidence, slots, counts, rate, slots.shape[0], budget, FAIR=fair, num_warps=4
+    )
 
 
 def _assign_draft_token_budget(
@@ -163,6 +303,8 @@ class AdaptiveVerificationManager:
         # address the compacted layout, so the budget must fit one chunk.
         self._max_total_logits = max_total_logits
         self.query_start_loc = query_start_loc
+        self._context_curves: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._cover_capacity = 0
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
@@ -177,6 +319,32 @@ class AdaptiveVerificationManager:
         self._batch_draft_capacity = torch.empty(
             max_num_reqs, dtype=torch.int32, device=device
         )
+        self._delivery_rate = None
+        if (
+            envs.VLLM_TK300_FP4_DECODE
+            and self.num_speculative_steps == 4
+            and max_num_reqs >= 1
+        ):
+            self._delivery_rate = torch.full(
+                (max_num_reqs,), 3.0, dtype=torch.float32, device=device
+            )
+            # Compile on the initialization stream, before the first binding
+            # request. Each exponent shares one specialization for 1 to 32 rows.
+            slots = torch.zeros(1, device=device, dtype=torch.int64)
+            counts = torch.zeros(1, device=device, dtype=torch.int32)
+            _update_rate[(1,)](
+                self._delivery_rate,
+                slots,
+                counts,
+                1,
+                triton.next_power_of_2(max_num_reqs),
+            )
+            _small_budget(
+                self._confidence_probs, slots, counts, self._delivery_rate, 0, 6
+            )
+            _small_budget(
+                self._confidence_probs, slots, counts, self._delivery_rate, 0, 2
+            )
         self._num_non_draft_tokens = torch.empty_like(query_start_loc[:-1])
         self._cu_num_logits = torch.empty_like(query_start_loc)
 
@@ -209,6 +377,8 @@ class AdaptiveVerificationManager:
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
         self._pending_resets.append(req_idx)
         self._confidence_probs[req_idx].fill_(1.0)
+        if self._delivery_rate is not None:
+            self._delivery_rate[req_idx].fill_(3.0)
 
     def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
         """Dummy-run kwargs whose step timings seed the cost tables.
@@ -278,12 +448,65 @@ class AdaptiveVerificationManager:
         )
         logger.debug("DSpark cost tables: %s", self.cost_tables)
 
+    def set_reference_context(self, cap: int) -> None:
+        self._cover_capacity = cap
+        ref = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
+        assert self.cost_tables is not None
+        self._context_curves[ref] = self.cost_tables
+
+    def extra_contexts(self, limit: int) -> list[int]:
+        cap = self._cover_capacity
+        points = {min(limit - 1, cap // 2), min(limit - 1, cap * 2)}
+        return sorted(ctx for ctx in points if ctx not in self._context_curves)
+
+    def set_extra_curve(self, ctx: int, timings: list[StepTimingSample]) -> None:
+        # Real eager samples in the original table still price the uncaptured
+        # tail. Do not extrapolate through the graph-to-eager transition.
+        reference = self.cost_tables
+        assert reference is not None
+        self.set_initial_cost_curves(timings)
+        assert self.cost_tables is not None
+        d, v = self.cost_tables
+        stop = self._cudagraph_limit + 1
+        v[stop:] = np.maximum(v[stop - 1], reference[1][stop:])
+        self._context_curves[ctx] = (d, v)
+        self.cost_tables = reference
+        logger.info("Calibrated DSpark for context %d, graph limit %d", ctx, stop - 1)
+
+    def _select_tables(self, slots, sizes):
+        if len(self._context_curves) < 2:
+            return self.cost_tables
+        # A single outlying request can force the general graph for
+        # everybody, so price mixed long batches on that path as well.
+        bounds = self.req_states.num_computed_tokens_np[slots] + sizes
+        longest = int(bounds.max())
+        cap = self._cover_capacity
+        if longest > cap:
+            key = max(self._context_curves)
+        else:
+            avg = int(bounds.sum()) // len(slots)
+            key = min(self._context_curves, key=lambda n: abs(n - avg))
+        return self._context_curves[key]
+
     def record_confidences(
-        self, confidence_probs: torch.Tensor, input_batch: "InputBatch"
+        self,
+        confidence_probs: torch.Tensor,
+        input_batch: "InputBatch",
+        num_sampled: torch.Tensor | None = None,
     ) -> None:
         """Publish this step's raw confidences for the ranking kernel and start
         copying them to the CPU, where a later step's budget reads them."""
         num_reqs = input_batch.num_reqs
+        # Each live request has one state slot. Ignore padding and
+        # no-output steps. Never read token identities or prompt content.
+        if self._delivery_rate is not None and num_sampled is not None:
+            _update_rate[(1,)](
+                self._delivery_rate,
+                input_batch.idx_mapping,
+                num_sampled,
+                num_reqs,
+                triton.next_power_of_2(self.req_states.max_num_reqs),
+            )
         ready_idx = self._stale_idx ^ 1
         with gpu_sync_allowed():
             self._copy_events[ready_idx].synchronize()
@@ -331,6 +554,34 @@ class AdaptiveVerificationManager:
             dtype=np.int32,
             count=num_reqs,
         )
+        if (
+            self._delivery_rate is not None
+            and self.num_bonus_tokens == 1
+            and 0 < num_reqs <= (64 if self._cudagraph_limit >= 96 else 16)
+            and np.all(num_non_draft_tokens == 1)
+            and np.all(
+                self.req_states.num_computed_tokens_np[slots] + 1
+                >= self.req_states.prefill_len.np[slots]
+            )
+        ):
+            # Uniform generation only. The actual occupied group, and not
+            # prompt length, controls the number of optional draft rows.
+            # The DP handshake can refill within the global captured graph.
+            if self._cudagraph_limit >= 96:
+                target_rows = min(128, max(36, (16 * num_reqs + 3) // 4))
+            else:
+                target_rows = max(36, 3 * num_reqs)
+            budget = min(
+                int(scheduled_drafts.sum()),
+                max(0, self._max_total_logits - num_reqs),
+                max(0, target_rows - num_reqs),
+            )
+            self._batch_budget = (
+                dict(zip(req_ids, scheduled_drafts.tolist(), strict=True)),
+                dict.fromkeys(req_ids, 1),
+                budget,
+            )
+            return num_reqs + budget
         stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
         survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
         steps = np.arange(self.num_speculative_steps)
@@ -342,7 +593,7 @@ class AdaptiveVerificationManager:
             max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
         )
         scores = scores[:max_draft_budget]
-        draft_cost_ms, verify_cost_ms = self.cost_tables
+        draft_cost_ms, verify_cost_ms = self._select_tables(slots, scheduled_tokens)
         num_sampling_requests = np.count_nonzero(
             self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
             >= self.req_states.prefill_len.np[slots]
@@ -366,7 +617,18 @@ class AdaptiveVerificationManager:
             req_id: int(num_tokens)
             for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
         }
-        draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
+        efficiency = num_tokens_to_estimated_accepted_tokens / costs
+        draft_budget = int(efficiency.argmax())
+        # A single DP group's largest budget sets the global graph.
+        # Prefer the smaller transport bucket on near ties. This only
+        # restricts optional proposals; mandatory tokens never change.
+        limit = self._cudagraph_limit
+        if limit > 0 and self._delivery_rate is not None:
+            boundary = (1 << (int(limit).bit_length() - 1)) - num_non_draft_tokens_total
+            if 0 <= boundary < draft_budget:
+                compact = int(efficiency[: boundary + 1].argmax())
+                if efficiency[compact] >= 0.965 * efficiency[draft_budget]:
+                    draft_budget = compact
         self._batch_budget = (
             num_drafts_per_req,
             num_non_draft_tokens_per_req,
@@ -494,13 +756,28 @@ class AdaptiveVerificationManager:
         else:
             async_tensor_h2d(scheduled_drafts, out=capacities)
             if draft_budget < int(scheduled_drafts.sum()):
-                _assign_draft_token_budget_compiled(
-                    self._confidence_probs,
-                    idx_mapping,
-                    capacities,
-                    draft_budget,
-                    self.num_speculative_steps,
-                )
+                if (
+                    self._delivery_rate is not None
+                    and 0 < num_reqs <= 64
+                    and idx_mapping.is_contiguous()
+                    and self._confidence_probs.is_contiguous()
+                ):
+                    _small_budget(
+                        self._confidence_probs,
+                        idx_mapping,
+                        capacities,
+                        self._delivery_rate,
+                        draft_budget,
+                        6 if num_reqs <= 16 else 2,
+                    )
+                else:
+                    _assign_draft_token_budget_compiled(
+                        self._confidence_probs,
+                        idx_mapping,
+                        capacities,
+                        draft_budget,
+                        self.num_speculative_steps,
+                    )
 
         num_non_draft_tokens_gpu = self._num_non_draft_tokens[:num_reqs]
         async_tensor_h2d(num_non_draft_tokens, out=num_non_draft_tokens_gpu)

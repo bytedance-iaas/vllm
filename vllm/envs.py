@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_ADAPTIVE_VERIFICATION_POST_DP_REFILL: bool = False
+    VLLM_TK300_FP4_DECODE: bool = False
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
@@ -1109,6 +1110,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ADAPTIVE_VERIFICATION_POST_DP_REFILL": lambda: bool(
         int(os.getenv("VLLM_ADAPTIVE_VERIFICATION_POST_DP_REFILL", "0"))
     ),
+    # Enable the TK300 DeepSeek V4.1 Flash TP4/DP8 Decode profile on both
+    # nodes. This changes rank routing, expert placement, quantization and
+    # DSpark proposals. Requires matching Humming and PCIe Magic builds.
+    # Leave disabled on Prefill and on all other deployments.
+    "VLLM_TK300_FP4_DECODE": lambda: bool(int(os.getenv("VLLM_TK300_FP4_DECODE", "0"))),
     # If set, the OpenAI API server will stay alive even after the underlying
     # AsyncLLMEngine errors and stops serving requests
     "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH": lambda: bool(

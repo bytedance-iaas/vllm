@@ -1805,6 +1805,33 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             # scores actually differ.
             self.eng_start_index = (self.eng_start_index + 1) % num_engines
 
+        # Treat an ingress rank as a preference among least-loaded engines.
+        # Only apply in single-client PD mode, after the session affinity check.
+        if (
+            envs.VLLM_TK300_FP4_DECODE
+            and self.client_count == 1
+            and len(self.core_engines) == 8
+            and request.data_parallel_rank is not None
+            and not request.resumable
+            and request.pooling_params is None
+        ):
+            preferred = eng_index
+            loads = [self.engine_inflight[e] for e in self.core_engines]
+            size = len(loads)
+            low = min(loads)
+            for i in range(size):
+                idx = (preferred + i) % size
+                if loads[idx] == low:
+                    eng_index = idx
+                    break
+
+            # Optional per-placement trace for independent rank accounting.
+            import os
+
+            if audit_path := os.environ.get("D512_PLACEMENTS"):
+                with open(audit_path, "a") as log:
+                    print(preferred, eng_index, *loads, file=log)
+
         chosen_engine = self.core_engines[eng_index]
         # Record which engine is chosen for this request, to handle aborts.
         self.reqs_in_flight[request.request_id] = chosen_engine

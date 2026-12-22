@@ -3,7 +3,9 @@
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm.sampling_params import SamplingParams
+from vllm.triton_utils import tl, triton
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
@@ -12,6 +14,36 @@ from vllm.v1.worker.gpu.sample.min_p import apply_min_p
 NO_LOGPROBS = -1
 _NP_INT64_MIN = np.iinfo(np.int64).min
 _NP_INT64_MAX = np.iinfo(np.int64).max
+
+
+@triton.jit
+def _stage_sampling_values(
+    temperature, seeds, top_p, out_t, out_s, out_p, n, BLOCK: tl.constexpr
+):
+    i = tl.arange(0, BLOCK)
+    mask = i < n
+    t = tl.load(temperature + i, mask, other=0.0)
+    s = tl.load(seeds + i, mask, other=0)
+    p = tl.load(top_p + i, mask, other=0.0)
+    tl.store(out_t + i, t, mask)
+    tl.store(out_s + i, s, mask)
+    tl.store(out_p + i, p, mask)
+
+
+def _stage_sampling(states):
+    # Preserve UVA pool rotation. Materialize the three frequently reused
+    # vectors on the current stream only after all CPU writes are staged.
+    t, s, p = states.temperature.gpu, states.seeds.gpu, states.top_p.gpu
+    if not (0 < t.numel() <= 1024 and t.is_cuda and s.is_cuda and p.is_cuda):
+        return
+    n = t.numel()
+    out_t, out_s, out_p = torch.empty_like(t), torch.empty_like(s), torch.empty_like(p)
+    _stage_sampling_values[(1,)](
+        t, s, p, out_t, out_s, out_p, n, BLOCK=triton.next_power_of_2(n)
+    )
+    states.temperature.gpu = out_t
+    states.seeds.gpu = out_s
+    states.top_p.gpu = out_p
 
 
 class SamplingStates:
@@ -77,6 +109,8 @@ class SamplingStates:
         self.top_k.copy_to_uva()
         self.min_p.copy_to_uva()
         self.seeds.copy_to_uva()
+        if envs.VLLM_TK300_FP4_DECODE:
+            _stage_sampling(self)
 
     def apply_temperature(
         self,

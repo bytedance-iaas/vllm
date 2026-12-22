@@ -3,15 +3,20 @@
 """Top-k kernels for the DSA sparse attention indexer."""
 
 import functools
+from contextvars import ContextVar
 
 import torch
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
 from vllm.v1.worker.workspace import current_workspace_manager
 
+# Capture mode 0 is the general graph. Modes 1 and 2 cap top-k at
+# 2048 columns. Modes 2 and 3 may use the complete candidate list.
+short_topk_capture: ContextVar[int] = ContextVar("short_topk_capture", default=0)
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
 
 # cooperative_topk's hard row limit: one cluster wave covers at most this many
@@ -311,6 +316,23 @@ class SparseIndexerTopk(torch.nn.Module):
         """Run the resolved decode top-k implementation, writing into
         topk_indices (int32, -1 fill for rows shorter than topk_tokens).
         """
+        mode = short_topk_capture.get() if envs.VLLM_TK300_FP4_DECODE else 0
+        bound = 16384 if mode == 3 else 2048
+        if (
+            mode
+            and self._is_cuda
+            and topk_tokens == 512
+            and logits.dtype == torch.float32
+            and logits.stride(1) == 1
+            and logits.size(1) >= bound
+        ):
+            # The view changes only the top-k dispatch width. Keep the full
+            # row pitch and all valid positions, including the last query.
+            ends = self._row_ends(seq_lens, next_n, logits.shape[0])
+            self._per_row(
+                logits[:, :bound], ends.view(-1, 1), 1, topk_indices, topk_tokens
+            )
+            return
         backend = self.resolve_backend(logits, topk_tokens, logits.shape[0])
         if backend == "deep_select":
             row_ends = self._row_ends(seq_lens, next_n, logits.shape[0])
