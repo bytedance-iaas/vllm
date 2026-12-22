@@ -1,5 +1,7 @@
 # Features
 
+See [TK300 FP4 Decode](tk300_fp4_decode.md) for the optional two-host DeepSeek V4.1 Flash profile.
+
 ## Compatibility Matrix
 
 The tables below show mutually exclusive features and the support on some hardware.

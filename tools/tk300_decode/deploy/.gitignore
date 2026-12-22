@@ -1,0 +1,4 @@
+*.json
+!config.example.json
+*.log*
+!runtime.json

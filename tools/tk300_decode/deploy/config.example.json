@@ -1,0 +1,76 @@
+{
+  "model_path": "/models/DeepSeek-V4.1-Flash-1017",
+  "served_model_name": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "nodes": {
+    "decode-head": {
+      "ip": "192.0.2.20",
+      "interface": "eth0",
+      "hcas": [
+        "mlx5_1",
+        "mlx5_2",
+        "mlx5_3",
+        "mlx5_4",
+        "mlx5_5",
+        "mlx5_6",
+        "mlx5_7",
+        "mlx5_8"
+      ],
+      "gpus": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ]
+    },
+    "decode-worker": {
+      "ip": "192.0.2.21",
+      "interface": "eth0",
+      "hcas": [
+        "mlx5_1",
+        "mlx5_2",
+        "mlx5_3",
+        "mlx5_4",
+        "mlx5_5",
+        "mlx5_6",
+        "mlx5_7",
+        "mlx5_8"
+      ],
+      "gpus": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ]
+    }
+  },
+  "decode": {
+    "port": 31000,
+    "dp_rpc_port": 31100,
+    "bootstrap_port": 31200,
+    "mc_rpc_start": 32000
+  }
+}

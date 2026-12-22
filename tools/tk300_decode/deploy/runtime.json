@@ -1,0 +1,44 @@
+{
+  "machine": "x86_64",
+  "modules": {
+    "cuda_compiler_banner": {
+      "sha256": "fc7ce0c80d28ed925fd490dc4e3915ce620fcf115f965189688c6f049243aad5"
+    },
+    "deep_ep": {
+      "files": 35,
+      "tree_sha256": "a07b4f672167e8aba36c57dfc0dce833e3a7b91569825c5e23493dda5d35c564"
+    },
+    "deep_ep_magic_C": {
+      "bytes": 13697520,
+      "sha256": "07aae964526f92ae01e912a1e58730dbcc4669e7f75b8bcfa8f03bb0b96f9161"
+    },
+    "humming": {
+      "files": 150,
+      "tree_sha256": "3b06dfa9484e0adf6e22c842281d50302b2403e44de329f81d9cbe96f9644fd4"
+    },
+    "pcie_ipc_all_gather.cuh": {
+      "bytes": 26641,
+      "sha256": "8fc03a843f630d91851fe3e9ca5f55fc320117a163c47dc40d86d5d4106a1440"
+    },
+    "pcie_ipc_common.cuh": {
+      "bytes": 7288,
+      "sha256": "87a2506340c59a5d3874a94a399296ec26b06073a042bc66834331399a372a5d"
+    },
+    "pcie_ipc_reduce_scatter.cuh": {
+      "bytes": 28114,
+      "sha256": "9dabfa4988192a0726a129972aca839ffbe778ad3a6cf0c211238f7623d38976"
+    },
+    "sparse_mla_sm120": {
+      "files": 62,
+      "tree_sha256": "dbe1510d03e50cf5e9e019a289421e57097e10b6b670892c4e6eea9c86f768ae"
+    }
+  },
+  "python": "3.12.3",
+  "versions": {
+    "deep-ep": "2.0.0+local",
+    "humming-kernels": "0.1.19",
+    "torch": "2.14.0+cu130",
+    "triton": "3.8.0",
+    "vllm": "0.33.0"
+  }
+}
