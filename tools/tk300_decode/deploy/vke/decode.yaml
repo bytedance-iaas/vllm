@@ -1,0 +1,137 @@
+# Rendezvous must work before either Pod can pass an API readiness probe.
+apiVersion: v1
+kind: Service
+metadata:
+  name: tk300-decode-peers
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: tk300-decode
+  ports:
+    - name: dp-rpc
+      port: 31100
+      targetPort: dp-rpc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tk300-decode
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: tk300-decode
+    statefulset.kubernetes.io/pod-name: tk300-decode-0
+  ports:
+    - name: http
+      port: 31000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: tk300-decode
+spec:
+  serviceName: tk300-decode-peers
+  replicas: 2
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tk300-decode
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tk300-decode
+      annotations:
+        k8s.volcengine.com/pod-networks: '[{"cniConf":{"name":"rdma"}}]'
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 300
+      nodeSelector:
+        tk300-role: decode
+        vke.node.rdma.mode: shared-host
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: tk300-decode
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: decode
+          image: tk300-decode-runtime
+          command: ["python", "-B", "/opt/tk300-launch/launch.py"]
+          args:
+            - vke
+            - --config
+            - /opt/tk300-launch/config.json
+            - --trace-dir
+            - /tmp/tk300-trace
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          ports:
+            - name: http
+              containerPort: 31000
+            - name: dp-rpc
+              containerPort: 31100
+            - name: bootstrap
+              containerPort: 31200
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["IPC_LOCK"]
+          resources:
+            requests:
+              cpu: "64"
+              memory: 640Gi
+              nvidia.com/gpu: 16
+              vke.volcengine.com/rdma-host: 1
+            limits:
+              nvidia.com/gpu: 16
+              vke.volcengine.com/rdma-host: 1
+          # Both Pods depend on the head. The worker has no HTTP server.
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - |
+                  import http.client
+                  head = "tk300-decode-0.tk300-decode-peers"
+                  c = http.client.HTTPConnection(head, 31000, timeout=3)
+                  c.request("GET", "/health")
+                  raise SystemExit(c.getresponse().status != 200)
+            periodSeconds: 15
+            timeoutSeconds: 8
+          volumeMounts:
+            - name: launch
+              mountPath: /opt/tk300-launch
+              readOnly: true
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: launch
+          configMap:
+            name: tk300-decode-launch
+        - name: models
+          persistentVolumeClaim:
+            claimName: tk300-models
+            readOnly: true
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 360Gi

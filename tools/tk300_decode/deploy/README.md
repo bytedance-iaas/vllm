@@ -1,5 +1,7 @@
 # TK300 FP4 Decode
 
+For Volcengine Kubernetes Engine, see the [VKE Decode guide](vke/README.md). The two-Pod StatefulSet pairs with the DP8 producer and router in [PR #195](https://github.com/bytedance-iaas/vllm/pull/195). The commands below cover direct host launches and preparation of the Decode image.
+
 This is the low-tail-latency Decode profile for DeepSeek V4.1 Flash 1017. It uses two 16-GPU nodes with TP4, DP8, SP4 and EP32. Keep the existing Prefill producer and Mooncake router. Run the launcher once per host using the same configuration and the same source revision.
 
 The branch starts at `af062e3efb2547d69e723173109c17858b250f47`. The vLLM changes are in the source tree. Remove any earlier Decode overlays from the launch environment. The launcher enables `VLLM_TK300_FP4_DECODE=1` in the child process. It does not change the environment for Prefill.

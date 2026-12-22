@@ -6,14 +6,48 @@ import argparse
 import ipaddress
 import json
 import os
+import socket
 import subprocess
 import sys
+import time
 from hashlib import sha256
 from importlib.util import find_spec
 from pathlib import Path
 
 ROLES = ("decode-head", "decode-worker")
 HUMMING_SHA256 = "a6038895429cac89b0e57212e94e685f3bfe89c5638072921e5cef9d3bd4042b"
+
+
+def vke_role(config):
+    """Resolve both StatefulSet peers before building the shared engine ID."""
+    pods = ("tk300-decode-0", "tk300-decode-1")
+    name = os.environ["POD_NAME"]
+    if name not in pods:
+        raise ValueError(f"Unexpected Decode Pod {name}")
+    local = pods.index(name)
+    own_ip = ipaddress.IPv4Address(os.environ["POD_IP"])
+    if own_ip.is_loopback or own_ip.is_unspecified or own_ip.is_multicast:
+        raise ValueError("POD_IP must be a routable IPv4 address")
+
+    # The headless Service publishes both addresses before the API is ready.
+    # Wait out negative DNS caching and a stale record for a replaced Pod.
+    deadline = time.monotonic() + 300
+    while True:
+        try:
+            addresses = [
+                socket.gethostbyname(f"{pod}.tk300-decode-peers") for pod in pods
+            ]
+            if addresses[local] == str(own_ip) and len(set(addresses)) == 2:
+                for role, address in zip(ROLES, addresses, strict=True):
+                    config["nodes"][role]["ip"] = address
+                return ROLES[local]
+        except socket.gaierror:
+            pass
+        if time.monotonic() >= deadline:
+            raise ValueError(
+                f"Check tk300-decode-peers DNS and both Pod IPs for {name} ({own_ip})"
+            )
+        time.sleep(2)
 
 
 def validate(config):
@@ -242,7 +276,11 @@ def check_installation():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("role", choices=ROLES)
+    parser.add_argument(
+        "role",
+        choices=(*ROLES, "vke"),
+        help="Use vke inside the StatefulSet to discover the role and Pod addresses",
+    )
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument(
         "--trace-dir", type=Path, help="New private host-local directory"
@@ -251,12 +289,13 @@ def main():
     args = parser.parse_args()
     try:
         config = json.loads(args.config.read_text())
-        argv, env = engine(config, args.role, args.trace_dir)
+        role = vke_role(config) if args.role == "vke" else args.role
+        argv, env = engine(config, role, args.trace_dir)
         if args.dry_run:
             print(json.dumps({"argv": argv, "env": env}, indent=2))
             return
         check_installation()
-        env["CUDA_VISIBLE_DEVICES"] = gpu_uuids(config["nodes"][args.role])
+        env["CUDA_VISIBLE_DEVICES"] = gpu_uuids(config["nodes"][role])
         if args.trace_dir:
             args.trace_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
     except (

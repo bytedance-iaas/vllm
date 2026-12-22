@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - vke/decode.yaml
+images:
+  - name: tk300-decode-runtime
+    newName: registry.example.invalid/ai/tk300-decode
+    newTag: replace-me
+configMapGenerator:
+  - name: tk300-decode-launch
+    files:
+      - launch.py
+      - config.json=config.example.json
