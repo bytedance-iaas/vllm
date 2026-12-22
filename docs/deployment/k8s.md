@@ -2,6 +2,7 @@
 
 Deploying vLLM on Kubernetes is a scalable and efficient way to serve machine learning models. This guide walks you through deploying vLLM using native Kubernetes.
 
+- [TK300 Prefill and Decode on VKE](#tk300-prefill-and-decode-on-vke)
 - [Deployment with CPUs](#deployment-with-cpus)
 - [Deployment with GPUs](#deployment-with-gpus)
 - [Serving with gRPC](#serving-with-grpc)
@@ -24,6 +25,17 @@ Alternatively, you can deploy vLLM to Kubernetes using any of the following:
 - [substratusai/kubeai](integrations/kubeai.md)
 - [vllm-project/AIBrix](integrations/aibrix.md)
 - [vllm-project/production-stack](integrations/production-stack.md)
+
+## TK300 Prefill and Decode on VKE
+
+The Volcengine Kubernetes Engine (VKE) example uses two checkouts and two runtime images. Render each component from its own checkout. Use the same private namespace and checkpoint for both.
+
+| Order | Checkout and deployment guide | Preview from the checkout root |
+| --- | --- | --- |
+| 1 | [TP4/DP8 FP4 Decode on two 16-GPU nodes](https://github.com/shaoyuyoung/vllm/blob/perf/tk300-decode-fp4-low-20261222/tools/tk300_decode/deploy/vke/README.md) | `kubectl kustomize tools/tk300_decode/deploy` |
+| 2 | [DP8 Prefill and router in one 8-GPU Pod](https://github.com/shaoyuyoung/vllm/blob/perf/tk300-prefill-d2-fast-20261216/tools/tk300_prefill/deploy/vke/README.md) | `kubectl kustomize tools/tk300_prefill/deploy` |
+
+The router sends requests to the ready Decode head through `tk300-decode:31000`. The router has no authentication. Restrict `tk300-router:30020` to trusted callers.
 
 ## Deployment with CPUs
 

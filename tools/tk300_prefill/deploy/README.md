@@ -1,5 +1,7 @@
 # TK300 DeepSeek V4.1 Flash 1017
 
+For Volcengine Kubernetes Engine, follow the [VKE Prefill and router guide](vke/README.md). It pairs this DP8 producer with the separate TP4/DP8 FP4 Decode service from [PR #198](https://github.com/bytedance-iaas/vllm/pull/198). The host commands below include the earlier TP1/DP32 consumer. Use only one Decode implementation in a deployment.
+
 Run one DP8 Prefill and the router on one host, with two 16-GPU Decode nodes sharing DP32. Use a trusted private network. The router listens on loopback by default and has no authentication.
 
 ## Prepare the runtimes

@@ -1,0 +1,45 @@
+{
+  "model_path": "/models/DeepSeek-V4.1-Flash-1017",
+  "served_model_name": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "max_model_len": 1048576,
+  "prefill_lib_dir": "/opt/prefill-lsa",
+  "nodes": {
+    "prefill": {
+      "interface": "eth0",
+      "hcas": ["mlx5_5", "mlx5_6", "mlx5_7", "mlx5_8"],
+      "gpus": [0, 1, 2, 3, 4, 5, 6, 7],
+      "numa_node": 1
+    }
+  },
+  "router": {
+    "host": "0.0.0.0",
+    "port": 30020,
+    "upstream_timeout_seconds": 7200
+  },
+  "prefill": {
+    "port": 31021,
+    "bootstrap_port": 31298,
+    "dp_rpc_port": 35261,
+    "gpu_memory_utilization": 0.88,
+    "max_num_batched_tokens": 4096,
+    "max_num_seqs": 128,
+    "eplb_config": {
+      "num_redundant_experts": 8,
+      "window_size": 100,
+      "step_interval": 400,
+      "log_balancedness": true,
+      "log_balancedness_interval": 10
+    }
+  },
+  "decode": {
+    "service": "tk300-decode",
+    "port": 31000
+  },
+  "speculative_config": {
+    "method": "dspark",
+    "num_speculative_tokens": 5,
+    "draft_sample_method": "probabilistic",
+    "enable_adaptive_verification": false,
+    "rejection_sample_method": "block"
+  }
+}

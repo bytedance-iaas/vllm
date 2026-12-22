@@ -42,9 +42,11 @@ DECODE_ENV = {
 }
 
 
-def validate(config):
+def validate(config, *, vke=False):
+    # In VKE the Decode pair lives in its own StatefulSet and image.
+    devices = {"prefill": GPUS["prefill"]} if vke else GPUS
     addresses = set()
-    for role, count in GPUS.items():
+    for role, count in devices.items():
         node = config["nodes"][role]
         ip = IPv4Address(node["ip"])
         if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
@@ -71,7 +73,14 @@ def validate(config):
             raise ValueError(f"{role} needs {count} distinct GPUs")
     if not 0 < config["prefill"]["max_num_batched_tokens"] <= 4096:
         raise ValueError("DP8 Magic supports 1 to 4096 tokens per rank")
-    for role, count in (("prefill", 8), ("decode", 32)):
+    ranks = {"prefill": 8}
+    if vke:
+        endpoint = config["decode"]
+        if not endpoint["service"] or not 1 <= endpoint["port"] <= 65535:
+            raise ValueError("Provide a Decode Service name and port")
+    else:
+        ranks["decode"] = 32
+    for role, count in ranks.items():
         settings = config[role]
         ports = [settings[k] for k in ("port", "bootstrap_port", "dp_rpc_port")]
         if role == "prefill":
@@ -111,7 +120,7 @@ def gpu_uuids(node):
 def engine(config, role):
     prefill = role == "prefill"
     node = config["nodes"][role]
-    head = config["nodes"]["decode-head"]["ip"]
+    head = node["ip"] if prefill else config["nodes"]["decode-head"]["ip"]
     settings = config["prefill" if prefill else "decode"]
     rpc_port = settings["dp_rpc_port"]
     env = {
@@ -170,7 +179,7 @@ def engine(config, role):
         "reasoning-parser": "deepseek_v41",
         "data-parallel-size": 8 if prefill else 32,
         "data-parallel-size-local": GPUS[role],
-        "data-parallel-address": node["ip"] if prefill else head,
+        "data-parallel-address": head,
         "data-parallel-rpc-port": rpc_port,
         "all2all-backend": "deepep_v2",
         "gpu-memory-utilization": settings["gpu_memory_utilization"],
@@ -232,12 +241,13 @@ def engine(config, role):
     return argv, env
 
 
-def router_options(config):
+def router_options(config, *, vke=False):
     nodes = config["nodes"]
     p, d = config["prefill"], config["decode"]
+    decode_host = d["service"] if vke else nodes["decode-head"]["ip"]
     return {
         "prefill": f"http://{LOCAL}:{p['port']}",
-        "decode": f"http://{nodes['decode-head']['ip']}:{d['port']}",
+        "decode": f"http://{decode_host}:{d['port']}",
         "bootstrap": f"http://{nodes['prefill']['ip']}:{p['bootstrap_port']}",
         "timeout": config["router"]["upstream_timeout_seconds"],
         "max_tokens": p["max_num_batched_tokens"],
@@ -251,18 +261,27 @@ def main():
         "--config", required=True, type=Path, help="Local deployment JSON"
     )
     parser.add_argument(
+        "--vke",
+        action="store_true",
+        help="Use POD_IP for the producer and a Kubernetes Service for Decode",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print the plan without using GPUs or starting services",
     )
     args = parser.parse_args()
+    if args.vke and args.role not in ("prefill", "router"):
+        parser.error("Start VKE Decode from the separate FP4 Decode checkout")
     try:
         config = json.loads(args.config.read_text())
-        validate(config)
+        if args.vke:
+            config["nodes"]["prefill"]["ip"] = os.environ["POD_IP"]
+        validate(config, vke=args.vke)
     except (OSError, ValueError, TypeError, KeyError) as error:
         parser.error(f"Invalid deployment config {args.config}: {error}")
     if args.role == "router":
-        upstreams = router_options(config)
+        upstreams = router_options(config, vke=args.vke)
         bind = {key: config["router"][key] for key in ("host", "port")}
         if args.dry_run:
             print(json.dumps({"bind": bind, "upstreams": upstreams}, indent=2))
