@@ -3,6 +3,7 @@
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.layers.quantization.utils.humming import (
     apply_humming_linear,
     convert_linear_layer_to_humming_standard,
@@ -132,7 +133,7 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
         )
         for name, tensor in tensors.items():
             replace_parameter(layer, name, tensor)
-        self.compute_config = {"gemm_type": GemmType.GROUPED_CONTIGUOUS.value}
+        self._bmm_compute_config = {"gemm_type": GemmType.GROUPED_CONTIGUOUS.value}
         self.locks = create_humming_locks(weight.device)
         self.group_ids = torch.arange(
             groups + 1, device=weight.device, dtype=torch.int32
@@ -150,7 +151,15 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
         rows = torch.arange(max_rows + 1, dtype=torch.int32)
         groups_cpu = torch.arange(groups + 1, dtype=torch.int32)
         self.group_offsets = (rows[:, None] * groups_cpu).to(weight.device)
-        self.use_interleaved_output = False
+        self.use_interleaved_output = (
+            envs.VLLM_TK300_FP4_DECODE
+            and (groups, n, k) == (2, 1024, 4096)
+            and layer.params_dtype == torch.bfloat16
+            and weight.is_cuda
+            and torch.cuda.get_device_capability(weight.device) == (12, 0)
+            and torch.cuda.get_device_properties(weight.device).multi_processor_count
+            == 110
+        )
         layer._humming_bmm_kernel = self
 
     def apply_weights(
@@ -174,8 +183,16 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
                 if m <= self.max_cached_rows
                 else self.group_ids * m
             )
-        compute_config = self.compute_config
-        if self.use_interleaved_output:
+        # Inverse RoPE already returns a transposed view of group-major
+        # memory. Write the next projection's token-major input directly.
+        interleaved = (
+            self.use_interleaved_output
+            and not torch.compiler.is_compiling()
+            and not isinstance(m, torch.SymInt)
+            and 68 <= m <= 192
+        )
+        compute_config = self._bmm_compute_config
+        if interleaved:
             compute_config = {
                 **compute_config,
                 "use_grouped_interleaved_output": True,
@@ -190,7 +207,7 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
             compute_config=compute_config,
         )
         n = self.config.weight_shape[0] // groups
-        if self.use_interleaved_output:
+        if interleaved:
             output = output.view(m, groups, n)
         else:
             output = output.view(groups, m, n).transpose(0, 1).contiguous()

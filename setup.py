@@ -1623,6 +1623,10 @@ package_data = {
     "vllm": [
         "py.typed",
         "libs/*.so*",
+        # JIT-compiled by the TK300 Decode profile on the serving hosts.
+        "distributed/device_communicators/tk300_*.cu",
+        "model_executor/kernels/mhc/tk300_projection.cu",
+        "models/deepseek_v41/nvidia/tk300_sparse_mla.cu",
         "model_executor/layers/fused_moe/configs/*.json",
         "model_executor/layers/quantization/utils/configs/*.json",
         "entrypoints/serve/instrumentator/static/*.js",

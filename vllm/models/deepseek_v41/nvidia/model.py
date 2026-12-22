@@ -97,6 +97,7 @@ from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
 from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
@@ -376,6 +377,27 @@ class DeepseekV4DecoderLayer(nn.Module):
                 # forward keeps the separate reduce-scatter below.
                 self.attn.bind_gemm_rs()
         self.attn.shard_fused_wqa_wkv = _shard_fused_wqa_wkv(vllm_config)
+        # The down-projection is replicated across TP. With no compressor
+        # or indexer this layer's attention has no other use for the full x.
+        parallel = vllm_config.parallel_config
+        self._local_latent_limit = 32
+        self.gather_latents = (
+            envs.VLLM_TK300_FP4_DECODE
+            and self.use_sequence_parallel
+            and not encoder_kv_only
+            and type(self.attn).__name__ == "DeepseekV4FlashInferSM120Attention"
+            and self.attn.indexer is None
+            and self.attn.compressor is None
+            and not self.attn.shard_fused_wqa_wkv
+            and self.hidden_size == 5120
+            and self.attn.q_lora_rank + self.attn.head_dim == 1792
+            and parallel.tensor_parallel_size == 4
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and not parallel.use_ubatching
+            and vllm_config.lora_config is None
+            and not envs.VLLM_BATCH_INVARIANT
+        )
         if encoder_kv_only:
             self.ffn = PPMissingLayer()
             self.attn.prune_to_global_cache_writer()
@@ -643,10 +665,17 @@ class DeepseekV4DecoderLayer(nn.Module):
             if capture_previous_aux:
                 previous_aux = aux
 
-        if self.use_sequence_parallel:
-            x = sp_all_gather(x)[: positions.shape[0]]
-
-        x = self.attn(positions, x, None)
+        if (
+            self.gather_latents
+            and x.dtype == torch.bfloat16
+            and 0 < x.shape[0] <= self._local_latent_limit
+            and x.shape[0] * 4 == positions.shape[0]
+        ):
+            x = self.attn(positions, x, None, project_local_shard=True)
+        else:
+            if self.use_sequence_parallel:
+                x = sp_all_gather(x)[: positions.shape[0]]
+            x = self.attn(positions, x, None)
         # With GEMM-RS bound, the attention output is already this rank's
         # sequence-parallel shard (see DeepseekV4Attention._wo_b_proj).
         if self.use_sequence_parallel and self.attn.gemm_rs is None:
@@ -995,6 +1024,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # the last KV source run on each request's trailing window only
         # (decoder_replay_layers.py).
         self.decoder_replay_layers: DecoderReplayLayers | None = None
+        self._sp_aux_combine = None
+        self._dspark_collect_collapsed = False
         self.decoder_replay_start = self.end_layer
         cut = max(config.kv_source_layer_ids)
         replay_start = max(cut, self.start_layer)
@@ -1086,6 +1117,15 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self._mtp_hidden_buffer = None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        peers = getattr(self.embed_tokens, "_tk300_peer_rows", None)
+        if (
+            peers is not None
+            and input_ids.dtype in (torch.int32, torch.int64)
+            and input_ids.device == peers.device
+            and 1 <= input_ids.numel() <= 256
+            and not torch.compiler.is_compiling()
+        ):
+            return _read_vocab_rows(self.embed_tokens, input_ids, tile=1024)
         return self.embed_tokens(input_ids)
 
     def make_empty_intermediate_tensors(
@@ -1337,14 +1377,29 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # ``last_layer.hc_pre(h, pre_mix)`` (v4.1 has no learned hc_head).
         assert pre_mix is not None
         hidden_states = hc_collapse_triton(hidden_states, pre_mix)
+        if self._dspark_collect_collapsed:
+            # RMSNorm can select a different reduction width by row count.
+            # Normalize at the original full size to retain that selection.
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
         hidden_states = self.norm(hidden_states)
-        if self.use_sequence_parallel and self._mtp_hidden_buffer is None:
+        if (
+            self.use_sequence_parallel
+            and self._mtp_hidden_buffer is None
+            and not self._dspark_collect_collapsed
+        ):
             # Without MTP, gather only the collapsed and normalized hidden states.
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
         aux_hidden_states = (
             self.collect_remote_aux_hidden_states(intermediate_tensors)
             + aux_hidden_states
         )
+        if self._sp_aux_combine is not None:
+            # Keep sequence order and the original order of the auxiliary
+            # features. Each rank projects its own padded row interval, then
+            # shares a single normalized BF16 feature vector per token.
+            assert len(aux_hidden_states) == 3
+            local_draft = self._sp_aux_combine(torch.cat(aux_hidden_states, dim=-1))
+            aux_hidden_states = [sp_all_gather(local_draft)[:full_num_tokens]]
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -1401,7 +1456,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
             if previous_aux is not None:
                 # idx is the one-based id of the layer whose post this is.
-                if self.use_sequence_parallel:
+                if self.use_sequence_parallel and self._sp_aux_combine is None:
                     previous_aux = sp_all_gather(previous_aux)[:full_num_tokens]
                 aux_hidden_by_layer[idx] = previous_aux
         assert residual is not None and post_mix is not None
@@ -1425,7 +1480,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         hidden_states = mhc_post_tilelang(hidden_states, residual, post_mix, res_mix)
         if self.end_layer in self.aux_hidden_state_layers:
             final_aux = hidden_states.mean(dim=1)
-            if self.use_sequence_parallel:
+            if self.use_sequence_parallel and self._sp_aux_combine is None:
                 final_aux = sp_all_gather(final_aux)[:full_num_tokens]
             aux_hidden_by_layer[self.end_layer] = final_aux
         return hidden_states
@@ -1998,3 +2053,48 @@ class DeepseekV41LLMForCausalLM(
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
+
+
+@triton.jit
+def _lookup_vocab_shards(
+    Ids,
+    Local,
+    Peer,
+    Result,
+    Rank: tl.constexpr,
+    H: tl.constexpr,
+    Rows: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    token = tl.load(Ids + row)
+    col = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    # Preserve masked padding, out-of-vocab and image sentinels.
+    if (token >= 0) & (token < Rows * 4):
+        index = token.to(tl.int32)
+        if (index >= Rank * Rows) & (index < (Rank + 1) * Rows):
+            data = tl.load(Local + (index - Rank * Rows) * H + col)
+        else:
+            peer_index = tl.where(index < Rank * Rows, index, index - Rows)
+            data = tl.load(Peer + peer_index * H + col)
+    else:
+        data = tl.full((TILE,), 0.0, tl.bfloat16)
+    tl.store(Result + row * H + col, data)
+
+
+def _read_vocab_rows(module, input_ids, tile=1024):
+    weight, peers = module.weight, module._tk300_peer_rows
+    flat = input_ids.contiguous().view(-1)
+    out = torch.empty((flat.numel(), 5120), dtype=torch.bfloat16, device=weight.device)
+    _lookup_vocab_shards[(flat.numel(), 5120 // tile)](
+        flat,
+        weight,
+        peers,
+        out,
+        module.tp_rank,
+        5120,
+        32320,
+        tile,
+        num_warps=tile // 256,
+    )
+    return out.view(*input_ids.shape, 5120)

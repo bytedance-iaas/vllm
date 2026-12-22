@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context
@@ -19,6 +20,10 @@ from vllm.models.deepseek_v41.common.ops import (
 from vllm.models.deepseek_v41.nvidia.ops.o_proj import (
     dsv41_o_proj,
     register_dsv41_o_proj_warmup,
+)
+from vllm.models.deepseek_v41.nvidia.tk300_sparse_mla import (
+    _sm120_prepare_tiles,
+    _sm120_try_tiles,
 )
 from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4FlashMLAMetadata,
@@ -698,6 +703,12 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         super().__init__(vllm_config, *args, **kwargs)
         from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120_config
 
+        if (
+            envs.VLLM_TK300_FP4_DECODE
+            and self.padded_heads == 16
+            and self.compress_ratio
+        ):
+            _sm120_prepare_tiles()
         required_topk = _required_sm120_sparse_topk(vllm_config, self.window_size)
         if not has_flashinfer_sparse_mla_sm120_config(self.padded_heads, required_topk):
             raise RuntimeError(
@@ -903,6 +914,19 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             raise RuntimeError(
                 "Compressed sparse MLA decode requires compressed sparse indices."
             )
+        if envs.VLLM_TK300_FP4_DECODE and _sm120_try_tiles(
+            q,
+            swa_cache,
+            swa_indices,
+            extra_cache,
+            extra_sparse_indices,
+            self.attn_sink,
+            swa_lens,
+            extra_sparse_lengths,
+            output,
+            self.scale,
+        ):
+            return
         flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
             query=q,
             swa_kv_cache=swa_cache,

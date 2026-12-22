@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -17,6 +19,12 @@ from vllm.distributed.device_communicators.pynccl import register_nccl_symmetric
 from vllm.distributed.device_communicators.pynccl_allocator import (
     is_symmetric_memory_enabled,
     is_symmetric_memory_tensor,
+)
+from vllm.distributed.device_communicators.tk300_ipc import (
+    _tp4_agree_transport,
+    _tp4_agree_window,
+    _tp4_reduce_hidden,
+    _TP4VocabExchange,
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -86,6 +94,40 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.use_flashinfer_allreduce = use_flashinfer_allreduce
         self.use_flashinfer_pcie_ipc_allreduce = use_flashinfer_pcie_ipc_allreduce
         self.use_aiter_allreduce = use_aiter_allreduce
+
+        self._tp4_vocab = None
+        self.sp_ipc_ag = None
+        self.sp_ipc_rs = None
+        self._tp4_engrams = None
+        self._sp_reduce_bf16 = None
+        mode = os.environ.get("D512_SP_IPC")
+        if (
+            envs.VLLM_TK300_FP4_DECODE
+            and mode in ("ag", "ag_rs")
+            and unique_name.split(":")[0] == "tp"
+            and self.world_size == 4
+            and self.device_group is not None
+            and not envs.VLLM_BATCH_INVARIANT
+            and current_platform.is_cuda()
+        ):
+            from flashinfer.comm import (
+                PcieIpcAllGatherWorkspace,
+                PcieIpcReduceScatterWorkspace,
+            )
+
+            # Opt-in on the four-GPU PCIe island. Both limits are shard sizes.
+            with torch.accelerator.device_index(self.device.index):
+                self.sp_ipc_ag = PcieIpcAllGatherWorkspace(
+                    self.device_group, 64 * 32320
+                )
+                if mode == "ag_rs":
+                    self.sp_ipc_rs = PcieIpcReduceScatterWorkspace(
+                        self.device_group, 48 * 5120
+                    )
+                    self._sp_reduce_bf16 = _tp4_agree_transport(self.sp_ipc_rs)
+                    self._tp4_engrams = _tp4_agree_window(self.sp_ipc_ag)
+                    self._tp4_vocab = _TP4VocabExchange(self.device_group)
+            logger.info("SP PCIe IPC enabled for TP4, mode=%s", mode)
 
         # lazy import to avoid documentation build error
         from vllm.distributed.device_communicators.custom_all_reduce import (
@@ -446,12 +488,39 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return out
 
     def custom_all_gather(self, input_: torch.Tensor) -> torch.Tensor | None:
+        # TK300 Decode uses ordered replay without microbatch overlap.
+        # Leave eager, non-hidden states and larger shapes on the stock path.
+        ipc = self.sp_ipc_ag
+        if (
+            ipc is not None
+            and input_.ndim in (2, 3)
+            and input_.dtype == torch.bfloat16
+            and input_.size(-1) in (5120, 1792, 20480)
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            shard = input_.contiguous().view(input_.shape[0], -1)
+            if ipc.supports(shard):
+                gathered = ipc.all_gather(shard)
+                return gathered.view((-1,) + input_.shape[1:])
         ca_comm = self.ca_comm
         if ca_comm is None:
             return None
         return ca_comm.custom_all_gather(input_.contiguous())
 
     def custom_reduce_scatter(self, input_: torch.Tensor) -> torch.Tensor | None:
+        # TK300 Decode uses ordered replay without microbatch overlap.
+        # Leave eager, non-hidden states and larger shapes on the stock path.
+        ipc = self.sp_ipc_rs
+        if (
+            ipc is not None
+            and input_.ndim == 2
+            and input_.size(1) == 5120
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            shard = input_.contiguous()
+            if ipc.supports(shard):
+                return _tp4_reduce_hidden(self._sp_reduce_bf16, ipc, shard)
+
         ca_comm = self.ca_comm
         if ca_comm is None:
             return None
@@ -464,6 +533,23 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # gather-before-GEMM uses dim=0 with tp-aligned (uniform) shards.
         if dim < 0:
             dim += input_.dim()
+        if (
+            self.sp_ipc_ag is not None
+            and dim == 1
+            and input_.ndim == 2
+            and input_.size(1) == 32320
+            and input_.dtype == torch.bfloat16
+            and 0 < input_.size(0) <= 64
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            shard = input_.contiguous()
+            if self.sp_ipc_ag.supports(shard):
+                out = self.sp_ipc_ag.all_gather(shard)
+                return (
+                    out.reshape(self.world_size, *shard.shape)
+                    .transpose(0, 1)
+                    .reshape(shard.shape[0], -1)
+                )
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
 
@@ -804,6 +890,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
             raise ValueError("No PyNCCL communicator found")
 
     def destroy(self):
+        if self._tp4_vocab is not None:
+            self._tp4_vocab.close()
+            self._tp4_vocab = None
+        if self.sp_ipc_rs is not None:
+            self._sp_reduce_bf16 = None
+            self.sp_ipc_rs.destroy()
+            self.sp_ipc_rs = None
+        if self.sp_ipc_ag is not None:
+            self._tp4_engrams = None
+            self.sp_ipc_ag.destroy()
+            self.sp_ipc_ag = None
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None

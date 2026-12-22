@@ -46,6 +46,7 @@ import numpy as np
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
@@ -79,6 +80,7 @@ from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 logger = init_logger(__name__)
+_engram_exchange_announced = False
 
 # Per-rank token slot from which the Engram DP exchange switches from peer
 # reads to all-to-all.
@@ -1733,6 +1735,46 @@ class Engram(nn.Module):
         if self.use_sequence_parallel:
             tp_size = self.embed_tokens.tp_size
             num_tokens, local_heads, dim = rows.shape
+            # The _ready_rows call has already waited for this layer's
+            # staged lookup. Each SP rank consumes only its own token window.
+            # Keep the same BF16 layout, padding and projection in either path.
+            if (
+                envs.VLLM_TK300_FP4_DECODE
+                and tp_size == 4
+                and self.embed_tokens.dp_size == 1
+                and rows.dtype == torch.bfloat16
+                and rows.is_cuda
+                and rows.is_contiguous()
+                and local_heads * dim == 1536
+                and local_heads * 4 == self.embed_tokens.n_hash_cols
+                and 1 <= num_tokens <= 256
+                and not torch.compiler.is_compiling()
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                from vllm.distributed import get_tp_group
+
+                comm = get_tp_group().device_communicator
+                engine = getattr(comm, "_tp4_engrams", None)
+                if engine is not None:
+                    from vllm.distributed.device_communicators.tk300_ipc import (
+                        _exchange_window,
+                    )
+
+                    ws = getattr(comm, "sp_ipc_ag", None)
+                    assert ws is not None and ws.supports(rows.view(num_tokens, 1536))
+                    result = _exchange_window(
+                        engine,
+                        ws,
+                        rows,
+                        self.embed_tokens.n_hash_cols,
+                        64,
+                        128,
+                    )
+                    global _engram_exchange_announced
+                    if not _engram_exchange_announced:
+                        logger.info("TP4 Engram window exchange active")
+                        _engram_exchange_announced = True
+                    return result
             gathered = tensor_model_parallel_all_gather(rows, dim=0)
             chunk = (num_tokens + tp_size - 1) // tp_size
             out = rows.new_empty((chunk, self.embed_tokens.n_hash_cols, dim))

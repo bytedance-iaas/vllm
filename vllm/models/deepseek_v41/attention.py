@@ -673,18 +673,32 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
+        *,
+        project_local_shard: bool = False,
     ) -> torch.Tensor:
         # The eager attention region writes into a caller-owned buffer
         # (breakable_cudagraph needs in-place outputs); its shape and how it is
         # projected afterwards follow the interface contract above.
-        attn_out = self._alloc_attn_out(hidden_states.shape[0], hidden_states)
-
-        # Keep the attention input preparation in the captured graph. Only the
-        # sparse indexer and MLA attention run in the eager break below.
-        qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
-            hidden_states
-        )
-        qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
+        projected = None
+        if project_local_shard:
+            assert self.compressor is None and self.indexer is None
+            num_tokens = positions.shape[0]
+            attn_out = self._alloc_attn_out(num_tokens, hidden_states)
+            local_qr_kv, _ = self.fused_wqa_wkv(hidden_states)
+            projected = _lat_prepare(self, local_qr_kv, num_tokens)
+            if projected is None:
+                qr_kv = sp_all_gather(local_qr_kv)[:num_tokens]
+            # No indexer needs hidden_states downstream on this path.
+            kv_score = indexer_weights = None
+        else:
+            attn_out = self._alloc_attn_out(hidden_states.shape[0], hidden_states)
+            qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
+                hidden_states
+            )
+        if projected is None:
+            qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
+        else:
+            qr, qr_scale, kv = projected
 
         self._prepare_and_attn_fn(
             hidden_states,
@@ -1004,6 +1018,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         qr_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Project normalized Q, bypassing quantization when already fused."""
+        if (
+            envs.VLLM_TK300_FP4_DECODE
+            and qr_scale is not None
+            and isinstance(qr, torch.Tensor)
+            and qr.dtype == torch.float8_e4m3fn
+        ):
+            assert qr_scale.dtype == torch.int32 and qr_scale.shape == (qr.shape[0], 10)
+            return _lat_expand(self.wq_b, qr, qr_scale)
         assert qr_scale is None, "ROCm-only path"
         return self.wq_b(qr)
 
@@ -1630,3 +1652,237 @@ class DeepseekV4Indexer(nn.Module):
         # ReplicatedLinear returns (output, bias); bias is None.
         q, _ = self.wq_b(qr)
         return q
+
+
+@triton.jit
+def _lat_norm_encode(
+    x,
+    qw,
+    kw,
+    qout,
+    kout,
+    scales,
+    eps,
+    xstride,
+    PACK: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    query = tl.program_id(1) == 0
+    i = tl.arange(0, 2048)
+    if query:
+        width = 1280
+        start = x + row * xstride
+        gamma = qw
+    else:
+        width = 512
+        start = x + row * xstride + 1280
+        gamma = kw
+    valid = i < width
+    w = tl.load(gamma + i, mask=valid, other=0.0).to(tl.float32)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    value = tl.load(start + i, mask=valid, other=0.0).to(tl.float32)
+    rrms = tl.rsqrt(tl.sum(value * value, axis=0) / width + eps)
+    # Preserve the BF16 rounding boundary of fused_q_kv_rmsnorm.
+    out = (value * rrms * w).to(tl.bfloat16)
+    if query:
+        groups = tl.arange(0, 64)
+        xg = tl.reshape(out.to(tl.float32), (64, 32))
+        peak = tl.max(tl.abs(xg), 1)
+        # Same lower bound, UE8M0 round-up and E4M3 rounding as Humming.
+        raw = tl.maximum(peak / 448.0, 1.0e-30)
+        bits = (raw.to(tl.int32, bitcast=True) + 0x007FFFFF) & 0x7F800000
+        inverse = 1.0 / bits.to(tl.float32, bitcast=True)
+        data = tl.reshape(xg * inverse[:, None], (2048,))
+        if PACK:
+            tl.store(qout + row * 2368 + i, data, i < 1280)
+            # Pad scale slots to keep rows 64B-aligned and define every byte.
+            tl.store(
+                scales + row * 2368 + 2304 + groups,
+                tl.where(groups < 40, bits >> 23, 0),
+            )
+        else:
+            tl.store(qout + row * 1280 + i, data, i < 1280)
+            tl.store(scales + row * 40 + groups, bits >> 23, groups < 40)
+    else:
+        if PACK:
+            tl.store(kout + row * 1184 + 640 + i, out, i < 512)
+        else:
+            tl.store(kout + row * 512 + i, out, i < 512)
+
+
+@triton.jit
+def _lat_unpack(src, q, s, k):
+    r = tl.program_id(0)
+    j = tl.arange(0, 512)
+    i = tl.arange(0, 16)
+    p = tl.load(src + r * 592 + j, j < 320, 0)
+    v = tl.load(src + r * 592 + 320 + j, j < 256, 0)
+    u = tl.load(src + r * 592 + 576 + i)
+    tl.store(q + r * 320 + j, p, j < 320)
+    tl.store(k + r * 256 + j, v, j < 256)
+    tl.store(s + r * 10 + i, u, i < 10)
+
+
+def _lat_alloc(n, dev):
+    q = torch.empty((n, 1280), dtype=torch.float8_e4m3fn, device=dev)
+    s = torch.empty((n, 10), dtype=torch.int32, device=dev)
+    k = torch.empty((n, 512), dtype=torch.bfloat16, device=dev)
+    return q, s, k
+
+
+def _lat_encode(x, qw, kw, eps, pack=True):
+    n = x.shape[0]
+    if pack:
+        k = torch.empty((n, 1184), dtype=torch.bfloat16, device=x.device)
+        q, s = k.view(torch.float8_e4m3fn), k.view(torch.uint8)
+    else:
+        q, s, k = _lat_alloc(n, x.device)
+    _lat_norm_encode[(n, 2)](
+        x,
+        qw,
+        kw,
+        q,
+        k,
+        s.view(torch.uint8),
+        eps,
+        x.stride(0),
+        PACK=pack,
+        USE_PDL=True,
+        num_warps=8,
+        launch_pdl=True,
+    )
+    return k if pack else (q, s, k)
+
+
+def _lat_extract(x, n, warps=4):
+    q, s, k = _lat_alloc(n, x.device)
+    _lat_unpack[(n,)](
+        x.view(torch.int32),
+        q.view(torch.int32),
+        s,
+        k.view(torch.int32),
+        num_warps=warps,
+    )
+    return q, s, k
+
+
+_LAT_Q_CONFIG = {
+    "a_dtype": "float8e4m3",
+    "as_dtype": "float8e8m0",
+    "b_dtype": "float8e4m3",
+    "bs_dtype": "float8e8m0",
+    "c_dtype": "bfloat16",
+    "has_bias": False,
+    "has_zero_point": False,
+    "input_quant_mode": "dynamic_group",
+    "input_scale_group_size": 32,
+    "is_fp_zero_point": False,
+    "num_experts": 0,
+    "pad_shape_k": 0,
+    "pad_shape_n": 0,
+    "shape_k": 1280,
+    "shape_n": 8192,
+    "sm_version": 120,
+    "use_fused_e8m0_scale": False,
+    "use_int_weight_scale": False,
+    "use_packed_k_layout": False,
+    "weight_scale_2_type": "none",
+    "weight_scale_group_size": 32,
+    "weight_scale_group_size_n": 0,
+    "weight_scale_type": "group",
+}
+_LAT_Q_COMPUTE = {
+    "gemm_type": "dense",
+    "use_batch_invariant": False,
+    "use_f16_accum": False,
+}
+_lat_transport_announced = False
+
+
+def _lat_humming_match(owner, tensor):
+    # Exactly the local-shard path selected by the attention layer for TP4
+    # in the absence of a compressor, an indexer, LoRA and micro-batching.
+    if (
+        not tensor.is_cuda
+        or tensor.dtype != torch.bfloat16
+        or tensor.ndim != 2
+        or tensor.shape[1] != 1792
+        or not tensor.is_contiguous()
+        or not 25 <= tensor.shape[0] <= 32
+        or owner.q_lora_rank != 1280
+        or owner.head_dim != 512
+        or owner.compressor is not None
+        or owner.indexer is not None
+        or type(owner).__name__ != "DeepseekV4FlashInferSM120Attention"
+        or torch.compiler.is_compiling()
+        or not torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    import json
+
+    from vllm.model_executor.kernels.linear.mxfp8.humming import (
+        HummingMxfp8LinearKernel,
+    )
+
+    q = owner.wq_b
+    kernel = getattr(getattr(q, "quant_method", None), "kernel", None)
+    return (
+        type(kernel) is HummingMxfp8LinearKernel
+        and getattr(q, "bias", None) is None
+        and not q.gather_output
+        and not q.return_bias
+        and not q.skip_bias_add
+        and getattr(q, "input_scale", None) is None
+        and getattr(q, "input_scale_2", None) is None
+        and q.weight_schema.hadamard_block_size in (None, 0, 1)
+        and json.loads(kernel.layer_config.to_str()) == _LAT_Q_CONFIG
+        and json.loads(kernel.compute_config) == _LAT_Q_COMPUTE
+        and torch.cuda.get_device_properties(tensor.device).multi_processor_count == 110
+        and owner.q_norm.weight.dtype == owner.kv_norm.weight.dtype == tensor.dtype
+        and owner.q_norm.weight.is_contiguous()
+        and owner.kv_norm.weight.is_contiguous()
+    )
+
+
+def _lat_prepare(owner, x, tokens):
+    if x.shape[0] * 4 != tokens or not _lat_humming_match(owner, x):
+        return None
+    from vllm.distributed import get_tp_group
+
+    tp = get_tp_group()
+    ipc = getattr(tp.device_communicator, "sp_ipc_ag", None)
+    if tp.world_size != 4 or ipc is None or not ipc.supports(x):
+        return None
+    qw = owner.q_norm.weight.data
+    kw = owner.kv_norm.weight.data
+    local = _lat_encode(x, qw, kw, owner.eps)
+    if not ipc.supports(local):
+        return None
+    result = ipc.all_gather(local)
+    return _lat_extract(result, tokens, 4)
+
+
+def _lat_expand(q, x, scale):
+    from vllm.utils.humming import humming_forward
+
+    kernel = q.quant_method.kernel
+    result = humming_forward(
+        config=kernel.layer_config,
+        inputs=x,
+        weight=q.weight,
+        input_scale=scale,
+        weight_scale=q.weight_scale,
+        zero_point=getattr(q, "zero_point", None),
+        weight_scale_2=getattr(q, "weight_scale_2", None),
+        bias=getattr(q, "bias", None),
+        locks=kernel.locks,
+        compute_config=kernel.compute_config,
+    )
+    global _lat_transport_announced
+    if not _lat_transport_announced:
+        logger.info("Humming TP4 query transport packed enabled")
+        _lat_transport_announced = True
+    return result

@@ -10,6 +10,8 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
+from vllm.model_executor.kernels.mhc.tk300_projection import _hc_project_maybe
 from vllm.model_executor.warmup.jit_warmup import WarmupIntRange, zip_inputs
 from vllm.model_executor.warmup.jit_warmup_tilelang_helper import (
     TileLangLaunchSpec,
@@ -61,7 +63,7 @@ def compute_num_split(block_k: int, k: int | None, grid_size: int) -> int:
 # optimum is ~1-2%, while one fixed config gives up to 18% at the top of the
 # range.
 _FUSED_POST_PRE_N_THR = 128
-_FUSED_POST_PRE_MAX_TOKENS = 32
+_FUSED_POST_PRE_MAX_TOKENS = 48 if envs.VLLM_TK300_FP4_DECODE else 32
 # At up to this many tokens the grid is too small to hide the latency of each
 # thread's serial loads, so when the hidden size allows, a twice wider block
 # over twice as many k-slices gives every thread a single pass instead of four
@@ -87,6 +89,15 @@ def mhc_fused_post_pre_split_config(
     compile key and the launch, which must agree.
     """
     if num_tokens > _FUSED_POST_PRE_MAX_TOKENS:
+        return None
+    # Keep the original crossover outside this device and layout.
+    if num_tokens > 32 and (
+        hidden_size != 5120
+        or hc_mult != 4
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability(120)
+        or torch.cuda.get_device_properties(0).multi_processor_count != 110
+    ):
         return None
     tile_n, n_splits, n_thr = _FUSED_POST_PRE_SINGLE_PASS
     if (
@@ -1682,6 +1693,133 @@ class MhcPostTileLangKernel(VllmTileLangJitKernel["MhcPostTileLangKernel.Compile
         )
 
 
+@tilelang_jit
+def mhc_post_pre_rows(
+    comb,
+    previous,
+    post,
+    layer,
+    weight,
+    mixes,
+    squares,
+    residual,
+    hc: int,
+    hidden: int,
+    out_width: int,
+    n_thr: int = 128,
+    tile_n: int = 4,
+    tile_m: int = 2,
+    parts: int = 8,
+    inverse: int = 0,
+):
+    """Share projection loads across rows, preserving all original FP32 reductions."""
+    m = T.dynamic("num_tokens")
+    n_warps = n_thr // 32
+    iters = hidden // (parts * n_thr)
+    groups = out_width // tile_n
+    rows = T.ceildiv(m, tile_m)
+    comb: T.Tensor((m, hc, hc), T.float32)  # type: ignore[no-redef, valid-type]
+    previous: T.Tensor((m, hc, hidden), T.bfloat16)  # type: ignore[no-redef, valid-type]
+    post: T.Tensor((m, hc), T.float32)  # type: ignore[no-redef, valid-type]
+    layer: T.Tensor((m, hidden), T.bfloat16)  # type: ignore[no-redef, valid-type]
+    weight: T.Tensor((out_width, hc, hidden), T.float32)  # type: ignore[no-redef, valid-type]
+    mixes: T.Tensor((parts, m, out_width), T.float32)  # type: ignore[no-redef, valid-type]
+    squares: T.Tensor((parts, m), T.float32)  # type: ignore[no-redef, valid-type]
+    residual: T.Tensor((m, hc, hidden), T.bfloat16)  # type: ignore[no-redef, valid-type]
+
+    grid_x = groups if inverse else rows
+    grid_y = rows if inverse else groups
+    with T.Kernel(grid_x, grid_y, parts, threads=n_thr) as (bx, by, split):
+        row_base = (by if inverse else bx) * tile_m
+        group = bx if inverse else by
+        x_base = split * (hidden // parts)
+        tid = T.get_thread_binding()
+        warp = tid // 32
+        lane = tid % 32
+        reduce = T.alloc_shared((n_warps, tile_m, tile_n + 1), T.float32)
+
+        pm = T.alloc_local((tile_m, hc), T.float32)
+        cm = T.alloc_local((tile_m, hc, hc), T.float32)
+        y = T.alloc_local((tile_m, hc), T.float32)
+        acc = T.alloc_local((tile_m, tile_n), T.float32)
+        sq = T.alloc_local((tile_m,), T.float32)
+        T.clear(acc)
+        T.clear(sq)
+        if ENABLE_PDL:
+            T.pdl_sync()
+        for u in T.unroll(tile_m):
+            idx = T.if_then_else(row_base + u < m, row_base + u, m - 1)
+            for j in T.unroll(hc):
+                pm[u, j] = post[idx, j]
+                for k in T.unroll(hc):
+                    cm[u, k, j] = comb[idx, k, j]
+
+        for it in T.serial(iters):
+            h_idx = x_base + it * n_thr + tid
+            for u in T.unroll(tile_m):
+                idx = T.if_then_else(row_base + u < m, row_base + u, m - 1)
+                for j in T.unroll(hc):
+                    y[u, j] = pm[u, j] * layer[idx, h_idx]
+                    for k in T.unroll(hc):
+                        y[u, j] += cm[u, k, j] * previous[idx, k, h_idx]
+                if group == 0 and row_base + u < m:
+                    for j in T.unroll(hc):
+                        residual[row_base + u, j, h_idx] = y[u, j]
+                        sq[u] += y[u, j] * y[u, j]
+            for n in T.unroll(tile_n):
+                for j in T.unroll(hc):
+                    a = weight[group * tile_n + n, j, h_idx]
+                    for u in T.unroll(tile_m):
+                        acc[u, n] += a * y[u, j]
+
+        for u in T.unroll(tile_m):
+            for n in T.unroll(tile_n):
+                acc[u, n] = T.warp_reduce_sum(acc[u, n])
+            if group == 0:
+                sq[u] = T.warp_reduce_sum(sq[u])
+        if lane == 0:
+            for u in T.unroll(tile_m):
+                for n in T.unroll(tile_n):
+                    reduce[warp, u, n] = acc[u, n]
+                if group == 0:
+                    reduce[warp, u, tile_n] = sq[u]
+        T.sync_threads()
+
+        if warp == 0:
+            if lane < tile_m * tile_n and row_base + lane // tile_n < m:
+                v = T.alloc_var(T.float32, init=0.0)
+                for w in T.unroll(n_warps):
+                    v += reduce[w, lane // tile_n, lane % tile_n]
+                mixes[
+                    split, row_base + lane // tile_n, group * tile_n + lane % tile_n
+                ] = v
+            if group == 0 and lane < tile_m and row_base + lane < m:
+                v2 = T.alloc_var(T.float32, init=0.0)
+                for w in T.unroll(n_warps):
+                    v2 += reduce[w, lane, tile_n]
+                squares[split, row_base + lane] = v2
+        if ENABLE_PDL:
+            T.pdl_trigger()
+
+
+def _mhc_share_weights(key):
+    if (
+        not envs.VLLM_TK300_FP4_DECODE
+        or key is None
+        or (key.hidden_size, key.hc_mult, key.n_splits, key.tile_n, key.n_thr)
+        != (5120, 4, 8, 6, 128)
+    ):
+        return False
+    return (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+        and torch.cuda.get_device_properties(
+            torch.accelerator.current_device_index()
+        ).multi_processor_count
+        == 110
+    )
+
+
 class MhcFusedTileLangKernel(
     VllmTileLangJitKernel["MhcFusedTileLangKernel.CompileKey"]
 ):
@@ -1694,8 +1832,16 @@ class MhcFusedTileLangKernel(
         n_thr: int
 
     @staticmethod
-    def kernel() -> Any:
-        return mhc_fused_tilelang
+    def kernel(key=None) -> Any:
+        return mhc_post_pre_rows if _mhc_share_weights(key) else mhc_fused_tilelang
+
+    def launch(self, jit_impl, args, kwargs=None):
+        if jit_impl is mhc_post_pre_rows and _hc_project_maybe(
+            args, kwargs, self._warming_key is not None
+        ):
+            # The kernel launcher owns and returns all three output tensors.
+            return None
+        return super().launch(jit_impl, args, kwargs)
 
     def dispatch(  # type: ignore[override]
         self,
@@ -1785,8 +1931,12 @@ class MhcFusedTileLangKernel(
         )
         rp_out = residual_in.new_empty((n_splits, num_tokens), dtype=torch.float32)
         residual_out = residual_in.new_empty(residual_in.shape)
+        key = self.CompileKey(hidden_size, hc_mult, n_splits, tile_n, n_thr)
+        kwargs = dict(n_thr=n_thr, tile_n=tile_n)
+        if _mhc_share_weights(key):
+            kwargs.update(tile_m=3, tile_n=8, parts=n_splits, inverse=0)
         return (
-            (),
+            (key,) if envs.VLLM_TK300_FP4_DECODE else (),
             (
                 comb_mix,
                 residual_in,
@@ -1800,7 +1950,7 @@ class MhcFusedTileLangKernel(
                 hidden_size,
                 hc_mult3,
             ),
-            dict(n_thr=n_thr, tile_n=tile_n),
+            kwargs,
             (yp_out, rp_out, residual_out),
         )
 
