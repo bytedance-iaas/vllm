@@ -22,6 +22,7 @@ from typing import Annotated
 import torch
 from torch import nn
 
+from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
@@ -190,6 +191,7 @@ class DeepseekV41ForCausalLM(
             self.language_model = DeepseekV41LLMForCausalLM(
                 vllm_config=vllm_config,
                 prefix=maybe_prefix(prefix, "language_model"),
+                defer_tk300_moe_preparation=True,
             )
         # The outer mapper (see load_weights) fully resolves HF names into
         # this wrapper's namespace before AutoWeightsLoader strips the
@@ -317,6 +319,9 @@ class DeepseekV41ForCausalLM(
             lookback_token_ids=lookback_token_ids,
         )
 
+    def create_collective_lm_head(self, vllm_config: VllmConfig):
+        return self.language_model.create_collective_lm_head(vllm_config)
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
 
@@ -330,9 +335,20 @@ class DeepseekV41ForCausalLM(
         """Pre-hc_head residual stream buffer for the MTP/DSpark draft model."""
         return self.language_model.get_mtp_target_hidden_states()
 
+    @property
+    def tk300_moe_enabled(self) -> bool:
+        return self.language_model.tk300_moe_enabled
+
+    def close_tk300_moe(self) -> None:
+        self.language_model.close_tk300_moe()
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(self.hf_to_vllm_mapper.apply(weights))
+        loaded_weights = loader.load_weights(self.hf_to_vllm_mapper.apply(weights))
+        # Checkpoint shards can interleave text and vision weights. Pack raw
+        # expert weights only once all text groups have been loaded.
+        self.language_model.prepare_tk300_moe_weights()
+        return loaded_weights
 
     def get_mm_mapping(self) -> MultiModelKeys:
         """Get the module prefixes in the multimodal model."""

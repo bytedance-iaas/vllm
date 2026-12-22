@@ -13,6 +13,7 @@ import shutil
 import subprocess
 from collections.abc import Callable
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import regex as re
@@ -150,6 +151,7 @@ def _deep_gemm_nvcc_path() -> str | None:
     return shutil.which(nvcc)
 
 
+@functools.cache
 def _nvcc_version(nvcc: str) -> tuple[int, int] | None:
     """Return the (major, minor) release of `nvcc`, or None if unreadable."""
     try:
@@ -289,6 +291,45 @@ def _import_deep_gemm():
         logger.warning_once("Failed to import vendored deep_gemm: %s", e)
 
     return None
+
+
+@functools.cache
+def get_sm120_mhc_tuning():
+    """Return the optional schedule module from the selected DeepGEMM package."""
+    module = _import_deep_gemm()
+    if module is not None:
+        try:
+            return importlib.import_module(f"{module.__name__}.sm120_mhc_tuning")
+        except ImportError:
+            pass
+    return None
+
+
+@functools.cache
+def has_deep_gemm_sm120_fp4_mqa() -> bool:
+    """Check the selected package's SM120 FP4 MQA APIs and JIT assets."""
+    if not is_deep_gemm_supported():
+        return False
+    nvcc = _deep_gemm_nvcc_path()
+    version = _nvcc_version(nvcc) if nvcc is not None else None
+    if version is None or version < (13, 0):
+        return False
+    module = _import_deep_gemm()
+    module_file = getattr(module, "__file__", None)
+    if module_file is None or not all(
+        callable(getattr(module, name, None))
+        for name in (
+            "fp8_fp4_mqa_logits",
+            "fp8_fp4_paged_mqa_logits",
+            "get_paged_mqa_logits_metadata",
+        )
+    ):
+        return False
+    impls = Path(module_file).parent / "include" / "deep_gemm" / "impls"
+    return all(
+        (impls / name).is_file()
+        for name in ("sm120_fp4_mqa_logits.cuh", "sm120_fp4_paged_mqa_logits.cuh")
+    )
 
 
 def _apply_pdl(mod, enable: bool = True) -> None:
@@ -1194,6 +1235,7 @@ __all__ = [
     "fp8_fp4_mqa_logits",
     "fp8_fp4_paged_mqa_logits",
     "get_paged_mqa_logits_metadata",
+    "has_deep_gemm_sm120_fp4_mqa",
     "mqa_logits_mx_inputs",
     "mqa_logits_use_mx_scales",
     "native_next_n_supported",

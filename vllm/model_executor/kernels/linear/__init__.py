@@ -131,7 +131,9 @@ from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
     FlashInferTrtllmMxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.humming import (
+    HummingMxfp8BmmLinearKernel,
     HummingMxfp8LinearKernel,
+    has_tk300_humming_dense_schedule,
 )
 from vllm.model_executor.kernels.linear.mxfp8.marlin import (
     MarlinMxfp8LinearKernel,
@@ -351,6 +353,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         HummingInt8ScaledMMLinearKernel,
         HummingLinearKernel,
         HummingMxfp8LinearKernel,
+        HummingMxfp8BmmLinearKernel,
         HummingMxFp4LinearKernel,
         HummingMxFp6LinearKernel,
         HummingNvFp4LinearKernel,
@@ -1078,6 +1081,7 @@ def init_mxfp8_linear_kernel(
     weight_shape: tuple[int, int],
     bmm_batch_size: int | None = None,
     activation_quant_key: QuantKey | None = kMxfp8Dynamic,
+    prefer_humming_bmm: bool = False,
 ) -> Mxfp8LinearKernel:
     """Select and instantiate the best MXFP8 linear kernel for the
     current platform and `(N, K)` weight shape.
@@ -1105,8 +1109,17 @@ def init_mxfp8_linear_kernel(
             if current_platform.is_cuda()
             else []
         )
+        if (
+            prefer_humming_bmm
+            and HummingMxfp8BmmLinearKernel.is_supported()[0]
+            and HummingMxfp8BmmLinearKernel.can_implement(config)[0]
+        ):
+            possible.insert(0, HummingMxfp8BmmLinearKernel)
     else:
         possible = list(_POSSIBLE_MXFP8_KERNELS.get(platform, []))
+        if has_tk300_humming_dense_schedule(weight_shape):
+            possible.remove(HummingMxfp8LinearKernel)
+            possible.insert(0, HummingMxfp8LinearKernel)
 
     if (
         envs.VLLM_BATCH_INVARIANT

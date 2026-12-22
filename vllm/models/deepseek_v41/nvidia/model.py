@@ -135,6 +135,7 @@ from .quantization import DeferringMarlinExperts
 from .specialized_decode import records_decode_metadata, specialized_decode_config
 from .specialized_decode.ampere import is_ampere
 from .specialized_decode.hopper import is_hopper
+from .tk300_moe import TK300MoERunner, close_tk300_moe, prepare_tk300_moe
 
 if typing.TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
@@ -172,6 +173,9 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             reduce_results=reduce_results,
             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
         )
+
+    def _fused_moe_runner_cls(self) -> type[TK300MoERunner]:
+        return TK300MoERunner
 
     def defer_finalize(self) -> None:
         """Leave the routed top-k reduction to the next fused all-reduce + mHC.
@@ -234,6 +238,23 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
     path.
     """
     backend = vllm_config.attention_config.backend
+    if (
+        current_platform.is_device_capability_family(120)
+        and vllm_config.cache_config.cache_dtype == "nvfp4_ds_mla"
+    ):
+        if backend not in (
+            None,
+            AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV4,
+            AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41,
+        ) or (
+            vllm_config.parallel_config.prefill_context_parallel_size != 1
+            or vllm_config.parallel_config.decode_context_parallel_size != 1
+        ):
+            raise ValueError(
+                "DeepSeek V4.1 NVFP4 on SM120 requires "
+                "FLASHINFER_MLA_SPARSE_DSV41 and PCP=DCP=1."
+            )
+        return DeepseekV4FlashInferSM120Attention
     if is_ampere():
         # No FlashMLA or DeepGEMM build runs on SM80; its own kernels do.
         if backend is not None or (
@@ -443,7 +464,10 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_eps = config.hc_eps
         self.hc_post_alpha = 2.0
         if vllm_config.kernel_config.enable_jit_warmup and current_platform.is_cuda():
+            from vllm.model_executor.kernels.mhc.tilelang import sm120_mhc_tuning
             from vllm.model_executor.kernels.mhc.tilelang_kernels import (
+                _MHC_FUSED_TILELANG_KERNEL,
+                _SM120_MHC_POST_TILELANG_KERNEL,
                 mhc_fused_post_pre_splits,
             )
             from vllm.model_executor.kernels.mhc.warmup import (
@@ -457,8 +481,28 @@ class DeepseekV4DecoderLayer(nn.Module):
             if self.use_sequence_parallel:
                 tp_size = vllm_config.parallel_config.tensor_parallel_size
                 max_tokens = (max_tokens + tp_size - 1) // tp_size
-            if is_deep_gemm_supported():
-                hc_dim = self.hc_mult * self.hidden_size
+            hc_dim = self.hc_mult * self.hidden_size
+            tuning = sm120_mhc_tuning(self.hidden_size, self.hc_mult)
+            tuned_splits: tuple[int, ...] = ()
+            dg_splits: tuple[int, ...] = ()
+            use_deep_gemm = is_deep_gemm_supported()
+            if tuning is not None:
+                if max_tokens >= tuning.FUSED_TOKENS:
+                    _MHC_FUSED_TILELANG_KERNEL.register_warmup(
+                        vllm_config=vllm_config,
+                        hidden_size=self.hidden_size,
+                        hc_mult=self.hc_mult,
+                        tune_sm120=True,
+                    )
+                    tuned_splits += (tuning.FUSED_CONFIG[1],)
+                if max_tokens >= tuning.TILED_POST_TOKENS:
+                    _SM120_MHC_POST_TILELANG_KERNEL.register_warmup(
+                        hidden_size=self.hidden_size,
+                        hc_mult=self.hc_mult,
+                    )
+                    if use_deep_gemm:
+                        dg_splits = (tuning.PRENORM_SPLITS,)
+            if use_deep_gemm:
                 is_broadcast_layer = (
                     get_pp_group().is_first_rank and extract_layer_index(prefix) == 0
                 )
@@ -468,6 +512,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                         n=self.hc_mult * (2 + self.hc_mult),
                         k=k,
                         num_splits=compute_mhc_pre_num_splits,
+                        extra_splits=dg_splits if k == hc_dim else (),
                     )
             # The epilogue compiles per projection width and per pre-mix mode.
             # The first layer projects the broadcast embedding, so it reads one
@@ -487,6 +532,8 @@ class DeepseekV4DecoderLayer(nn.Module):
                 "extra_splits": (
                     *mhc_fused_post_pre_splits(self.hidden_size, self.hc_mult),
                     *ampere_projection_splits(),
+                    *tuned_splits,
+                    *dg_splits,
                 ),
             }
             variants = [
@@ -975,6 +1022,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.engram_layout = EngramLayout.from_config(config)
         engram_config = vllm_config.engram_config
         self.vllm_config = vllm_config
+        self.tk300_moe_runtime: typing.Any = None
         engram_prefetch_stream = (
             torch.cuda.Stream()
             if self.engram_layout is not None
@@ -1612,6 +1660,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         return False
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self.tk300_moe_runtime is not None:
+            raise RuntimeError(
+                "Reloading TK300 MegaMoE weights requires a worker restart."
+            )
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
             ("gate_up_proj", "w1", 0),
@@ -1884,9 +1936,16 @@ class DeepseekV41LLMForCausalLM(
     # The MTP draft head is not LoRA-adapted.
     lora_skip_prefixes = ["mtp."]
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        defer_tk300_moe_preparation: bool = False,
+    ):
         super().__init__()
 
+        self._defer_tk300_moe_preparation = defer_tk300_moe_preparation
         config = vllm_config.model_config.hf_config
         self.config = config
         # decode_backend=latency_specialized: a decode executor over self.model, built
@@ -1953,6 +2012,11 @@ class DeepseekV41LLMForCausalLM(
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    def create_collective_lm_head(self, vllm_config: VllmConfig):
+        from .tk300_lm_head import TK300PeerLMHead
+
+        return TK300PeerLMHead(vllm_config, self.lm_head, self.logits_processor)
 
     def compute_logits(
         self,
@@ -2034,9 +2098,26 @@ class DeepseekV41LLMForCausalLM(
         forward(); valid after each target step."""
         return getattr(self.model, "_mtp_hidden_buffer", None)
 
+    @property
+    def tk300_moe_enabled(self) -> bool:
+        return self.model.tk300_moe_runtime is not None
+
+    def close_tk300_moe(self) -> None:
+        if (runtime := self.model.tk300_moe_runtime) is not None:
+            close_tk300_moe(runtime, self.moe_mlp_layers)
+            self.model.tk300_moe_runtime = None
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        loaded_weights = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        if not self._defer_tk300_moe_preparation:
+            self.prepare_tk300_moe_weights()
+        return loaded_weights
+
+    def prepare_tk300_moe_weights(self) -> None:
+        self.model.tk300_moe_runtime = prepare_tk300_moe(
+            self.model.vllm_config, self.moe_mlp_layers
+        )
 
     def process_weights_after_loading(self) -> None:
         self.model.finalize_mhc_broadcast_weights()

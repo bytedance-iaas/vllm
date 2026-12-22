@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections import defaultdict
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
@@ -19,6 +21,8 @@ from vllm.models.deepseek_v41.decoder_replay_layers import (
 from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
+from vllm.models.deepseek_v41.nvidia.swa_metadata import fill_decode_swa_siblings
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -258,6 +262,14 @@ class DeepseekV41ModelState(DefaultModelState):
         # The replay window and the indices of the prefix-cacheable groups, from
         # the KV cache config on first use; None until then.
         self._replay: tuple[int, torch.Tensor] | None = None
+        self._swa_fusion_enabled = (
+            self.pcp_size == 1
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+            and current_platform.is_device_capability_family(120)
+        )
+        self._swa_group_source: list[list[AttentionGroup]] | None = None
+        self._swa_groups: dict[int, list[list[int]]] = {}
+        self._swa_sibling_ptrs: dict[tuple[int, ...], torch.Tensor] = {}
 
         self.decoder_replay_layers: DecoderReplayLayers | None = getattr(
             model, "decoder_replay_layers", None
@@ -298,11 +310,26 @@ class DeepseekV41ModelState(DefaultModelState):
             ) = None
         layers = self.decoder_replay_layers
         compilation_config = vllm_config.compilation_config
+        pc = vllm_config.parallel_config
+        self._mixed_replay_graph_enabled = (
+            envs.VLLM_DSV41_MIXED_REPLAY_GRAPH
+            and layers is not None
+            and compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and pc.tensor_parallel_size
+            == pc.pipeline_parallel_size
+            == pc.prefill_context_parallel_size
+            == pc.decode_context_parallel_size
+            == 1
+            and not pc.use_ubatching
+        )
         self.replay_cudagraphs: DecoderReplayCudaGraphManager | None = None
         if (
             layers is not None
             and compilation_config.cudagraph_decoder_replay
-            and compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+            and (
+                compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+                or self._mixed_replay_graph_enabled
+            )
             and is_breakable_cudagraph_enabled(compilation_config)
             and get_pp_group().is_first_rank
             # The graphs' fixed inputs hold no LoRA mapping and no None input ids.
@@ -318,7 +345,8 @@ class DeepseekV41ModelState(DefaultModelState):
             self.replay_cudagraphs = DecoderReplayCudaGraphManager(
                 vllm_config, device, layers
             )
-            layers.trim_threshold = threshold
+            if not self._mixed_replay_graph_enabled:
+                layers.trim_threshold = threshold
         self._skip_tail_min_remaining: int | None = None
         if layers is not None:
             self._skip_tail_min_remaining = _skip_tail_min_remaining(
@@ -447,17 +475,68 @@ class DeepseekV41ModelState(DefaultModelState):
                 )
             assert model_specific_attn_metadata is None
             model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
+        siblings: list[list[int]] = []
+        if (
+            not for_capture
+            and self._swa_fusion_enabled
+            and input_batch.num_reqs
+            and input_batch.num_tokens
+            and not input_batch.is_prefilling_np[: input_batch.num_reqs].any()
+        ):
+            max_query_len = input_batch.max_query_len
+            if max_query_len is None:
+                max_query_len = int(input_batch.num_scheduled_tokens.max())
+            if attn_groups is not self._swa_group_source:
+                self._swa_group_source = attn_groups
+                self._swa_groups.clear()
+            if ubatch_idx not in self._swa_groups:
+                self._swa_groups[ubatch_idx] = self._find_swa_siblings(
+                    attn_groups, ubatch_idx
+                )
+            for ids in self._swa_groups[ubatch_idx]:
+                builder = cast(
+                    DeepseekSparseSWAMetadataBuilder,
+                    attn_groups[ids[0]][0].get_metadata_builder(ubatch_idx),
+                )
+                if max_query_len <= builder.decode_threshold:
+                    siblings.append(ids)
+        skipped = {i for ids in siblings for i in ids[1:]}
+        target_groups = (
+            [[] if i in skipped else groups for i, groups in enumerate(attn_groups)]
+            if skipped
+            else attn_groups
+        )
         attn_metadata = self._build_attn_metadata(
             input_batch,
             cudagraph_mode,
             block_tables,
             slot_mappings,
-            attn_groups,
+            target_groups,
             kv_cache_config,
             for_capture=for_capture,
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
+        for first, *rest in siblings:
+            leader = attn_metadata[attn_groups[first][0].layer_names[0]]
+            filled = fill_decode_swa_siblings(
+                leader,
+                [
+                    (
+                        cast(
+                            DeepseekSparseSWAMetadataBuilder,
+                            attn_groups[i][0].get_metadata_builder(ubatch_idx),
+                        ),
+                        block_tables[i],
+                        slot_mappings[i],
+                    )
+                    for i in rest
+                ],
+                self._swa_sibling_ptrs,
+            )
+            for i, metadata in zip(rest, filled, strict=True):
+                for layer_name in attn_groups[i][0].layer_names:
+                    attn_metadata[layer_name] = metadata
         if self.decoder_replay_layers is not None:
             assert replay_start is not None
             self._prepare_replay_batch(
@@ -470,6 +549,39 @@ class DeepseekV41ModelState(DefaultModelState):
                 replay_start,
             )
         return attn_metadata
+
+    def _find_swa_siblings(
+        self,
+        attn_groups: list[list[AttentionGroup]],
+        ubatch_idx: int,
+    ) -> list[list[int]]:
+        # Only these builders use the base causal decode layout unchanged.
+        from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
+            DeepseekSparseSWAFlashInferMetadataBuilder,
+        )
+
+        by_spec: dict[tuple, list[int]] = defaultdict(list)
+        layers = self.vllm_config.compilation_config.static_forward_context
+        for i, groups in enumerate(attn_groups):
+            if len(groups) != 1 or not groups[0].metadata_builders:
+                continue
+            group = groups[0]
+            builder = group.get_metadata_builder(ubatch_idx)
+            if type(builder) is not DeepseekSparseSWAFlashInferMetadataBuilder or any(
+                getattr(layers.get(name), "is_draft_layer", False)
+                for name in group.layer_names
+            ):
+                continue
+            key = (
+                group.kv_cache_spec,
+                builder.block_size,
+                builder.window_size,
+                builder.decode_threshold,
+                builder.decode_swa_indices.shape,
+                frozenset(builder._layer_types),
+            )
+            by_spec[key].append(i)
+        return [ids for ids in by_spec.values() if len(ids) > 1]
 
     def _upload_replay_start(self, values: np.ndarray, num_reqs: int) -> torch.Tensor:
         """Copy the batch's replay starts to their device buffer."""
@@ -610,25 +722,55 @@ class DeepseekV41ModelState(DefaultModelState):
         num_tokens = int(kept_lens.sum())
         if num_padded is None:
             num_padded = num_tokens
+        vote_mixed = (
+            self._mixed_replay_graph_enabled
+            and capture_desc is None
+            and cudagraph_mode == CUDAGraphMode.NONE
+        )
+        mixed = (
+            vote_mixed
+            and not prefilling.all()
+            and bool((prefilling & (self._replay_start_np[idx_mapping_np] > 0)).any())
+        )
         dp_tokens = None
-        if self.vllm_config.parallel_config.data_parallel_size > 1:
-            needs_replay_batch, dp_tokens = self._agree_across_dp(
-                needs_replay_batch, num_padded
+        dp = self.vllm_config.parallel_config.data_parallel_size > 1
+        if dp:
+            needs_replay_batch, mixed, dp_tokens = self._agree_across_dp(
+                needs_replay_batch, num_padded, mixed if vote_mixed else None
             )
-        if not needs_replay_batch:
+        if not needs_replay_batch and not mixed:
             return
 
         cudagraphs, run_graph = self.replay_cudagraphs, None
         cg_mode = CUDAGraphMode.NONE
-        if cudagraphs is not None:
+        desc = None
+        ready = False
+        if cudagraphs is not None and (
+            not self._mixed_replay_graph_enabled or mixed or capture_desc is not None
+        ):
             # Every rank runs the graph that fits the largest rank's batch.
             dp_max_tokens = num_padded if dp_tokens is None else int(dp_tokens.max())
             desc = capture_desc or cudagraphs.dispatch(num_reqs, dp_max_tokens, None, 0)
-            if desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                num_padded, cg_mode = desc.num_tokens, desc.cg_mode
-                run_graph = cudagraphs.run
-                if dp_tokens is not None:
-                    dp_tokens.fill_(num_padded)
+            ready = desc.cg_mode == CUDAGraphMode.PIECEWISE
+            if mixed:
+                entry = cudagraphs.breakable_cg_runner.entries.get(
+                    BatchDescriptor(num_tokens=desc.num_tokens)
+                )
+                capture = entry.capture if entry is not None else None
+                ready = ready and capture is not None and capture.num_graphs > 0
+        if mixed and dp and not should_skip_dp_coordination():
+            ready = self._agree_replay_bucket(
+                desc.num_tokens if ready and desc is not None else 0
+            )
+        if ready:
+            assert desc is not None and cudagraphs is not None
+            num_padded, cg_mode = desc.num_tokens, desc.cg_mode
+            run_graph = cudagraphs.run
+            if dp_tokens is not None:
+                dp_tokens.fill_(num_padded)
+        # With no common graph, retain the existing eager trim when required.
+        if run_graph is None and not needs_replay_batch:
+            return
         dp_metadata = None
         if dp_tokens is not None:
             dp_metadata = DPMetadata.make(
@@ -798,19 +940,33 @@ class DeepseekV41ModelState(DefaultModelState):
         return kept_batch, kept_slot_mappings
 
     def _agree_across_dp(
-        self, needs_replay_batch: bool, num_tokens: int
-    ) -> tuple[bool, torch.Tensor | None]:
-        """Whether any rank needs a replay batch and, if so, each rank's token count."""
+        self, needs_replay_batch: bool, num_tokens: int, mixed: bool | None = None
+    ) -> tuple[bool, bool, torch.Tensor | None]:
+        """Agree on eager trimming, the optional mixed graph, and rank sizes."""
         parallel_config = self.vllm_config.parallel_config
-        agreed = torch.zeros(2, parallel_config.data_parallel_size, dtype=torch.int32)
-        agreed[:, parallel_config.data_parallel_rank] = torch.tensor(
-            [needs_replay_batch, num_tokens]
+        values = [int(needs_replay_batch), num_tokens]
+        if mixed is not None:
+            values.append(int(mixed))
+        agreed = torch.zeros(
+            len(values), parallel_config.data_parallel_size, dtype=torch.int32
         )
+        agreed[:, parallel_config.data_parallel_rank] = torch.tensor(values)
         if not should_skip_dp_coordination():
             dist.all_reduce(agreed, group=get_dp_group().cpu_group)
-        if not agreed[0].any():
-            return False, None
-        return True, agreed[1]
+        needs_replay_batch = bool(agreed[0].any())
+        mixed = mixed is not None and bool(agreed[2].any())
+        return (
+            needs_replay_batch,
+            mixed,
+            agreed[1] if needs_replay_batch or mixed else None,
+        )
+
+    def _agree_replay_bucket(self, local_bucket: int) -> bool:
+        pc = self.vllm_config.parallel_config
+        buckets = torch.zeros(pc.data_parallel_size, dtype=torch.int32)
+        buckets[pc.data_parallel_rank] = local_bucket
+        dist.all_reduce(buckets, group=get_dp_group().cpu_group)
+        return local_bucket > 0 and bool((buckets == local_bucket).all())
 
     def _init_replay_attn_groups(
         self,

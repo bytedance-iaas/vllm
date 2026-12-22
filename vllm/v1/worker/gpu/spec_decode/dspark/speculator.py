@@ -29,6 +29,7 @@ across TP ranks: each rank runs the Markov loop only for the requests it owns
 
 from typing import Any
 
+import numpy as np
 import torch
 
 from vllm.config import VllmConfig
@@ -39,6 +40,15 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.batch_shard import (
     all_to_all_vocab_shards,
     batch_sharded_sampling_enabled,
@@ -47,8 +57,21 @@ from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
+from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
+
+
+def _trailing_context_rows(
+    query_start_loc: np.ndarray, window: int
+) -> np.ndarray | None:
+    lens = np.diff(query_start_loc)
+    if lens.size == 0 or lens.max() <= window:
+        return None
+    keep = np.minimum(lens, window)
+    window_start = query_start_loc[1:] - keep
+    kept_start = np.cumsum(keep) - keep
+    return np.repeat(window_start - kept_start, keep) + np.arange(int(keep.sum()))
 
 
 class DSparkSpeculator(DFlashSpeculator):
@@ -89,6 +112,36 @@ class DSparkSpeculator(DFlashSpeculator):
 
         # Whether the markov bias is fused into the Gumbel sample kernel.
         self._fuse_markov_bias: bool = False
+
+        self.collective_lm_head = None
+
+    def bind_collective_lm_head(self, head) -> None:
+        # Only DeepSeek-V4.1's full-vocabulary draft with the same head can
+        # reuse the already-packed target projection.
+        if (
+            self._draft_topk is None
+            and getattr(self.model, "lm_head", None) is head.head
+        ):
+            self.collective_lm_head = head
+
+    def capture(self) -> None:
+        set_capturing = getattr(self.model, "set_tk300_moe_capturing", None)
+        if set_capturing is not None:
+            set_capturing(True)
+        try:
+            super().capture()
+        finally:
+            if set_capturing is not None:
+                set_capturing(False)
+
+    def shutdown(self) -> None:
+        # Release graphs before deregistering the draft's native windows.
+        self.query_cudagraph_manager = None
+        self.collective_lm_head = None
+        close_moe = getattr(getattr(self, "model", None), "close_tk300_moe", None)
+        if close_moe is not None:
+            close_moe()
+        super().shutdown()
 
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
@@ -175,6 +228,84 @@ class DSparkSpeculator(DFlashSpeculator):
             self.use_acceptance_estimator = False
         return model
 
+    def set_attn(
+        self,
+        model_state: ModelState,
+        kv_cache_config: KVCacheConfig,
+        block_tables: BlockTables,
+        target_input_buffers: InputBuffers,
+        target_attn_groups: list[list[AttentionGroup]],
+        kernel_block_sizes: list[int],
+    ) -> None:
+        super().set_attn(
+            model_state,
+            kv_cache_config,
+            block_tables,
+            target_input_buffers,
+            target_attn_groups,
+            kernel_block_sizes,
+        )
+        self.context_window: int | None = None
+        transfer = self.vllm_config.kv_transfer_config
+        draft_groups = [
+            kv_cache_config.kv_cache_groups[gid]
+            for gid in self.draft_kv_cache_group_ids
+        ]
+        windows = [
+            params.sliding_window
+            if isinstance(params, SlidingWindowManager.Params)
+            else None
+            for params in (group.manager_config.params for group in draft_groups)
+        ]
+        window = windows[0] if windows else None
+        if (
+            isinstance(window, int)
+            and window >= self.num_speculative_steps + 1
+            and len(set(windows)) == 1
+            and self.vllm_config.cache_config.swa_bounded_replay
+            and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and not any(
+                group.prefix_cacheable
+                or (
+                    group.enable_kv_transfer
+                    and transfer is not None
+                    and transfer.is_kv_producer
+                )
+                for group in draft_groups
+            )
+        ):
+            # Retain the allocator's rejection margin where it has one.
+            tails = [window]
+            for group in draft_groups:
+                params = group.manager_config.params
+                if isinstance(params, DFlashSlidingWindowManager.Params):
+                    tails.append(params.tail_tokens + params.extra_retained_tokens)
+                elif isinstance(params, SlidingWindowManager.Params):
+                    tails.append(window + params.extra_retained_tokens)
+            self.context_window = max(tails)
+            self._context_row_pool = UvaBufferPool(self.max_num_tokens, torch.int64)
+
+    def _context_rows(self, input_batch: InputBatch) -> torch.Tensor | None:
+        """Keep only scheduled rows within each request's draft context window.
+
+        Adaptive verification shortens leading Decode requests only. Their query
+        lengths already fit the window, so CPU boundaries remain valid here.
+        """
+        if (
+            self.context_window is None
+            or input_batch.num_reqs == 0
+            or (
+                input_batch.max_query_len is not None
+                and input_batch.max_query_len <= self.context_window
+            )
+        ):
+            return None
+        rows = _trailing_context_rows(
+            input_batch.query_start_loc_np[: input_batch.num_reqs + 1],
+            self.context_window,
+        )
+        return None if rows is None else self._context_row_pool.copy_to_uva(rows)
+
     def supports_batch_sharded_draft_logits(self) -> bool:
         # A model's own sample_sequential kernels write the full-size cache.
         return not hasattr(self.model, "sample_sequential")
@@ -247,7 +378,13 @@ class DSparkSpeculator(DFlashSpeculator):
             return self.model.markov_step(prev, draft_hidden, state)
         return self.model.markov_embed(prev), None
 
-    def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
+    def _sample_sequential(
+        self,
+        num_reqs: int,
+        head_hidden: torch.Tensor,
+        *,
+        use_collective_lm_head: bool = False,
+    ) -> None:
         if self._draft_topk is not None:
             self._sample_sequential_topk(num_reqs, head_hidden)
             return
@@ -266,7 +403,13 @@ class DSparkSpeculator(DFlashSpeculator):
         # Per-(req, position) head hidden, ordered (req, step).
         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
         # Draft-vocab logits; sampled ids are remapped to target vocab below.
-        base_logits = self.model.compute_draft_logits(sample_hidden)
+        if use_collective_lm_head and self.collective_lm_head is not None:
+            # A FULL draft graph uses the DP-agreed padded request count.
+            # The target and draft run on the same ordered execution stream.
+            normalized = self.model.model.norm(sample_hidden)
+            base_logits = self.collective_lm_head.project_graph(normalized, num_sample)
+        else:
+            base_logits = self.model.compute_draft_logits(sample_hidden)
         vocab_size = base_logits.shape[-1]
         base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
 
@@ -506,4 +649,14 @@ class DSparkSpeculator(DFlashSpeculator):
         if self._sharded_sequential_comm is not None:
             self._sample_sequential_sharded(num_reqs, head_hidden)
         else:
-            self._sample_sequential(num_reqs, head_hidden)
+            self._sample_sequential(
+                num_reqs,
+                head_hidden,
+                use_collective_lm_head=(
+                    cudagraph_runtime_mode == CUDAGraphMode.FULL
+                    and num_tokens_across_dp is not None
+                    and self.collective_lm_head is not None
+                    and num_reqs * self.num_speculative_steps
+                    <= self.collective_lm_head.max_rows
+                ),
+            )

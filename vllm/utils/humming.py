@@ -99,14 +99,16 @@ _EXPORTS: dict[str, str] = {
 
 def create_humming_locks(device: torch.device | str) -> torch.Tensor:
     device = torch.device(device)
-    device_index = device.index
-    if device_index is None:
-        device_index = torch.accelerator.current_device_index()
-    return torch.zeros(
-        num_compute_units(device_index) * 8,
-        dtype=torch.int32,
-        device=device,
-    )
+    try:
+        from humming.ops.launcher import get_stream_k_locks_numel
+    except ImportError:
+        device_index = device.index
+        if device_index is None:
+            device_index = torch.accelerator.current_device_index()
+        num_locks = num_compute_units(device_index) * 8
+    else:
+        num_locks = get_stream_k_locks_numel(device)
+    return torch.zeros(num_locks, dtype=torch.int32, device=device)
 
 
 def __getattr__(name: str) -> Any:

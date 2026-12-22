@@ -875,6 +875,26 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         return self._kv_cache_config.transfer_group_ids
 
+    def get_local_cache_hit_limit_for_replay(self, request: "Request") -> int | None:
+        params = request.kv_transfer_params
+        num_prompt_tokens = len(request.prompt_token_ids or ())
+        if (
+            not self._kv_transfer_config.is_kv_consumer
+            or num_prompt_tokens < 2
+            or request.num_output_tokens
+            or request.skip_reading_external_kv
+            or not params
+            or not params.get("do_remote_prefill")
+            or not all(
+                params.get(key)
+                for key in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
+            )
+        ):
+            return None
+        # The producer stops at N - 1. Leave part of that prefix to load so
+        # Mooncake imports the sliding-window KV along with the missing blocks.
+        return num_prompt_tokens - 2
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
@@ -1361,9 +1381,11 @@ class MooncakeConnectorScheduler:
 
         assert not self.is_kv_consumer
 
-        if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
-            # Also include the case of a P/D Prefill request with immediate
-            # block free (eg abort). Stop tracking this request.
+        # The prefill probe can sample EOS after computing all prompt KV.
+        if request.status not in (
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_STOPPED,
+        ):
             self._reqs_not_processed.add(params["transfer_id"])
             return False, None
 
@@ -1608,6 +1630,23 @@ class MooncakeConnectorWorker:
         self._heartbeat_decoder = msgspec.msgpack.Decoder(MooncakeLeaseHeartbeat)
 
     def _sync_block_size_with_kernel(self) -> None:
+        # A packed group can have smaller compute views inside its manager
+        # pages. The connector transfers the original views, one page per ID.
+        layout = self.cache_config.get_resolved_kv_cache_layout()
+        manager_sizes = {
+            group.block_size
+            for group in self.kv_cache_config.transfer_groups
+            if any(
+                isinstance(spec, AttentionSpec)
+                for spec in group.kv_cache_specs.values()
+            )
+        }
+        self._native_mixed_transfer_pages = (
+            layout.is_block_outermost and len(manager_sizes) > 1
+        )
+        if self._native_mixed_transfer_pages:
+            return
+
         # When speculative decoding (e.g. Eagle) is enabled, the main model
         # and draft model may use different attention backends with different
         # physical block sizes. Pick the common (smallest) block size so that
@@ -1893,11 +1932,15 @@ class MooncakeConnectorWorker:
                     expired_reqs.append(d_req_id)
                     continue
                 # This req is not enqueued in P side yet, create it here.
+                timeout = envs.VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT
                 self.reqs_need_send[transfer_id] = SendBlockMeta(
                     p_req_id="",
                     transfer_id=transfer_id,
                     local_block_ids=[],
                     ready=asyncio.Event(),
+                    expire_time=time.perf_counter() + timeout
+                    if timeout > 0
+                    else float("inf"),
                 )
             send_meta = self.reqs_need_send[transfer_id]
             pending_reqs[d_req_id] = send_meta
@@ -1958,11 +2001,12 @@ class MooncakeConnectorWorker:
                 else MooncakeXferResponseStatus.FINISH
             )
             ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
+            expired = []
             for task in done:
                 d_req_id, send_meta = task.result()
                 del pending_reqs[d_req_id]
-                # Do we still in reqs_need_send (not expired)?
-                if send_meta.transfer_id in self.reqs_need_send:
+                # An expired placeholder may already have been replaced by P.
+                if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
                     # Mark it sending to avoid expiration.
                     send_meta.sending += 1
                     if not send_meta.need_send:
@@ -1971,7 +2015,7 @@ class MooncakeConnectorWorker:
                         )
                     ready_reqs.append((d_req_id, send_meta))
                 else:
-                    # Otherwise (expired, very unlikely), just forget it.
+                    expired.append(d_req_id)
                     logger.warning(
                         "Request %s expired before sending on P side.", d_req_id
                     )
@@ -1988,6 +2032,10 @@ class MooncakeConnectorWorker:
                 local_regions,
                 remote_regions,
             )
+            if expired:
+                err_reqs = [*err_reqs, *expired]
+                expiry_error = "KV expired on P side before the pull."
+                err_msg = f"{err_msg}; {expiry_error}" if err_msg else expiry_error
             err_req_set = set(err_reqs)
             ok_ready_reqs = [
                 (d_req_id, send_meta)
@@ -2498,6 +2546,27 @@ class MooncakeConnectorWorker:
             storage = cache.untyped_storage()
             storage_addr = storage.data_ptr()
             host_group = self.kv_cache_config.transfer_groups[group_index].host_resident
+            if (
+                self._native_mixed_transfer_pages
+                and isinstance(layer_spec, AttentionSpec)
+                and layer_spec.has_layer_views
+            ):
+                expected_blocks = (
+                    self.kv_cache_config.hisparse_host_num_blocks
+                    if host_group
+                    else self.kv_cache_config.num_blocks
+                )
+                if (
+                    cache.ndim != 4
+                    or cache.shape[0] != expected_blocks
+                    or cache.shape[-2] != layer_spec.num_states
+                ):
+                    raise ValueError(
+                        "Mooncake mixed packed KV transfer requires native physical "
+                        f"pages: {layer_name} has shape {tuple(cache.shape)}, expected "
+                        f"{expected_blocks} pages with {layer_spec.num_states} "
+                        f"states each for group {group_index}."
+                    )
             if not (skip_host and host_group) and storage_addr not in seen_storage_ptrs:
                 seen_storage_ptrs.add(storage_addr)
                 kv_data_ptrs.append(storage_addr)
@@ -2730,6 +2799,12 @@ class MooncakeConnectorWorker:
         # Scan every entry: renewals move deadlines, so the map is not in
         # expiry order.
         for transfer_id, send_meta in self.reqs_need_send.items():
+            if not send_meta.p_req_id and send_meta.expire_time < now:
+                # No P request owns any blocks. Wake the waiting pulls so they
+                # report expiry, without publishing a producer completion.
+                expired_transfer_id.append(transfer_id)
+                send_meta.ready.set()
+                continue
             if (
                 send_meta.p_req_id
                 and send_meta.expire_time < now
@@ -3206,6 +3281,11 @@ class MooncakeConnectorWorker:
                         local_block_ids=[],
                         ready=asyncio.Event(),
                     )
+                else:
+                    send_meta = self.reqs_need_send[transfer_id]
+                    if not send_meta.p_req_id:
+                        send_meta.p_req_id = p_req_id
+                        send_meta.expire_time = float("inf")
         for transfer_id in metadata.reqs_not_processed:
             aborted_meta = self.reqs_need_send.pop(transfer_id, None)
             if aborted_meta is not None:

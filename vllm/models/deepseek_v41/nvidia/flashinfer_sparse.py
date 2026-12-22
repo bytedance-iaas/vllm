@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek V4 FlashInfer sparse MLA backend."""
 
+from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
@@ -9,6 +11,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context
+from vllm.models.deepseek_v4.common.ops.cache_utils import remap_flashinfer_index
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
     get_flashinfer_dsv4_workspace,
     packed_block_span,
@@ -33,6 +36,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
@@ -45,6 +49,112 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+
+
+@cache
+def _cake_mixed_supported_heads() -> tuple[int, ...]:
+    try:
+        from flashinfer.mla import cake_sparse_mla_sm120_dsv41_mixed_supported_heads
+    except ImportError:
+        return ()
+    return tuple(cake_sparse_mla_sm120_dsv41_mixed_supported_heads())
+
+
+def _cake_row_pages(pool: torch.Tensor, block_span: int) -> torch.Tensor:
+    num_pages, page_size, record_bytes = pool.shape
+    # Inline records and Cake's footer format agree for one-row pages.
+    num_rows = (num_pages - 1) * block_span + page_size
+    return pool.as_strided((num_rows, 1, record_bytes), (record_bytes, record_bytes, 1))
+
+
+@triton.jit
+def _remap_cake_pool(
+    indices, remapped, n, offset, page: tl.constexpr, span: tl.constexpr
+):
+    slots = tl.load(indices + offset, offset < n, other=-1)
+    tl.store(remapped + offset, remap_flashinfer_index(slots, page, span), offset < n)
+
+
+@triton.jit
+def _remap_cake_indices(
+    swa_indices,
+    swa_rows,
+    extra_indices,
+    extra_rows,
+    num_swa,
+    num_extra,
+    swa_page: tl.constexpr,
+    swa_span: tl.constexpr,
+    extra_page: tl.constexpr,
+    extra_span: tl.constexpr,
+    remap_swa: tl.constexpr,
+    remap_extra: tl.constexpr,
+    tile: tl.constexpr,
+):
+    offsets = tl.program_id(0) * tile + tl.arange(0, tile)
+    if remap_swa and remap_extra:
+        if tl.program_id(1) == 0:
+            _remap_cake_pool(
+                swa_indices, swa_rows, num_swa, offsets, swa_page, swa_span
+            )
+        else:
+            _remap_cake_pool(
+                extra_indices, extra_rows, num_extra, offsets, extra_page, extra_span
+            )
+    elif remap_swa:
+        _remap_cake_pool(swa_indices, swa_rows, num_swa, offsets, swa_page, swa_span)
+    else:
+        _remap_cake_pool(
+            extra_indices, extra_rows, num_extra, offsets, extra_page, extra_span
+        )
+
+
+def _prepare_cake_indices(
+    swa_indices: torch.Tensor,
+    swa_page: int,
+    swa_span: int,
+    extra_indices: torch.Tensor | None,
+    extra_page: int,
+    extra_span: int,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    num_swa = swa_indices.numel() if swa_page != swa_span else 0
+    num_extra = (
+        extra_indices.numel()
+        if extra_indices is not None and extra_page != extra_span
+        else 0
+    )
+    if not (num_swa or num_extra):
+        return swa_indices, extra_indices
+
+    swa_rows = swa_indices
+    if num_swa:
+        swa_indices = swa_indices.contiguous()
+        swa_rows = torch.empty_like(swa_indices)
+    extra_rows = extra_indices
+    if num_extra:
+        assert extra_indices is not None
+        extra_indices = extra_indices.contiguous()
+        extra_rows = torch.empty_like(extra_indices)
+
+    tile = 256
+    _remap_cake_indices[
+        (triton.cdiv(max(num_swa, num_extra), tile), 2 if num_swa and num_extra else 1)
+    ](
+        swa_indices,
+        swa_rows,
+        extra_indices,
+        extra_rows,
+        num_swa,
+        num_extra,
+        swa_page,
+        swa_span,
+        extra_page,
+        extra_span,
+        bool(num_swa),
+        bool(num_extra),
+        tile,
+    )
+    return swa_rows, extra_rows
 
 
 class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
@@ -60,10 +170,16 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
         "fp8",
         "fp8_e4m3",
         "fp8_ds_mla",
+        "nvfp4_ds_mla",
     ]
 
     @staticmethod
-    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: KVCacheSpec | None = None,
+    ) -> list[int | MultipleOf]:
+        if getattr(kv_cache_spec, "cache_dtype_str", None) == "nvfp4_ds_mla":
+            # Cake can consume the manager's native pages.
+            return [MultipleOf(32)]
         # SM12x kernels only instantiate 64-token sparse-MLA blocks (128
         # trips the block_kv assert, #59203).
         if current_platform.is_device_capability_family(120):
@@ -113,7 +229,7 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
                 return "kv_cache_dtype not supported"
             return None
         if device_capability.major == 12:
-            if kv_cache_dtype not in ("fp8", "fp8_e4m3", "fp8_ds_mla"):
+            if kv_cache_dtype not in ("fp8", "fp8_e4m3", "fp8_ds_mla", "nvfp4_ds_mla"):
                 return "kv_cache_dtype not supported"
             from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
 
@@ -122,6 +238,8 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
                     "FLASHINFER_MLA_SPARSE_DSV4 SM120 requires FlashInfer's "
                     "sparse MLA decode API"
                 )
+            if kv_cache_dtype == "nvfp4_ds_mla" and not _cake_mixed_supported_heads():
+                return "DeepSeek V4.1 NVFP4 on SM120 requires FlashInfer mixed Cake"
             return None
         return "FLASHINFER_MLA_SPARSE_DSV4 requires SM10x or SM12x"
 
@@ -572,6 +690,65 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
             )
 
 
+@dataclass
+class _SM120DecodeTopk:
+    indices: torch.Tensor
+    unmasked_lens: torch.Tensor
+    lens_by_swa: dict[int, torch.Tensor]
+
+
+def _get_sm120_decode_topk(
+    local_topk: torch.Tensor,
+    swa: "DeepseekSparseSWAMetadata",
+    compressed: DeepseekV4FlashMLAMetadata,
+    compress_ratio: int,
+    index_source: int,
+    kv_source: int,
+    *,
+    is_index_source: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    assert swa.is_valid_token is not None and swa.token_to_req_indices is not None
+    num_tokens = swa.num_decode_tokens
+    block_span = compressed.block_size // compress_ratio
+    cache: dict[tuple[int, ...], _SM120DecodeTopk] = (
+        get_forward_context().additional_kwargs.setdefault(
+            "dsv41_sm120_decode_topk", {}
+        )
+    )
+    # The producer refreshes the shared input, including between warmup and
+    # capture in the same forward context.
+    if is_index_source:
+        cache.clear()
+    key = (
+        index_source,
+        kv_source,
+        id(local_topk),
+        id(compressed),
+        block_span,
+        swa.num_decodes,
+        num_tokens,
+        swa.token_to_req_indices.data_ptr(),
+    )
+    table = cache.get(key)
+    valid = swa.is_valid_token[:num_tokens]
+    swa_group = id(swa)
+    if table is None:
+        unmasked_lens = local_topk.new_empty(num_tokens, dtype=torch.int32)
+        indices, lens = compute_global_topk_indices_and_lens(
+            local_topk[:num_tokens],
+            swa.token_to_req_indices,
+            compressed.block_table[: swa.num_decodes],
+            block_span,
+            valid,
+            unmasked_lens_out=unmasked_lens,
+        )
+        cache[key] = _SM120DecodeTopk(indices, unmasked_lens, {swa_group: lens})
+        return indices, lens
+    if swa_group not in table.lens_by_swa:
+        table.lens_by_swa[swa_group] = torch.where(valid, table.unmasked_lens, 0)
+    return table.indices, table.lens_by_swa[swa_group]
+
+
 class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
     """DeepSeek V4 sparse MLA attention through FlashInfer's SM120 kernels."""
 
@@ -602,15 +779,25 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         super().__init__(vllm_config, *args, **kwargs)
         from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120_config
 
-        required_topk = required_sm120_sparse_topk(vllm_config, self.window_size)
-        if not has_flashinfer_sparse_mla_sm120_config(self.padded_heads, required_topk):
-            raise RuntimeError(
-                "FLASHINFER_MLA_SPARSE_DSV4 on SM120 requires a FlashInfer "
-                "DSV4 sparse MLA decode specialization for "
-                f"(num_q_heads={self.padded_heads}, top_k={required_topk}). "
-                "Install a FlashInfer build containing "
-                "flashinfer-ai/flashinfer#4380."
-            )
+        self.use_nvfp4_cake = self.kv_cache_dtype == "nvfp4_ds_mla"
+        if self.use_nvfp4_cake:
+            if self.padded_heads not in _cake_mixed_supported_heads():
+                raise RuntimeError(
+                    "DeepSeek V4.1 NVFP4 on SM120 requires FlashInfer mixed Cake "
+                    f"support for {self.padded_heads} query heads."
+                )
+        else:
+            required_topk = required_sm120_sparse_topk(vllm_config, self.window_size)
+            if not has_flashinfer_sparse_mla_sm120_config(
+                self.padded_heads, required_topk
+            ):
+                raise RuntimeError(
+                    "FLASHINFER_MLA_SPARSE_DSV4 on SM120 requires a FlashInfer "
+                    "DSV4 sparse MLA decode specialization for "
+                    f"(num_q_heads={self.padded_heads}, top_k={required_topk}). "
+                    "Install a FlashInfer build containing "
+                    "flashinfer-ai/flashinfer#4380."
+                )
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe(
             self._o_proj_block_size
         )
@@ -747,6 +934,58 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             q = padded_query
         return q.contiguous()
 
+    def _forward_nvfp4_cake(
+        self,
+        q: torch.Tensor,
+        output: torch.Tensor,
+        swa: torch.Tensor,
+        swa_indices: torch.Tensor,
+        swa_lens: torch.Tensor,
+        extra: torch.Tensor | None,
+        extra_indices: torch.Tensor | None,
+        extra_lens: torch.Tensor | None,
+    ) -> None:
+        swa_page = swa.shape[1]
+        swa_span = packed_block_span(swa)
+        swa = _cake_row_pages(swa, swa_span)
+        extra_page = extra_span = 0
+        if extra is not None:
+            assert extra_indices is not None and extra_lens is not None
+            extra_page = extra.shape[1]
+            extra_span = packed_block_span(extra)
+            extra = _cake_row_pages(extra, extra_span)
+        swa_indices, extra_indices = _prepare_cake_indices(
+            swa_indices, swa_page, swa_span, extra_indices, extra_page, extra_span
+        )
+        workspace = self._get_workspace(q.device)
+        # Mixed Cake can use up to 16 splits. Reserve room for all BF16
+        # partials, their FP32 LSEs, the final LSE, and alignment padding.
+        bytes_per_row = q.shape[1] * (16 * (q.shape[2] * q.element_size() + 4) + 4)
+        chunk_rows = min(128, (workspace.numel() - 48) // bytes_per_row)
+        assert chunk_rows > 0
+        for start in range(0, q.shape[0], chunk_rows):
+            rows = slice(start, start + chunk_rows)
+            flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+                query=q[rows],
+                swa_kv_cache=swa,
+                workspace_buffer=workspace,
+                sparse_indices=swa_indices[rows],
+                compressed_kv_cache=extra,
+                out=output[rows],
+                bmm1_scale=self.scale,
+                sinks=self.attn_sink,
+                kv_layout="NHD",
+                swa_topk_lens=swa_lens[rows],
+                extra_sparse_indices=extra_indices[rows]
+                if extra_indices is not None
+                else None,
+                extra_sparse_topk_lens=extra_lens[rows]
+                if extra_lens is not None
+                else None,
+                backend="cake",
+                kv_cache_format="fp8_dsv41_fp4_ca",
+            )
+
     def _forward_decode(
         self,
         q: torch.Tensor,
@@ -756,7 +995,6 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         swa_only: bool,
         output: torch.Tensor,
     ) -> None:
-        num_decodes = swa_metadata.num_decodes
         num_decode_tokens = swa_metadata.num_decode_tokens
 
         extra_sparse_indices = None
@@ -775,14 +1013,16 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                     "Compressed-layer decode requires top-k indices from the indexer."
                 )
             # Local indices filled by the index-source layer's indexer.
-            is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
-            block_size = attn_metadata.block_size // self.compress_ratio
-            global_indices, extra_sparse_lengths = compute_global_topk_indices_and_lens(
-                self.topk_indices_buffer[:num_decode_tokens],
-                swa_metadata.token_to_req_indices,
-                attn_metadata.block_table[:num_decodes],
-                block_size,
-                is_valid,
+            assert self.index_source_layer_id is not None
+            assert self.kv_source_layer_id is not None
+            global_indices, extra_sparse_lengths = _get_sm120_decode_topk(
+                self.topk_indices_buffer,
+                swa_metadata,
+                attn_metadata,
+                self.compress_ratio,
+                self.index_source_layer_id,
+                self.kv_source_layer_id,
+                is_index_source=self.is_index_source,
             )
             extra_sparse_indices = global_indices.view(num_decode_tokens, 1, -1)
 
@@ -791,6 +1031,18 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         assert swa_indices is not None
         assert swa_lens is not None
         q = self._prepare_query(q, output)
+        if self.use_nvfp4_cake:
+            self._forward_nvfp4_cake(
+                q,
+                output,
+                self.swa_cache_layer.kv_cache,
+                swa_indices,
+                swa_lens,
+                kv_cache,
+                extra_sparse_indices,
+                extra_sparse_lengths,
+            )
+            return
         swa_cache = self._as_sparse_cache(self.swa_cache_layer.kv_cache)
         extra_cache = self._as_sparse_cache(kv_cache) if kv_cache is not None else None
         if extra_cache is not None and extra_sparse_indices is None:
@@ -871,6 +1123,18 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         assert swa_metadata.prefill_swa_lens is not None
 
         q = self._prepare_query(q, output)
+        if self.use_nvfp4_cake:
+            self._forward_nvfp4_cake(
+                q[:num_prefill_tokens],
+                output[:num_prefill_tokens],
+                swa_k_cache,
+                swa_metadata.prefill_swa_indices,
+                swa_metadata.prefill_swa_lens,
+                compressed_k_cache,
+                extra_sparse_indices,
+                extra_sparse_lengths,
+            )
+            return
         swa_kv_paged = self._as_sparse_cache(swa_k_cache)
         if swa_only:
             extra_kv_paged = None

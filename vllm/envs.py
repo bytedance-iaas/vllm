@@ -286,6 +286,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
+    VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT: int = 0
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
     VLLM_LOOPBACK_IP: str = ""
@@ -327,6 +328,13 @@ if TYPE_CHECKING:
     VLLM_DEBUG_WORKSPACE: bool = False
     VLLM_DISABLE_SHARED_EXPERTS_STREAM: bool = False
     VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION: bool = False
+    VLLM_TK300_IAAS_MEGA_MOE: bool = False
+    VLLM_TK300_HUMMING_PROJECTIONS: bool = False
+    VLLM_TK300_MHC_TUNING: bool = False
+    VLLM_TK300_PEER_LM_HEAD: bool = False
+    VLLM_TK300_FLASHINFER_CANDIDATE: bool = False
+    VLLM_TK300_DP_VERIFY_TUNING: bool = False
+    VLLM_DSV41_MIXED_REPLAY_GRAPH: bool = False
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: int = 0
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
@@ -2052,6 +2060,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT": lambda: int(
         os.getenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "480")
     ),
+    # Optional lifetime of a D-first pull before any P request claims it.
+    "VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT": lambda: int(
+        os.getenv("VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT", "0")
+    ),
     # If set, it means we pre-downloaded cubin files and flashinfer will
     # read the cubin files directly.
     "VLLM_HAS_FLASHINFER_CUBIN": lambda: bool(
@@ -2261,6 +2273,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SM100 kernel as the routed FP4 experts.
     "VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION": lambda: bool(
         int(os.getenv("VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION", "0"))
+    ),
+    "VLLM_TK300_IAAS_MEGA_MOE": lambda: os.getenv("VLLM_TK300_IAAS_MEGA_MOE") == "1",
+    "VLLM_TK300_HUMMING_PROJECTIONS": lambda: (
+        os.getenv("VLLM_TK300_HUMMING_PROJECTIONS") == "1"
+    ),
+    "VLLM_TK300_MHC_TUNING": lambda: os.getenv("VLLM_TK300_MHC_TUNING") == "1",
+    "VLLM_TK300_PEER_LM_HEAD": lambda: os.getenv("VLLM_TK300_PEER_LM_HEAD") == "1",
+    "VLLM_TK300_FLASHINFER_CANDIDATE": lambda: (
+        os.getenv("VLLM_TK300_FLASHINFER_CANDIDATE") == "1"
+    ),
+    "VLLM_TK300_DP_VERIFY_TUNING": lambda: (
+        os.getenv("VLLM_TK300_DP_VERIFY_TUNING") == "1"
+    ),
+    "VLLM_DSV41_MIXED_REPLAY_GRAPH": lambda: (
+        os.getenv("VLLM_DSV41_MIXED_REPLAY_GRAPH") == "1"
     ),
     # Size cap for the lm_head skinny-GEMM (wvSplitK) weight guard: weights
     # larger than this skip the skinny path at 1 < n <= 5 (see

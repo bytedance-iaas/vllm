@@ -701,6 +701,16 @@ class Scheduler(SchedulerInterface):
         self, request: Request, max_cache_hit_length: int | None = None
     ) -> tuple[KVCacheBlocks, int, int, bool]:
         connector = self.connector
+        if connector is not None and self.prefix_replay_tokens:
+            replay_limit = connector.get_local_cache_hit_limit_for_replay(request)
+            if (
+                replay_limit is not None
+                and (
+                    max_cache_hit_length is None or replay_limit < max_cache_hit_length
+                )
+                and self._load_restores_replay_window(request)
+            ):
+                max_cache_hit_length = replay_limit
         if connector is not None and connector.supports_divergent_local_hybrid_hits:
             return self.kv_cache_manager.get_computed_blocks_for_connector(
                 request, max_cache_hit_length

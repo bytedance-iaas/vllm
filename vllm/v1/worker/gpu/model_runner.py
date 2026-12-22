@@ -362,6 +362,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.sampler: Sampler | None = None
         self.rejection_sampler: RejectionSampler | None = None
         self.batch_sharder: BatchSharder | None = None
+        self.collective_lm_head = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
         self.cudagraph_manager: ModelCudaGraphManager | None = None
@@ -463,6 +464,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             format_gib(m.consumed_memory),
             time_after_load - time_before_load,
         )
+
+        if envs.VLLM_TK300_PEER_LM_HEAD:
+            create_head = getattr(self.model, "create_collective_lm_head", None)
+            if create_head is None:
+                raise ValueError("TK300 peer LM head requires DeepSeek V4.1")
+            self.collective_lm_head = create_head(self.vllm_config)
+            bind_draft_head = getattr(self.speculator, "bind_collective_lm_head", None)
+            if bind_draft_head is not None:
+                bind_draft_head(self.collective_lm_head)
 
         self.model_state = init_model_state(
             self.vllm_config, self.model, self.encoder_cache, self.device
@@ -638,6 +648,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def on_target_weights_replaced(self) -> None:
         # Called whenever the target's weights are replaced (reload, weight
         # transfer), so draft weights derived from them must follow.
+        if self.collective_lm_head is not None:
+            self.collective_lm_head.repack_weight()
         draft_model = self.get_draft_model()
         if draft_model is not None:
             with set_current_vllm_config(self.vllm_config):
@@ -657,6 +669,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """Reload weights in place."""
         vllm_config = self.vllm_config
         model = self.get_model()
+        if getattr(model, "tk300_moe_enabled", False):
+            raise RuntimeError(
+                "Reloading TK300 MegaMoE weights requires a worker restart."
+            )
         reload_weights(
             vllm_config, model, weights_iterator, weights_path, is_checkpoint_format
         )
@@ -923,6 +939,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
+        idle_dp_rank: bool = False,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if skip_attn and not is_profile:
@@ -1019,6 +1036,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.execute_model_state = None
 
         self.step_timing.forward_end()
+
+        if idle_dp_rank and self.collective_lm_head is not None:
+            assert hidden_states is not None
+            self.collective_lm_head.project(hidden_states[:0], dp_sync_state)
 
         # dummy run the eagle speculator's propose to ensure DP/EP sync.
         if self.speculator is not None:
@@ -1472,6 +1493,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             decode_graph_eligible = bool(
                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()
             )
+            if decode_graph_eligible and getattr(
+                self.model, "tk300_moe_enabled", False
+            ):
+                # The IAAS FULL graph accepts only the real prompt's last new
+                # token; other short extensions and resumed replay use stock.
+                terminal_prompt = (
+                    num_computed_prefill_tokens_np + 1 == prefill_len_np
+                ) & (prefill_len_np == self.req_states.prompt_len.np[idx_mapping_np])
+                decode_graph_eligible = bool(
+                    (terminal_prompt | ~is_prefilling_np).all()
+                )
 
         batch_state = BatchReqState(
             req_ids=req_ids,
@@ -1741,6 +1773,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         hidden_states: torch.Tensor,
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
+        dp_sync_state: DPSyncState | None = None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         shard_metadata = None
         global_input_batch = input_batch
@@ -1763,7 +1796,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            logits = (
+                self.collective_lm_head.project(sample_hidden_states, dp_sync_state)
+                if self.collective_lm_head is not None
+                else None
+            )
+            if logits is None:
+                logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
@@ -1955,11 +1994,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         cudagraph_stats = None
         if not dummy_run:
+            assert batch_req_state is not None
+            if self.adaptive_verification is not None and self.pcp_manager is None:
+                num_toks = self.adaptive_verification.refill_draft_budget(
+                    batch_desc,
+                    dp_sync_state,
+                    num_toks,
+                    decode_graph_eligible=batch_req_state.decode_graph_eligible,
+                )
+                batch_req_state = batch_req_state._replace(num_tokens=num_toks)
             # Common case.
             # Prepare all the inputs and copy to the input buffers.
             if self.observability_config.cudagraph_metrics:
                 cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
-            assert batch_req_state is not None
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
@@ -2328,7 +2375,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
+            hidden_states, input_batch, grammar_output, dp_sync_state
         )
 
         if self.pp_handler is not None:
@@ -2590,7 +2637,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if speculator is not None:
             speculator.shutdown()
             self.speculator = None
+        if (head := getattr(self, "collective_lm_head", None)) is not None:
+            head.close()
+            self.collective_lm_head = None
         if hasattr(self, "model"):
+            if (
+                close_tk300 := getattr(self.model, "close_tk300_moe", None)
+            ) is not None:
+                close_tk300()
             clear_layer_kv_caches(self.model.modules())
             remove_bytecode_hooks(self.model)
             del self.model

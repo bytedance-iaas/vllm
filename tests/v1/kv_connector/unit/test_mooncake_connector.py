@@ -1149,7 +1149,11 @@ def test_get_mooncake_bootstrap_addr_rejects_invalid_external_address(address):
         get_mooncake_bootstrap_addr(config)
 
 
-def test_scheduler_request_finished():
+@pytest.mark.parametrize(
+    "finished_status",
+    [RequestStatus.FINISHED_LENGTH_CAPPED, RequestStatus.FINISHED_STOPPED],
+)
+def test_scheduler_request_finished(finished_status):
     """Tests the scheduler-side logic when a request finishes.
 
     Differentiates between 'Finished' (requires transfer)
@@ -1168,8 +1172,8 @@ def test_scheduler_request_finished():
     assert request.kv_transfer_params is not None
     request.kv_transfer_params["transfer_id"] = request.request_id
 
-    # Case: Capped length (Successful prefill, need to send to decoder)
-    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    # A successful prefill must publish KV even if its probe emitted EOS.
+    request.status = finished_status
     delay_free, _ = scheduler_connector.request_finished(request, block_ids=([10, 11],))
     assert delay_free is True
     assert "id-1" in scheduler_connector._reqs_need_send

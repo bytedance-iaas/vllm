@@ -521,3 +521,24 @@ removed rank hosted the DP store, also provide a reachable surviving
 Scale-down restores service with fewer ranks; it does not restart the removed
 engines or restore their capacity. The previous `/fault_tolerance/apply`
 endpoint is no longer registered.
+
+## TK300 DeepSeek V4.1 Flash decode
+
+Set `VLLM_TK300_IAAS_MEGA_MOE=1` on every rank to use the optional
+`iaas_kernels` AOT wheel on TK300. Use BF16, TP=PP=PCP=DCP=1, DP=EP=32
+with two contiguous 16-rank hosts, EPLB with 32 redundant experts, and
+`FULL_DECODE_ONLY`. Either synchronous or asynchronous EPLB can move the
+IAAS weights together with the stock weights.
+
+The Flash target uses the interleaved AOT library for eligible decode
+graphs with up to 256 padded tokens, including terminal one-token prompt
+extensions. An eligible DSpark draft with 128 experts, top-3 routing,
+and no redundant experts uses the draft AOT library in captured graphs
+with up to 96 padded tokens.
+
+Ordinary Prefill, eager batches, and graphs outside these limits use the
+stock MoE path and follow the configured `--all2all-backend`. The default
+all-to-all setting works with IAAS, which uses the EP NCCL group directly.
+If the wheel or preflight capabilities differ across ranks, all ranks
+use the stock path. Restart the workers to replace weights while the IAAS
+path is active.

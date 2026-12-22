@@ -161,6 +161,13 @@ if(DEEPGEMM_ARCHS)
     DESTINATION vllm/third_party/deep_gemm
     COMPONENT _deep_gemm_C)
 
+  install(FILES
+    "${deepgemm_SOURCE_DIR}/deep_gemm/sm120_mhc_tuning.py"
+    "${deepgemm_SOURCE_DIR}/deep_gemm/_sm120_mhc_post.py"
+    DESTINATION vllm/third_party/deep_gemm
+    COMPONENT _deep_gemm_C
+    OPTIONAL)
+
   install(DIRECTORY "${deepgemm_SOURCE_DIR}/deep_gemm/utils/"
     DESTINATION vllm/third_party/deep_gemm/utils
     COMPONENT _deep_gemm_C
