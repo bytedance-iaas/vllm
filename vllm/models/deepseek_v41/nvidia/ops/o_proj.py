@@ -86,6 +86,12 @@ def dsv41_o_proj(
         return wo_b_proj(
             QuantizedActivation(q, scales, o.dtype, q.shape, kMxfp8Dynamic)
         )
+    from vllm.model_executor.kernels import tk300_prefill
+
+    if tk300_prefill.ENABLED:
+        result = tk300_prefill.project(layer, o, positions, cos_sin_cache, wo_b_proj)
+        if result is not None:
+            return result
     return deep_gemm_fp8_o_proj(
         o,
         positions,

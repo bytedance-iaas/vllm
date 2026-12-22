@@ -5,6 +5,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.logger import init_logger
+from vllm.model_executor.kernels import tk300_prefill
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -466,6 +467,13 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
 
         self.gemm1_clamp_limit = quant_config.gemm1_clamp_limit
 
+    def moe_problem_size(self, a1, w1, w2, topk_ids):
+        e, m, n, k, t = super().moe_problem_size(a1, w1, w2, topk_ids)
+        if a1.dtype == torch.int8:
+            assert k == 2560 and w1.shape[-1] == k
+            k *= 2
+        return e, m, n, k, t
+
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.Standard
@@ -622,9 +630,18 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
 
         a1q = hidden_states
         _, N, _ = w1.size()
-        # K comes from activations (full hidden dim), not from w1 which is
-        # packed FP4 (E, N, K//2).
-        K = a1q.size(1)
+        # Packed activations store two FP4 values per byte.
+        packed = a1q.dtype == torch.int8
+        K = a1q.size(1) * (2 if packed else 1)
+        if packed:
+            assert a1q_scale.dtype == torch.uint8 and a1q_scale.shape[-1] == K // 32
+        down = (
+            packed
+            and K == 5120
+            and N == 4608
+            and topk_ids.shape[1] == 6
+            and activation == MoEActivation.SILU
+        )
 
         local_num_experts = w1.size(0)
         if global_num_experts == -1:
@@ -639,10 +656,14 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
         )
 
         a1q_perm = _resize_cache(
-            workspace13.view(dtype=torch.float8_e4m3fn), (M_sum, K)
+            workspace13.view(dtype=a1q.dtype), (M_sum, a1q.size(1))
         )
         use_psum_layout = current_platform.is_device_capability_family(100)
-        a1q, a1q_scale, grouped_layout, inv_perm, align_used = deepgemm_moe_permute(
+        sparse = down and not use_psum_layout and local_num_experts == 49
+        ends: list[torch.Tensor] | None = [] if sparse else None
+        tuned = sparse and tk300_prefill.ENABLED
+        permute = tk300_prefill.permute if tuned else deepgemm_moe_permute
+        a1q, a1q_scale, grouped_layout, inv_perm, align_used = permute(
             aq=a1q,
             aq_scale=a1q_scale,
             topk_ids=topk_ids,
@@ -650,53 +671,118 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
             expert_map=expert_map,
             expert_tokens_meta=expert_tokens_meta,
             aq_out=a1q_perm,
+            block_size=16 if packed else None,
             use_psum_layout=use_psum_layout,
+            live_ends_out=ends,
         )
         assert a1q.size(0) == M_sum
 
         # Cap DG's BLOCK_M heuristic at the workspace's per-expert alignment;
         # see DeepGemmExperts.apply for rationale.
         with mk_alignment_scope(align_used):
-            # FC1: FP8 activations x FP4 weights
+            gemm = (
+                tk300_prefill.grouped
+                if tuned and align_used == 128
+                else m_grouped_fp8_fp4_gemm_nt_contiguous
+            )
+            # FC1: MXFP4 or FP8 activations x FP4 weights
             # DeepGEMM 2.4.2 requires FP4-packed weights as int8 (kPackedFP4).
             mm1_out = _resize_cache(workspace2, (M_sum, N))
-            m_grouped_fp8_fp4_gemm_nt_contiguous(
-                (a1q, a1q_scale),
-                (w1.view(torch.int8), self.w1_scale),
-                mm1_out,
-                grouped_layout,
-                use_psum_layout=use_psum_layout,
-                recipe_a=(1, self._ACT_BLOCK_K),
-                recipe_b=(1, self._WEIGHT_BLOCK_K),
-            )
+            fused = None
+            if (
+                tuned
+                and ends
+                and ends[0].shape == (49,)
+                and align_used == 128
+                and self.gemm1_clamp_limit == 10.0
+                and self._WEIGHT_BLOCK_K == 32
+            ):
+                fused = tk300_prefill.project_experts(
+                    a1q,
+                    a1q_scale,
+                    w1.view(torch.int8),
+                    self.w1_scale,
+                    grouped_layout,
+                    workspace13,
+                    mm1_out,
+                )
+            if fused is not None:
+                a2q, a2q_scale = fused
+            else:
+                gemm(
+                    (a1q, a1q_scale),
+                    (w1.view(torch.int8), self.w1_scale),
+                    mm1_out,
+                    grouped_layout,
+                    use_psum_layout=use_psum_layout,
+                    recipe_a=(1, 32 if packed else self._ACT_BLOCK_K),
+                    recipe_b=(1, self._WEIGHT_BLOCK_K),
+                )
 
-            # SiLU+mul and FP8 requant use the same live expert ranges as GEMM.
-            activation_out_dim = self.adjust_N_for_activation(N, activation)
-            quant_out = _resize_cache(
-                workspace13.view(dtype=torch.float8_e4m3fn), (M_sum, activation_out_dim)
-            )
-            a2q, a2q_scale = self._act_mul_quant(
-                input=mm1_out.view(-1, N),
-                output=quant_out,
-                activation=activation,
-                expert_ends=grouped_layout if use_psum_layout else None,
-                expert_alignment=align_used if use_psum_layout else 0,
-            )
+                activation_out_dim = self.adjust_N_for_activation(N, activation)
+                if down:
+                    from vllm.model_executor.layers.fused_moe.tk300 import (
+                        quantize_mxfp4,
+                    )
 
-            # FC2: FP8 activations x FP4 weights
+                    packed_out = _resize_cache(
+                        workspace13.view(dtype=torch.int8),
+                        (M_sum, activation_out_dim // 2),
+                    )
+                    a2q, a2q_scale = quantize_mxfp4(
+                        mm1_out,
+                        packed_out,
+                        ends[0] if ends else None,
+                        align_used,
+                        self.gemm1_clamp_limit,
+                    )
+                else:
+                    quant_out = _resize_cache(
+                        workspace13.view(dtype=torch.float8_e4m3fn),
+                        (M_sum, activation_out_dim),
+                    )
+                    a2q, a2q_scale = self._act_mul_quant(
+                        input=mm1_out.view(-1, N),
+                        output=quant_out,
+                        activation=activation,
+                        expert_ends=grouped_layout if use_psum_layout else None,
+                        expert_alignment=align_used if use_psum_layout else 0,
+                    )
+
+            # FC2: MXFP4 or FP8 activations x FP4 weights
             mm2_out = _resize_cache(workspace2, (M_sum, K))
-            m_grouped_fp8_fp4_gemm_nt_contiguous(
+            gemm(
                 (a2q, a2q_scale),
                 (w2.view(torch.int8), self.w2_scale),
                 mm2_out,
                 grouped_layout,
                 use_psum_layout=use_psum_layout,
-                recipe_a=(1, self._ACT_BLOCK_K),
+                recipe_a=(1, 32 if down else self._ACT_BLOCK_K),
                 recipe_b=(1, self._WEIGHT_BLOCK_K),
             )
 
         if apply_router_weight_on_input:
             topk_weights = torch.ones_like(topk_weights)
+
+        if expert_tokens_meta is not None and expert_tokens_meta.before_gather:
+            expert_tokens_meta.before_gather()
+            expert_tokens_meta.before_gather = None
+
+        if down:
+            from vllm.model_executor.layers.fused_moe.tk300_gather import (
+                gather_fp4_experts,
+            )
+
+            if gather_fp4_experts(
+                mm2_out,
+                topk_ids,
+                topk_weights,
+                inv_perm,
+                expert_map,
+                output,
+                expert_tokens_meta,
+            ):
+                return
 
         deepgemm_unpermute_and_reduce(
             a=mm2_out,

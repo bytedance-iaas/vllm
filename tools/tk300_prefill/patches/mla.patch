@@ -1,0 +1,550 @@
+--- a/variant.cuh
++++ b/variant.cuh
+@@ -1,3 +1,5 @@
++#define ADDED 896
++#define FULL 0
+ // Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ // SPDX-License-Identifier: BSD-3-Clause
+ #pragma once
+@@ -18,7 +20,42 @@
+ #include "smem_layout.cuh"
+ #include "xv_rope_mma.cuh"
+
+-using flashinfer::sparse_mla_sm120::pv_fp8_d2_16x8;
++
++namespace flashinfer::sparse_mla_sm120 {
++template <int KV_STRIDE, int W_STRIDE, int KSTEPS, bool ROW_XOR>
++__device__ __forceinline__ void pv_fp8_xpose_pair(float (&acc0)[4], float (&acc1)[4],
++                                                    const uint8_t* w0, const uint8_t* w1,
++                                                    const uint8_t* v, int dim, int lane) {
++#pragma unroll
++  for (int ks = 0; ks < KSTEPS; ks++) {
++
++    uint32_t lo0,lo1,hi0,hi1;
++    const void *vptr=v + (ks*32+lane)*KV_STRIDE + (dim & ~15);
++    static_assert(KV_STRIDE%16==0);
++    uint32_t addr=uint32_t(__cvta_generic_to_shared(vptr));
++    asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];"
++            :"=r"(lo0),"=r"(lo1),"=r"(hi0),"=r"(hi1):"r"(addr):"memory");
++
++    uint32_t a00, a01, a02, a03;
++    ldmatrix_load_a_packed_16x32_bytes_layout<ROW_XOR>(a00, a01, a02, a03, w0 + ks * 32, W_STRIDE,
++                                                       lane);
++    MmaFp8Result r0 =
++        mma_fp8_m16n8k32(a00, a01, a02, a03, lo0, hi0, acc0[0], acc0[1], acc0[2], acc0[3]);
++    acc0[0] = r0.d0;
++    acc0[1] = r0.d1;
++    acc0[2] = r0.d2;
++    acc0[3] = r0.d3;
++    MmaFp8Result r1 =
++        mma_fp8_m16n8k32(a00, a01, a02, a03, lo1, hi1, acc1[0], acc1[1], acc1[2], acc1[3]);
++    acc1[0] = r1.d0;
++    acc1[1] = r1.d1;
++    acc1[2] = r1.d2;
++    acc1[3] = r1.d3;
++  }
++}
++}
++using flashinfer::sparse_mla_sm120::pv_fp8_xpose_pair;
++
+ using flashinfer::sparse_mla_sm120::pv_fp8_d2_16x8_pair;
+ using flashinfer::sparse_mla_sm120::qk_bf16_from_fp8_nope_16x8;
+ using flashinfer::sparse_mla_sm120::qk_fp8_scale_group_16x8;
+@@ -82,7 +119,7 @@
+                 "NUM_HEADS must fill MG_HEADS_PER_CTA, except a single padded head group");
+   static constexpr int REPLICATE_H = (NUM_HEADS + MG_HEADS_PER_CTA - 1) / MG_HEADS_PER_CTA;
+   static constexpr int VALID_HPB = (NUM_HEADS < HPB) ? NUM_HEADS : HPB;
+-  static constexpr bool USE_WFP8_ROW_XOR = DUAL_CACHE && (PAGE_BLOCK_SIZE_EXTRA == 2);
++  static constexpr bool USE_WFP8_ROW_XOR = true;
+
+   const int s_i = blockIdx.x / REPLICATE_H;
+   const int h_tile = blockIdx.x % REPLICATE_H;
+@@ -247,6 +284,8 @@
+
+     const int lane = threadIdx.x & 31;
+     const int mwarp = warp_rank;
++    const int vg = (mwarp&1), vwarp = (mwarp>>1);
++    static_assert(MG_N_HG==2 && CT::NT_PER_WARP_XV==1 && CT::V_CHUNK==64);
+     const int gid = lane >> 2, tid = lane & 3;
+     const float sm_scale_log2e = sm_scale * LOG2E;
+     const int32_t* idx_base = indices + (size_t)s_i * cold.topk;
+@@ -255,21 +294,48 @@
+       idx_base_extra = indices_extra + (size_t)s_i * topk_extra_declared;
+     }
+
+-    // ── Quantize Q for both groups ─────────────────────────────
+-#pragma unroll
+-    for (int g = 0; g < MG_N_HG; g++) {
+-      const bf16* q_base_g =
+-          Q + (size_t)s_i * NUM_HEADS * KV::D_QK + (size_t)(h_start + g * HPB) * KV::D_QK;
+-      if constexpr (QkMode == QkComputeMode::BF16) {
+-        load_q_bf16_to_smem<MT, MATH_THREADS>(sm.q_nope_bf16(g), sm.q_rope() + g * HPB * KV::D_ROPE,
+-                                              q_base_g, VALID_HPB);
+-      } else {
+-        quantize_q_to_smem<MT, MATH_THREADS>(sm.q_nope_fp8(g), sm.q_nope_sc(g),
+-                                             sm.q_rope() + g * HPB * KV::D_ROPE, q_base_g,
+-                                             VALID_HPB);
+-      }
+-    }
+-
++    static_assert(VALID_HPB==16 && MG_N_HG==2 && MATH_THREADS==256 && KV::D_NOPE==448);
++    constexpr int SHIFT=0;
++    auto stage=[&](auto mode){
++        constexpr bool convert=decltype(mode)::value;
++        const bf16* base=Q+((size_t)s_i*NUM_HEADS+h_start)*512;
++        bool ok=true;
++#pragma unroll
++        for(int j=0;j<8;++j){
++            unsigned v=threadIdx.x+256*j;
++            unsigned h=v>>6,x=v&63;
++            uint4 val=reinterpret_cast<const uint4*>(base)[v];
++            if(x<56){
++                if constexpr(convert){
++                    uint16_t* words=reinterpret_cast<uint16_t*>(&val);
++#pragma unroll
++                    for(int i=0;i<8;i++){
++                        unsigned u=words[i]&32767;
++                        ok&= u==0 || (u>=(110-SHIFT)*128 && u<(143-SHIFT)*128);
++                        float f=__uint_as_float(unsigned(words[i])<<16)*(1<<SHIFT);
++                        words[i]=__half_as_ushort(__float2half_rn(f));
++                    }
++                }
++                auto dst=sm.q_nope_bf16(h>>4)+(h&15)*KV::Q_NOPE_BF16_STRIDE;
++                reinterpret_cast<uint4*>(dst)[x]=val;
++            }else{
++                auto r=sm.q_rope()+h*64;
++                reinterpret_cast<uint4*>(r)[x-56]=val;
++            }
++        }
++        if constexpr(convert){
++            int vote;
++            asm volatile("{.reg .pred a,b; setp.ne.s32 a,%1,0; bar.red.and.pred b,2,256,a; selp.s32 %0,1,0,b;}"
++                         :"=r"(vote):"r"(int(ok)):"memory");
++            return vote!=0;
++        }else{
++            bar_sync_t<2,MATH_THREADS>();
++            return false;
++        }
++    };
++    bool half_q=false;
++    if constexpr(false)half_q=stage(std::true_type{});
++    if(!half_q)stage(std::false_type{});
+     // Preload Q rope to registers for both groups
+     QRopeRegs<MT> q_rope_regs[MG_N_HG];
+ #pragma unroll
+@@ -463,10 +529,13 @@
+       }
+       RoleSync<Fp8PrefillSync::MATH, MATH_THREADS>::wait();
+
+-      // All prior XV readers retired; the next math barrier publishes these resets.
+-      for (int i = threadIdx.x; i < MG_N_HG * CT::N_V_CHUNKS * HPB; i += MATH_THREADS)
+-        sm.w_head_sc_all()[i] = 0.f;
+-
++      using Layout=SmemLayoutMG<MT,QkMode>;
++      static_assert(Layout::OFF_W_FP8%16==0 && Layout::SMEM_W_FP8_MG>=224*2*4);
++      static_assert(CT::N_V_CHUNKS==7 && MG_N_HG==2);
++      constexpr int shards=2;
++      float* scratch=reinterpret_cast<float*>(sm.w_fp8());
++      if(threadIdx.x<224)
++        reinterpret_cast<float2*>(scratch)[threadIdx.x]=float2{};
+       // Cross-warp max for both groups
+       if (threadIdx.x < MG_N_HG * HPB) {
+         int g = threadIdx.x / HPB, h = threadIdx.x % HPB;
+@@ -510,12 +579,17 @@
+         float nm1 = sm.reduce_buf()[g * SMG::REDUCE_GRP_STRIDE + HPB + gid + 8];
+
+         if (alpha0 < 1.0f || alpha1 < 1.0f) {
++          if(g==vg) {
++#pragma unroll
++           for (int half=0;half<2;half++) {
+ #pragma unroll
+           for (int t = 0; t < CT::ACC_TILES; t++) {
+-            acc_o[g][t][0] *= alpha0;
+-            acc_o[g][t][1] *= alpha0;
+-            acc_o[g][t][2] *= alpha1;
+-            acc_o[g][t][3] *= alpha1;
++            acc_o[half][t][0] *= alpha0;
++            acc_o[half][t][1] *= alpha0;
++            acc_o[half][t][2] *= alpha1;
++            acc_o[half][t][3] *= alpha1;
++          }
++           }
+           }
+           if constexpr (KV::V_HAS_ROPE) {
+             acc_rope[g][0] *= alpha0;
+@@ -547,21 +621,25 @@
+           float vsc0 = vsc_cache[vc][0], vsc1 = vsc_cache[vc][1];
+           float ws00 = w0 * vsc0, ws01 = w1 * vsc1;
+           float ws10 = w2 * vsc0, ws11 = w3 * vsc1;
+-          atomicMax(
+-              reinterpret_cast<int*>(&sm.w_head_sc_all()[g * SMG::WSC_GRP_STRIDE + vc * HPB + gid]),
+-              __float_as_int(fmaxf(ws00, ws01)));
+-          atomicMax(reinterpret_cast<int*>(
+-                        &sm.w_head_sc_all()[g * SMG::WSC_GRP_STRIDE + vc * HPB + gid + 8]),
+-                    __float_as_int(fmaxf(ws10, ws11)));
++          const int o=shards*(g * SMG::WSC_GRP_STRIDE + vc * HPB + gid) + (tid&1);
++          atomicMax(reinterpret_cast<int*>(scratch + o),__float_as_int(fmaxf(ws00,ws01)));
++          atomicMax(reinterpret_cast<int*>(scratch + o + 8*shards),__float_as_int(fmaxf(ws10,ws11)));
+         }
+       }
+       bar_sync_t<Fp8PrefillSync::MATH, MATH_THREADS>();
+
+       // Normalize w_head_sc_all (both groups)
+-      for (int i = threadIdx.x; i < MG_N_HG * CT::N_V_CHUNKS * HPB; i += MATH_THREADS)
+-        sm.w_head_sc_all()[i] = fmaxf(sm.w_head_sc_all()[i], 1e-10f) / FP8_MAX;
++      float* inv_sc=reinterpret_cast<float*>(smem_raw+SmemLayoutMG<MT,QkMode>::TOTAL);
++      if (threadIdx.x<224) {
++        auto f=reinterpret_cast<float2*>(scratch)[threadIdx.x];
++        float mx=fmaxf(f.x,f.y);
++        float sc=fmaxf(mx,1e-10f)/FP8_MAX;
++        sm.w_head_sc_all()[threadIdx.x]=sc;
++        inv_sc[threadIdx.x]=1.f/sc;
++      }
+       bar_sync_t<Fp8PrefillSync::MATH, MATH_THREADS>();
+
++      uint32_t pv_rope_b[4][2];
+       // ── XV nope MMA (per-vc barrier, D2 direct B) ────────────
+       {
+         if constexpr (KV::SCALE_FORMAT == ScaleFormat::ARBITRARY_FP32) {
+@@ -577,7 +655,7 @@
+               for (int g = 0; g < MG_N_HG; g++) {
+                 float* vc_sc = sm.w_head_sc_all() + g * SMG::WSC_GRP_STRIDE + vc * HPB;
+                 uint8_t* p_vscale_fp8 = wfp8_parity + g * SMG::WFP8_GRP_SIZE;
+-                float si0 = 1.f / vc_sc[gid], si1 = 1.f / vc_sc[gid + 8];
++                auto inv=inv_sc+g*SMG::WSC_GRP_STRIDE+vc*HPB; float si0=inv[gid],si1=inv[gid+8];
+                 float w0 = p[g][0], w1 = p[g][1];
+                 float w2 = p[g][2], w3 = p[g][3];
+                 float wn00 = w0 * vsc0 * si0, wn01 = w1 * vsc1 * si0;
+@@ -625,6 +703,15 @@
+         } else {
+ #pragma unroll
+           for (int vc = 0; vc < CT::N_V_CHUNKS; vc++) {
++            if (vc==2 || vc==3) {
++              auto dst=kv_smem+(qk_nb+gid)*KV::KV_SMEM_STRIDE+64*(vc-2);
++#pragma unroll
++              for(int v=0;v<2;v++){
++                int u=(vc-2)*2+v;
++                *reinterpret_cast<uint32_t*>(dst+32*v+tid*4)=rope_pf.b[u][0];
++                *reinterpret_cast<uint32_t*>(dst+32*v+16+tid*4)=rope_pf.b[u][1];
++              }
++            }
+             // W_FP8 ping-pong: writes go to buf[vc&1], reads go to same buf;
+             // next vc writes to buf[(vc+1)&1] in parallel with this vc's reads.
+             uint8_t* wfp8_parity = sm.w_fp8() + (vc & 1) * SMG::WFP8_PARITY_STRIDE;
+@@ -633,50 +720,42 @@
+             for (int g = 0; g < MG_N_HG; g++) {
+               float* vc_sc = sm.w_head_sc_all() + g * SMG::WSC_GRP_STRIDE + vc * HPB;
+               uint8_t* p_vscale_fp8 = wfp8_parity + g * SMG::WFP8_GRP_SIZE;
+-              float si0 = 1.f / vc_sc[gid], si1 = 1.f / vc_sc[gid + 8];
++              auto inv=inv_sc+g*SMG::WSC_GRP_STRIDE+vc*HPB; float si0=inv[gid],si1=inv[gid+8];
+               float w0 = p[g][0], w1 = p[g][1];
+               float w2 = p[g][2], w3 = p[g][3];
+               float ws00 = w0 * vsc0, ws01 = w1 * vsc1;
+               float ws10 = w2 * vsc0, ws11 = w3 * vsc1;
+               // vc_sc already bounds the normalized weights; FP8 conversion saturates rounding
+               // overshoot.
+-              __nv_fp8_e4m3 f00(ws00 * si0);
+-              __nv_fp8_e4m3 f01(ws01 * si0);
+-              __nv_fp8_e4m3 f10(ws10 * si1);
+-              __nv_fp8_e4m3 f11(ws11 * si1);
++              __nv_fp8x2_e4m3 row0(make_float2(ws00 * si0, ws01 * si0));
++              __nv_fp8x2_e4m3 row1(make_float2(ws10 * si1, ws11 * si1));
+               int wrow0 = gid, wrow1 = gid + 8;
+               if constexpr (USE_WFP8_ROW_XOR) {
+                 wrow0 = wfp8_row_xor(wrow0);
+                 wrow1 = wfp8_row_xor(wrow1);
+               }
+-              p_vscale_fp8[wrow0 * (BI + 16) + e0i] = f00.__x;
+-              p_vscale_fp8[wrow0 * (BI + 16) + e1i] = f01.__x;
+-              p_vscale_fp8[wrow1 * (BI + 16) + e0i] = f10.__x;
+-              p_vscale_fp8[wrow1 * (BI + 16) + e1i] = f11.__x;
++              *reinterpret_cast<uint16_t*>(p_vscale_fp8 + wrow0 * (BI + 16) + e0i) = row0.__x;
++              *reinterpret_cast<uint16_t*>(p_vscale_fp8 + wrow1 * (BI + 16) + e0i) = row1.__x;
+             }
+             bar_sync_t<Fp8PrefillSync::MATH, MATH_THREADS>();
+
+-            // Both head groups use the same V B operand for a given chunk/dim.
++            // Each warp handles all 16 columns from the transposed tile for one head group.
+             if constexpr (MG_N_HG == 2) {
+-              float* vc_sc0 = sm.w_head_sc_all() + vc * HPB;
+-              float* vc_sc1 = sm.w_head_sc_all() + SMG::WSC_GRP_STRIDE + vc * HPB;
+-              uint8_t* p_vscale_fp8_g0 = wfp8_parity;
+-              uint8_t* p_vscale_fp8_g1 = wfp8_parity + SMG::WFP8_GRP_SIZE;
+-#pragma unroll
+-              for (int nt = 0; nt < CT::NT_PER_WARP_XV; nt++) {
+-                int ti_acc = vc * CT::NT_PER_WARP_XV + nt;
+-                int dim = vc * CT::V_CHUNK + mwarp * (CT::NT_PER_WARP_XV * 8) + nt * 8;
+-                float xv0[4] = {0.f, 0.f, 0.f, 0.f};
+-                float xv1[4] = {0.f, 0.f, 0.f, 0.f};
+-                pv_fp8_d2_16x8_pair<KV::KV_SMEM_STRIDE, BI + 16, CT::XV_KSTEPS, USE_WFP8_ROW_XOR>(
+-                    xv0, xv1, p_vscale_fp8_g0, p_vscale_fp8_g1, kv_smem, dim, lane);
++              float* vc_sc0 = sm.w_head_sc_all() + vg * SMG::WSC_GRP_STRIDE + vc * HPB;
++              uint8_t* p_vscale_fp8_g0 = wfp8_parity + vg * SMG::WFP8_GRP_SIZE;
++              {
++                int ti_acc = vc;
++                int dim = vc * CT::V_CHUNK + vwarp * 16;
++                float xv0[4] = {}, xv1[4] = {};
++                pv_fp8_xpose_pair<KV::KV_SMEM_STRIDE, BI + 16, CT::XV_KSTEPS, USE_WFP8_ROW_XOR>(
++                    xv0, xv1, p_vscale_fp8_g0, nullptr, kv_smem, dim, lane);
+                 float sc00 = vc_sc0[gid], sc01 = vc_sc0[gid + 8];
+                 acc_o[0][ti_acc][0] += xv0[0] * sc00;
+                 acc_o[0][ti_acc][1] += xv0[1] * sc00;
+                 acc_o[0][ti_acc][2] += xv0[2] * sc01;
+                 acc_o[0][ti_acc][3] += xv0[3] * sc01;
+
+-                float sc10 = vc_sc1[gid], sc11 = vc_sc1[gid + 8];
++                float sc10 = sc00, sc11 = sc01;
+                 acc_o[1][ti_acc][0] += xv1[0] * sc10;
+                 acc_o[1][ti_acc][1] += xv1[1] * sc10;
+                 acc_o[1][ti_acc][2] += xv1[2] * sc11;
+@@ -709,18 +788,33 @@
+       }
+
+       // ── XV rope BF16 MMA (DSV4, both groups) ──────────────
+-      if constexpr (KV::V_HAS_ROPE) {
+-        bar_sync_t<Fp8PrefillSync::MATH, MATH_THREADS>();
+-        auto addresses = reinterpret_cast<const uint8_t* const*>(
+-            smem_raw + SmemLayoutMG<MT, QkMode>::OFF_KV_ADDRESS);
+-        const int valid_len = (DUAL_CACHE && !is_main)
+-                                  ? min(BI, topk_len_extra - (ti - main_ni) * BI)
+-                                  : min(BI, topk_len - ti * BI);
+-        xv_rope_mma_mg<MT, PAGE_MAIN, MG_N_HG>(
+-            acc_rope, p, ib, valid_len, kv_global, mwarp, lane, kv_stride_bytes_now,
+-            reinterpret_cast<bf16*>(sm.w_fp8()), addresses + (ti & 1) * BI);
+-      }
+-      Fp8PrefillSync::KvFree<IO_THREADS, MATH_THREADS>::release(ti & 1);
++      bar_sync_t<Fp8PrefillSync::MATH, MATH_THREADS>();
++      constexpr int RS=KV::KV_SMEM_STRIDE/2;
++      auto wbuf=reinterpret_cast<bf16*>(sm.w_fp8());
++#pragma unroll
++      for (int g=0;g<2;g++) {
++        auto group=wbuf+g*HPB*72;
++        *reinterpret_cast<__nv_bfloat162*>(group+gid*72+e0i)=__floats2bfloat162_rn(p[g][0],p[g][1]);
++        *reinterpret_cast<__nv_bfloat162*>(group+(gid+8)*72+e0i)=__floats2bfloat162_rn(p[g][2],p[g][3]);
++      }
++      bar_sync_t<2,MATH_THREADS>();
++#pragma unroll
++      for(int ks=0;ks<4;ks++) {
++        const bf16* tile=reinterpret_cast<const bf16*>(kv_smem)+(ks*16+(lane&15))*RS+mwarp*8;
++        uint32_t sa=static_cast<uint32_t>(__cvta_generic_to_shared(tile));
++        asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
++                     : "=r"(pv_rope_b[ks][0]),"=r"(pv_rope_b[ks][1]) : "r"(sa) : "memory");
++
++#pragma unroll
++        for(int g=0;g<2;g++){
++          uint32_t a0,a1,a2,a3;
++          ldmatrix_load_A_bf16(a0,a1,a2,a3,wbuf+g*HPB*72+ks*16,72,lane);
++          auto& acc=acc_rope[g];
++          auto r=mma_bf16_m16n8k16(a0,a1,a2,a3,pv_rope_b[ks][0],pv_rope_b[ks][1],acc[0],acc[1],acc[2],acc[3]);
++          acc[0]=r.d0;acc[1]=r.d1;acc[2]=r.d2;acc[3]=r.d3;
++        }
++      }
++      Fp8PrefillSync::KvFree<IO_THREADS,MATH_THREADS>::release(ti&1);
+       if (ti + 1 < loop_bound) {
+         const int next_phase = ((ti + 1) >> 1) & 1;
+         BulkReady::wait(sm.mbar_kv((ti + 1) & 1), next_phase);
+@@ -744,91 +838,61 @@
+ #pragma unroll
+       for (int w = 0; w < N_MATH_WARPS; w++)
+         ts += sm.reduce_buf()[g * SMG::REDUCE_GRP_STRIDE + w * HPB + h];
++      float il=0;
++      if (ts>0.f) {
++        if(cold.attn_sink) {
++          float m=sm.m_smem()[g*SMG::ML_GRP_STRIDE+h];
++          float sk=__ldg(cold.attn_sink+h_start+g*HPB+h)*LOG2E;
++          float w=exp2f(-fabsf(sk-m));
++          il=(sk>m?w:1.f)/(sk>m?ts*w+1.f:ts+w);
++        } else il=1.f/ts;
++      }
++      reinterpret_cast<float*>(sm.q_nope_bf16(0))[g*HPB+h]=il;
+       sm.l_smem()[g * SMG::ML_GRP_STRIDE + h] = ts;
+     }
+     bar_sync_t<Fp8PrefillSync::MATH, MATH_THREADS>();
+
+     // ── Epilogue: BF16 output for both groups (serial) ─────────
+     // Reuse kv_bufs[0] for BF16 staging (16KB needed, 29-33KB available)
+-    bf16* staging_bf16 = reinterpret_cast<bf16*>(sm.kv_buf(0));
+-    constexpr int BF16_STAGING_STRIDE = KV::D_V;
++    constexpr int BF16_STAGING_STRIDE = KV::D_V + 8;
+     constexpr size_t h_stride = KV::D_V;
+     constexpr size_t token_stride = (size_t)NUM_HEADS * KV::D_V;
+
+-#pragma unroll
+-    for (int g = 0; g < MG_N_HG; g++) {
+-      // The sink denominator and accumulator use the same max frame.
+-      float il0, il1;
+-      if (cold.attn_sink != nullptr) {
+-        int h0 = h_start + g * HPB + gid;
+-        float s0 = __ldg(cold.attn_sink + h0) * LOG2E;
+-        float m0 = sm.m_smem()[g * SMG::ML_GRP_STRIDE + gid];
+-        float l0 = sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid];
+-        float weight0 = exp2f(-fabsf(s0 - m0));
+-        float numerator0 = s0 > m0 ? weight0 : 1.f;
+-        float d0 = s0 > m0 ? l0 * weight0 + 1.f : l0 + weight0;
+-        il0 = l0 > 0.f ? numerator0 / d0 : 0.f;
+-        if constexpr (VALID_HPB > 8) {
+-          float s1 = __ldg(cold.attn_sink + h0 + 8) * LOG2E;
+-          float m1 = sm.m_smem()[g * SMG::ML_GRP_STRIDE + gid + 8];
+-          float l1 = sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid + 8];
+-          float weight1 = exp2f(-fabsf(s1 - m1));
+-          float numerator1 = s1 > m1 ? weight1 : 1.f;
+-          float d1 = s1 > m1 ? l1 * weight1 + 1.f : l1 + weight1;
+-          il1 = l1 > 0.f ? numerator1 / d1 : 0.f;
+-        } else {
+-          il1 = 0.f;
+-        }
+-      } else {
+-        il0 = (sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid] > 0.f)
+-                  ? (1.f / sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid])
+-                  : 0.f;
+-        if constexpr (VALID_HPB > 8) {
+-          il1 = (sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid + 8] > 0.f)
+-                    ? (1.f / sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid + 8])
+-                    : 0.f;
+-        } else {
+-          il1 = 0.f;
+-        }
+-      }
+-
++    {
++      const int g=vg;
++      bf16* staging_bf16 = reinterpret_cast<bf16*>(sm.kv_buf(g));
++      float* norms=reinterpret_cast<float*>(sm.q_nope_bf16(0));
++      float il0=norms[g*HPB+gid], il1=norms[g*HPB+gid+8];
++      {
++#pragma unroll
++       for(int half=0;half<2;half++) {
+ #pragma unroll
+       for (int t = 0; t < CT::ACC_TILES; t++) {
+         constexpr int _NT8 = CT::NT_PER_WARP_XV * 8;
+         int c = t / CT::NT_PER_WARP_XV, lnt = t % CT::NT_PER_WARP_XV;
+-        int d0 = c * CT::V_CHUNK + mwarp * _NT8 + lnt * 8 + tid * 2;
+-        staging_bf16[gid * BF16_STAGING_STRIDE + d0] = __float2bfloat16(acc_o[g][t][0] * il0);
+-        staging_bf16[gid * BF16_STAGING_STRIDE + d0 + 1] = __float2bfloat16(acc_o[g][t][1] * il0);
+-        staging_bf16[(gid + 8) * BF16_STAGING_STRIDE + d0] = __float2bfloat16(acc_o[g][t][2] * il1);
+-        staging_bf16[(gid + 8) * BF16_STAGING_STRIDE + d0 + 1] =
+-            __float2bfloat16(acc_o[g][t][3] * il1);
+-      }
+-
++        int d0 = c * CT::V_CHUNK + vwarp * 16 + half * _NT8 + lnt * 8 + tid * 2;
++        *reinterpret_cast<__nv_bfloat162*>(staging_bf16+gid*BF16_STAGING_STRIDE+d0) =
++            __floats2bfloat162_rn(acc_o[half][t][0]*il0, acc_o[half][t][1]*il0);
++        *reinterpret_cast<__nv_bfloat162*>(staging_bf16+(gid+8)*BF16_STAGING_STRIDE+d0) =
++            __floats2bfloat162_rn(acc_o[half][t][2]*il1, acc_o[half][t][3]*il1);
++      }
++
++       }
++      }
++    }
++#pragma unroll
++    for (int g = 0; g < MG_N_HG; g++) {
++      bf16* staging_bf16 = reinterpret_cast<bf16*>(sm.kv_buf(g));
++      float* norms=reinterpret_cast<float*>(sm.q_nope_bf16(0));
++      float il0=norms[g*HPB+gid], il1=norms[g*HPB+gid+8];
+       if constexpr (KV::V_HAS_ROPE) {
+         int n_start = mwarp * 8;
+         int d0 = KV::D_NOPE + n_start + tid * 2;
+-        staging_bf16[gid * BF16_STAGING_STRIDE + d0] = __float2bfloat16(acc_rope[g][0] * il0);
+-        staging_bf16[gid * BF16_STAGING_STRIDE + d0 + 1] = __float2bfloat16(acc_rope[g][1] * il0);
+-        staging_bf16[(gid + 8) * BF16_STAGING_STRIDE + d0] = __float2bfloat16(acc_rope[g][2] * il1);
+-        staging_bf16[(gid + 8) * BF16_STAGING_STRIDE + d0 + 1] =
+-            __float2bfloat16(acc_rope[g][3] * il1);
+-      }
+-      bar_sync_t<Fp8PrefillSync::MATH, MATH_THREADS>();
+-
+-      // Coalesced write
+-      {
+-        const int g_h_start = h_start + g * HPB;
+-        const size_t out_base = (size_t)s_i * token_stride + (size_t)g_h_start * h_stride;
+-        constexpr int BF16_PER_STORE = 8;
+-        constexpr int STORES_PER_HEAD = KV::D_V / BF16_PER_STORE;
+-        for (int idx = threadIdx.x; idx < VALID_HPB * STORES_PER_HEAD; idx += MATH_THREADS) {
+-          int h = idx / STORES_PER_HEAD;
+-          int d8 = (idx - h * STORES_PER_HEAD) * BF16_PER_STORE;
+-          uint4 v = *reinterpret_cast<const uint4*>(&staging_bf16[h * BF16_STAGING_STRIDE + d8]);
+-          *reinterpret_cast<uint4*>(&output[out_base + h * h_stride + d8]) = v;
+-        }
+-      }
+-
++        *reinterpret_cast<__nv_bfloat162*>(staging_bf16+gid*BF16_STAGING_STRIDE+d0) =
++            __floats2bfloat162_rn(acc_rope[g][0]*il0, acc_rope[g][1]*il0);
++        *reinterpret_cast<__nv_bfloat162*>(staging_bf16+(gid+8)*BF16_STAGING_STRIDE+d0) =
++            __floats2bfloat162_rn(acc_rope[g][2]*il1, acc_rope[g][3]*il1);
++      }
+       // Write LSE for this group (merged with attn_sink if present)
+       if (threadIdx.x < VALID_HPB) {
+         int h = threadIdx.x;
+@@ -847,54 +911,26 @@
+         out_lse[lse_idx] = scale_output_lse(lse, cold.lse_scale);
+       }
+
+-      if (g < MG_N_HG - 1) bar_sync_t<Fp8PrefillSync::MATH, MATH_THREADS>();
++    }
++    bar_sync_t<Fp8PrefillSync::MATH,MATH_THREADS>();
++#pragma unroll
++    for (int g = 0; g < MG_N_HG; g++) {
++      bf16* staging_bf16 = reinterpret_cast<bf16*>(sm.kv_buf(g));
++      // Coalesced write
++      {
++        const int g_h_start = h_start + g * HPB;
++        const size_t out_base = (size_t)s_i * token_stride + (size_t)g_h_start * h_stride;
++        constexpr int BF16_PER_STORE = 8;
++        constexpr int STORES_PER_HEAD = KV::D_V / BF16_PER_STORE;
++        for (int idx = threadIdx.x; idx < VALID_HPB * STORES_PER_HEAD; idx += MATH_THREADS) {
++          int h = idx / STORES_PER_HEAD;
++          int d8 = (idx - h * STORES_PER_HEAD) * BF16_PER_STORE;
++          uint4 v = *reinterpret_cast<const uint4*>(&staging_bf16[h * BF16_STAGING_STRIDE + d8]);
++          *reinterpret_cast<uint4*>(&output[out_base + h * h_stride + d8]) = v;
++        }
++      }
++
+     }
+   }
+ }
+
+-// Single-cache __global__ wrapper.
+-template <ModelType MT, QkComputeMode QkMode, int NUM_HEADS, int PAGE_BLOCK_SIZE,
+-          int MG_N_HG_T = MG_N_HG_DEFAULT>
+-__global__ void __launch_bounds__(BLOCK_THREADS, 1)
+-    sparse_mla_prefill_mg_kernel(const bf16* __restrict__ Q, const uint8_t* __restrict__ KV_cache,
+-                                 const int32_t* __restrict__ indices, bf16* __restrict__ output,
+-                                 float* __restrict__ out_lse,
+-                                 const float* __restrict__ attn_sink,  // [NUM_HEADS], nullable
+-                                 __grid_constant__ const PrefillColdParams cold) {
+-  prefill_mg_impl<MT, QkMode, NUM_HEADS, PAGE_BLOCK_SIZE, /*DUAL_CACHE=*/false,
+-                  /*PAGE_BLOCK_SIZE_EXTRA=*/PAGE_BLOCK_SIZE, MG_N_HG_T>(
+-      Q, KV_cache, indices, /*KV_cache_extra=*/nullptr, /*indices_extra=*/nullptr, output, out_lse,
+-      attn_sink, cold);
+-}
+-
+-// Dual-cache __global__ wrapper. topk and topk_extra are runtime;
+-// PAGE_BLOCK_SIZE_EXTRA stays template because it changes the KV stride.
+-template <ModelType MT, QkComputeMode QkMode, int NUM_HEADS, int PAGE_BLOCK_SIZE,
+-          int PAGE_BLOCK_SIZE_EXTRA, int MG_N_HG_T = MG_N_HG_DEFAULT>
+-__global__ void __launch_bounds__(BLOCK_THREADS, 1)
+-    sparse_mla_prefill_mg_dual_kernel(const bf16* __restrict__ Q,
+-                                      const uint8_t* __restrict__ KV_cache,
+-                                      const int32_t* __restrict__ indices,
+-                                      const uint8_t* __restrict__ KV_cache_extra,
+-                                      const int32_t* __restrict__ indices_extra,
+-                                      bf16* __restrict__ output, float* __restrict__ out_lse,
+-                                      const float* __restrict__ attn_sink,  // [NUM_HEADS], nullable
+-                                      __grid_constant__ const PrefillColdParams cold) {
+-  prefill_mg_impl<MT, QkMode, NUM_HEADS, PAGE_BLOCK_SIZE, /*DUAL_CACHE=*/true,
+-                  PAGE_BLOCK_SIZE_EXTRA, MG_N_HG_T>(
+-      Q, KV_cache, indices, KV_cache_extra, indices_extra, output, out_lse, attn_sink, cold);
+-}
+-
+-// Dual-cache full-tile wrapper for fixed-length inputs.
+-template <ModelType MT, int NUM_HEADS, int PAGE_BLOCK_SIZE, int PAGE_BLOCK_SIZE_EXTRA,
+-          int MG_N_HG_T = MG_N_HG_DEFAULT>
+-__global__ void __launch_bounds__(BLOCK_THREADS, 1) sparse_mla_prefill_mg_dual_fulltile_kernel(
+-    const bf16* __restrict__ Q, const uint8_t* __restrict__ KV_cache,
+-    const int32_t* __restrict__ indices, const uint8_t* __restrict__ KV_cache_extra,
+-    const int32_t* __restrict__ indices_extra, bf16* __restrict__ output,
+-    float* __restrict__ out_lse, const float* __restrict__ attn_sink,
+-    __grid_constant__ const PrefillColdParams cold) {
+-  prefill_mg_impl<MT, QkComputeMode::BF16, NUM_HEADS, PAGE_BLOCK_SIZE, /*DUAL_CACHE=*/true,
+-                  PAGE_BLOCK_SIZE_EXTRA, MG_N_HG_T, /*ASSUME_FULL_TILES=*/true>(
+-      Q, KV_cache, indices, KV_cache_extra, indices_extra, output, out_lse, attn_sink, cold);
+-}

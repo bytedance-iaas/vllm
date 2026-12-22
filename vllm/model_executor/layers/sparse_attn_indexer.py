@@ -55,6 +55,7 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
     DeepseekV32IndexerPrefillChunkMetadata,
+    dp8_lsa_prefill,
     tp_prefill_row_sharding_supported,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
@@ -828,9 +829,11 @@ def sparse_attn_indexer(
                 dcp_world_size * c.local_total_seq_lens for c, _ in pcp_chunks
             )
             deinterleaved_rows = max(idx.shape[0] for _, idx in pcp_chunks)
-            for rows in (gathered_rows, deinterleaved_rows):
+            for num_rows_needed in (gathered_rows, deinterleaved_rows):
                 gather_specs.extend(
-                    _gather_workspace_shapes(rows, head_dim, fp8_dtype, use_fp4_cache)
+                    _gather_workspace_shapes(
+                        num_rows_needed, head_dim, fp8_dtype, use_fp4_cache
+                    )
                 )
         k_quant_full, k_scale_full, *gather_bufs = workspace_manager.get_simultaneous(
             values_spec,
@@ -971,8 +974,11 @@ def sparse_attn_indexer(
                         q_slice_cast, q_scale_slice, weights[row_start:row_end]
                     )
                     row_ends = cu_seqlen_ke - cu_seqlen_ks
+                    from vllm.model_executor.kernels import tk300_prefill
+
                     logits = as_fp32_logits(
-                        fp8_fp4_mqa_logits(
+                        tk300_prefill.index_logits(
+                            fp8_fp4_mqa_logits,
                             (q_slice_cast, q_scale_slice),
                             (k_quant_cast, k_scale_cast),
                             chunk_weights,
@@ -1130,7 +1136,18 @@ def sparse_attn_indexer(
             padded_q_scale, decode_weights = mqa_logits_mx_inputs(
                 padded_q_quant_cast, padded_q_scale, weights[:num_padded_tokens]
             )
-            logits = fp8_fp4_paged_mqa_logits(
+            paged_impl = fp8_fp4_paged_mqa_logits
+            if (
+                use_fp4_cache
+                and kv_cache.shape[1] == 128
+                and current_platform.is_cuda()
+                and current_platform.is_device_capability_family(120)
+                and dp8_lsa_prefill()
+            ):
+                from vllm.model_executor.layers.dsv41_paged128 import paged128
+
+                paged_impl = paged128
+            logits = paged_impl(
                 (padded_q_quant_cast, padded_q_scale),
                 kv_cache,
                 decode_weights,

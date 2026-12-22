@@ -1,0 +1,19 @@
+--- a/mooncake_concurrent.py
++++ b/mooncake_concurrent.py
+@@ -17,7 +17,7 @@
+
+ CONFIG = json.loads(Path(__file__).with_name("config.json").read_text())
+ HOST = os.environ["VLLM_HOST_IP"]
+-PREFILL = f"http://{HOST}:{CONFIG['prefill']['port']}"
++PREFILL = f"http://127.0.0.1:{CONFIG['prefill']['port']}"
+ DECODE = f"http://{CONFIG['decodeHeadService']}:{CONFIG['decode']['port']}"
+ BOOTSTRAP = f"http://{HOST}:{CONFIG['rdma']['bootstrapPort']}"
+ PREFILL_TP = CONFIG["prefill"]["tensorParallelSize"]
+@@ -224,4 +224,4 @@
+
+
+ if __name__ == "__main__":
+-    uvicorn.run(app, host="0.0.0.0", port=CONFIG["router"]["port"])
+\ No newline at end of file
++    uvicorn.run(app, host="127.0.0.1", port=CONFIG["router"]["port"])
+\ No newline at end of file
