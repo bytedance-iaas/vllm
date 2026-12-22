@@ -23,6 +23,7 @@ CUDA graphs (FULL, mirroring DFlash) cover the whole draft step: the parallel
 backbone forward AND the sequential Markov sampling.
 """
 
+from contextlib import nullcontext
 from typing import Any
 
 import numpy as np
@@ -338,11 +339,28 @@ class DSparkSpeculator(DFlashSpeculator):
     ) -> None:
         # Full draft step (captured under CUDA graph): parallel backbone forward
         # then sequential Markov sampling over its hidden state outputs.
-        head_hidden = self._run_model(
-            num_tokens_padded,
-            attn_metadata,
-            slot_mappings,
-            num_tokens_across_dp,
-            cudagraph_runtime_mode,
+        session = getattr(self, "iaas_shared_session", None)
+        use_shared = (
+            session is not None
+            and 0 < num_tokens_padded <= session.max_rows
+            and torch.cuda.is_current_stream_capturing()
         )
+        scope = nullcontext()
+        if use_shared:
+            from vllm.model_executor.layers.fused_moe.tk300_iaas_mega_moe import (
+                draft_capture,
+            )
+
+            scope = draft_capture(session, num_tokens_padded)
+        with scope:
+            head_hidden = self._run_model(
+                num_tokens_padded,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+            )
+        if use_shared:
+            assert self.query_cudagraph_manager is not None
+            self.query_cudagraph_manager.iaas_shared_rows.add(num_tokens_padded)
         self._sample_sequential(num_reqs, head_hidden)

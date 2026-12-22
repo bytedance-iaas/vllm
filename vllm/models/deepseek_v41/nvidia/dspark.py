@@ -438,7 +438,13 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
                 )
                 name = name.removesuffix(".scale") + suffix
             if ".shared_experts." in name:
-                experts = self.model.layers[extract_layer_index(name)].ffn.experts
+                from vllm.model_executor.layers.fused_moe.tk300_iaas_mega_moe import (
+                    pack_shared_piece,
+                )
+
+                moe = self.model.layers[extract_layer_index(name)].ffn
+                pack_shared_piece(moe, name, loaded_weight)
+                experts = moe.experts
                 if getattr(experts, "has_fused_shared_experts", False):
                     loaded_params.add(
                         experts.load_shared_expert_weight(name, loaded_weight)

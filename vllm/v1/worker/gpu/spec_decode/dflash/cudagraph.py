@@ -6,6 +6,7 @@ from typing import Any
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import (
     build_attn_metadata,
@@ -76,6 +77,13 @@ class DFlashCudaGraphManager(CudaGraphManager):
     """DFlash CudaGraphManager for the parallel-drafting query forward,
     building its own attention metadata from scratch."""
 
+    def run_fullgraph(self, desc: BatchExecutionDescriptor):
+        super().run_fullgraph(desc)
+        if desc.num_tokens in self.iaas_shared_rows:
+            init_logger(__name__).info_once(
+                "iaas-mega-moe DSpark shared replay: rows=%d", desc.num_tokens
+            )
+
     def capture(
         self,
         forward_fn: Callable,
@@ -128,4 +136,5 @@ class DFlashCudaGraphManager(CudaGraphManager):
 
             return forward
 
+        self.iaas_shared_rows: set[int] = set()
         super().capture(create_forward_fn, progress_bar_desc)

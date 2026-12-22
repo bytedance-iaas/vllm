@@ -1035,7 +1035,29 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         w13_bias = getattr(layer, "w13_bias", None)
         w2_bias = getattr(layer, "w2_bias", None)
 
+        iaas_panels = ()
+        if (
+            os.getenv("VLLM_TK300_IAAS_MEGA_MOE") == "1"
+            and self.mxfp4_backend == Mxfp4MoeBackend.HUMMING
+            and (
+                layer.global_num_experts in (384, 416)
+                or (
+                    layer.global_num_experts == 128
+                    and os.getenv("VLLM_TK300_IAAS_SHARED_EXPERTS") == "1"
+                )
+            )
+            and layer.local_num_experts == layer.global_num_experts // 32
+            and w13.shape[1:] == (4608, 2560)
+            and w2.shape[1:] == (5120, 1152)
+        ):
+            from vllm.model_executor.layers.fused_moe.tk300_iaas_mega_moe import (
+                pack_checkpoint_panels,
+            )
+
+            iaas_panels = pack_checkpoint_panels(w13, w2, w13_scale, w2_scale)
         self._setup_kernel(layer, w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
+        for name, panel in zip(("iaas_w13_panel", "iaas_w2_panel"), iaas_panels):
+            layer.register_parameter(name, torch.nn.Parameter(panel, requires_grad=False))
 
     def get_fused_moe_quant_config(
         self,

@@ -159,6 +159,20 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
         )
 
+        self.iaas_shared_panels = None
+        self.iaas_shared_pending = {}
+
+    def _forward_fused_moe(self, hidden_states, input_ids=None):
+        if self.iaas_shared_panels is not None:
+            from vllm.model_executor.layers.fused_moe.tk300_iaas_mega_moe import (
+                apply_shared_graph,
+            )
+
+            output = apply_shared_graph(self, hidden_states, input_ids)
+            if output is not None:
+                return output
+        return super()._forward_fused_moe(hidden_states, input_ids)
+
     def defer_finalize(self) -> None:
         """Leave the routed top-k reduction to the next fused all-reduce + mHC.
 
@@ -1623,7 +1637,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if ".shared_experts." in name:
                 if is_pp_missing_parameter(name, self):
                     continue
-                experts = self.layers[extract_layer_index(name)].ffn.experts
+                from vllm.model_executor.layers.fused_moe.tk300_iaas_mega_moe import (
+                    pack_shared_piece,
+                )
+
+                moe = self.layers[extract_layer_index(name)].ffn
+                pack_shared_piece(moe, name, loaded_weight)
+                experts = moe.experts
                 if getattr(experts, "has_fused_shared_experts", False):
                     loaded_params.add(
                         experts.load_shared_expert_weight(name, loaded_weight)

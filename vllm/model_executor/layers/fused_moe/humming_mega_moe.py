@@ -107,7 +107,7 @@ def setting(suffix: str, default: str | None = None) -> str | None:
 
 
 def enabled() -> bool:
-    return setting("") == "1"
+    return setting("") == "1" or os.getenv("VLLM_TK300_IAAS_MEGA_MOE") == "1"
 
 
 def _ok(result):
@@ -727,6 +727,11 @@ class HummingMegaMoEHelper:
         q = self.experts.quant_config
         assert (w1.data_ptr(), w2.data_ptr()) == self.identity
         s = self.session
+        if getattr(s, "backend", None) == "iaas-mega-moe":
+            assert not s.shared_expert, "shared layer must enter the fused graph path"
+            s.apply(self, scope, output, hidden_states, w1, ids, weights)
+            shared_callback()
+            return True
         b = s.views(scope.rows)
         receive_rows = s.world_size * scope.rows
         data, scales, secondary = self.experts.process_input("w13", hidden_states, None)
@@ -821,8 +826,18 @@ def initialize_target(manager, model):
 
     group = get_ep_group().device_group
     world_size = dist.get_world_size(group)
+    from .tk300_iaas_mega_moe import (
+        IAASMegaMoESession,
+        _validate_shared_layers,
+        panel_views,
+        shared_enabled,
+    )
+
+    use_iaas = os.getenv("VLLM_TK300_IAAS_MEGA_MOE") == "1"
     report: dict[str, Any] = {
         "enabled": enabled(),
+        "backend": "iaas" if use_iaas else "humming",
+        "ep32_variant": os.getenv("VLLM_TK300_HUMMING_EP32", ""),
         "errors": [],
         "inventory": [],
         "capacity": None,
@@ -855,6 +870,11 @@ def initialize_target(manager, model):
             assert manager.vllm_config.lora_config is None, "LoRA managers stay stock"
             assert manager.ubatch_runner is None, "DBO managers stay stock"
             assert manager.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            if use_iaas:
+                assert world_size == 32 and physical_experts in (384, 416)
+                if shared_enabled():
+                    shared_layers = _validate_shared_layers(model, physical_experts, 6)
+                    assert len(shared_layers) == 40
             layers = [
                 (name, layer)
                 for name, layer in model.named_modules()
@@ -894,6 +914,8 @@ def initialize_target(manager, model):
                     layer.expert_map,
                     helper.pf.buffer.rank,
                 )
+                if use_iaas:
+                    helper.iaas_panels = panel_views(layer)
                 report["inventory"].append((name, layouts))
                 helpers.append(helper)
             if placement is not None:
@@ -902,38 +924,59 @@ def initialize_target(manager, model):
                     raise ValueError(
                         f"humming-mega-moe requires 2xLSA16, got {placement['domain']}"
                     )
-            asset_path = setting("ASSETS")
-            if not asset_path:
-                raise ValueError("TK300_HUMMING_MEGA_MOE_ASSETS is required")
-            root = Path(asset_path)
-            inventory = tuple(helper.identity for helper in helpers)
-            report["reuse"] = existing is not None
-            if existing is not None:
-                assert not existing.destroyed and existing.max_rows == capacity
-                assert existing.root == root and existing.inventory == inventory
-                assert existing.num_experts == physical_experts
-                assets = existing.assets
-                session = existing
+            if use_iaas:
+                inventory = tuple(helper.identity for helper in helpers)
+                if existing is None:
+                    session = IAASMegaMoESession(
+                        helpers[0].pf.buffer, capacity, physical_experts, inventory,
+                        shared_expert=shared_enabled(),
+                    )
+                else:
+                    assert (
+                        isinstance(existing, IAASMegaMoESession)
+                        and existing.max_rows == capacity
+                        and existing.inventory == inventory
+                        and not existing.destroyed
+                    )
+                    session = existing
+                report["reuse"] = existing is not None
             else:
-                assets = HummingMegaMoEAssets(root, capacity, world_size, local_experts)
-                session = HummingMegaMoESession(helpers[0].pf.buffer, capacity, assets)
-                session.inventory = inventory
-                session.reserve()
-            report["assets"] = assets.pins
-            report["abi"] = {
-                "bf16_combine": assets.bf16,
-                "torch": str(torch.__version__),
-                "cuda": torch.version.cuda,
-                "sm": torch.cuda.get_device_capability(),
-                "native": assets.native.NATIVE_SIDECAR,
-                "w13": assets.w13.resources,
-                "w2": assets.w2.resources,
-                "topology": {
-                    key: value
-                    for key, value in os.environ.items()
-                    if key.startswith(("DEEPEP_", "NCCL_"))
-                },
-            }
+                asset_path = setting("ASSETS")
+                if not asset_path:
+                    raise ValueError("TK300_HUMMING_MEGA_MOE_ASSETS is required")
+                root = Path(asset_path)
+                inventory = tuple(helper.identity for helper in helpers)
+                report["reuse"] = existing is not None
+                if existing is not None:
+                    assert not existing.destroyed and existing.max_rows == capacity
+                    assert existing.root == root and existing.inventory == inventory
+                    assert existing.num_experts == physical_experts
+                    assets = existing.assets
+                    session = existing
+                else:
+                    assets = HummingMegaMoEAssets(
+                        root, capacity, world_size, local_experts
+                    )
+                    session = HummingMegaMoESession(
+                        helpers[0].pf.buffer, capacity, assets
+                    )
+                    session.inventory = inventory
+                    session.reserve()
+                report["assets"] = assets.pins
+                report["abi"] = {
+                    "bf16_combine": assets.bf16,
+                    "torch": str(torch.__version__),
+                    "cuda": torch.version.cuda,
+                    "sm": torch.cuda.get_device_capability(),
+                    "native": assets.native.NATIVE_SIDECAR,
+                    "w13": assets.w13.resources,
+                    "w2": assets.w2.resources,
+                    "topology": {
+                        key: value
+                        for key, value in os.environ.items()
+                        if key.startswith(("DEEPEP_", "NCCL_"))
+                    },
+                }
     except Exception as error:
         report["errors"].append(f"{type(error).__name__}: {error}")
     gathered = [None] * world_size
@@ -965,8 +1008,9 @@ def initialize_target(manager, model):
     manager.humming_mega_moe_replay_hits = 0
     manager.add_humming_mega_moe_candidates()
     logger.info(
-        "humming-mega-moe target admitted: rank=%d main_layers=40 capacity=%d "
+        "%s target admitted: rank=%d main_layers=40 capacity=%d "
         "draft=stock physical=%d local=%d eplb=%s",
+        getattr(session, "backend", "humming-mega-moe"),
         session.rank,
         session.max_rows,
         physical_experts,
@@ -977,6 +1021,14 @@ def initialize_target(manager, model):
 
 def configure_graph(graph, scope):
     """Validate the GEMM nodes and configure the retained INT8 weight window."""
+    if getattr(scope.session, "backend", None) == "iaas-mega-moe":
+        assert Counter(scope.calls) == Counter((0, w1) for w1, _ in scope.inventory)
+        graph.instantiate()
+        logger.info(
+            "iaas-mega-moe captured rows=%d layers=%d shared=%s",
+            scope.rows, len(scope.inventory), scope.session.shared_expert,
+        )
+        return
     import cuda.bindings.driver as d
 
     expected = Counter(

@@ -619,8 +619,8 @@ class CudaGraphManager:
                 or self.humming_mega_moe_replay_hits % 100 == 0
             ):
                 logger.info(
-                    "humming-mega-moe target replay: rank=%d hits=%d "
-                    "rows=%d main_layers=40",
+                    "%s target replay: rank=%d hits=%d rows=%d main_layers=40",
+                    getattr(self.humming_mega_moe_session, "backend", "humming-mega-moe"),
                     self.humming_mega_moe_session.rank,
                     self.humming_mega_moe_replay_hits,
                     desc.num_tokens,

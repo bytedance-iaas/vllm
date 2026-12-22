@@ -827,6 +827,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         initialize_target(self.cudagraph_manager, self.model)
+        from vllm.model_executor.layers.fused_moe.tk300_iaas_mega_moe import (
+            initialize_shared_draft,
+            shared_enabled,
+        )
+
+        if shared_enabled():
+            from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+            target = self.cudagraph_manager.humming_mega_moe_session
+            assert target is not None and target.shared_expert
+            assert isinstance(self.speculator, DSparkSpeculator)
+            self.speculator.iaas_shared_session = initialize_shared_draft(
+                target, self.speculator.model
+            )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
             self.fast_prefill = FastPrefillHelper(
                 self.cudagraph_manager, self.max_num_tokens
