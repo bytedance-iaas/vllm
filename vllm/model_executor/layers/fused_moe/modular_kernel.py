@@ -1771,19 +1771,24 @@ class FusedMoEKernelModularImpl:
                 )
             return fused_out
 
-        return self._finalize(
-            output,
-            fused_out,
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            apply_router_weight_on_input,
-            shared_experts=shared_experts,
-            shared_experts_input=shared_experts_input,
-            reduction=(
-                expert_tokens_meta.deferred_unpermute if expert_tokens_meta else None
-            ),
-        )
+        deferred = expert_tokens_meta.deferred_unpermute if expert_tokens_meta else None
+        try:
+            return self._finalize(
+                output,
+                fused_out,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                apply_router_weight_on_input,
+                shared_experts=shared_experts,
+                shared_experts_input=shared_experts_input,
+                reduction=deferred,
+            )
+        except BaseException:
+            # A shared expert can fail before synchronous finalize joins the sender.
+            if deferred is not None:
+                deferred.wait_for_prefix()
+            raise
 
 
 @final
