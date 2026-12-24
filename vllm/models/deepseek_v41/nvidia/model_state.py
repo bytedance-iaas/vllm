@@ -860,7 +860,7 @@ class DeepseekV41ModelState(DefaultModelState):
             is_padding = self._kept_is_padding[:num_padded]
             is_padding[:num_real].fill_(False)
             is_padding[num_real:].fill_(True)
-        owner = None
+        replay_info: dict[str, Any] = {}
         if (
             pcp is not None
             and pcp.suffix_segments
@@ -868,6 +868,13 @@ class DeepseekV41ModelState(DefaultModelState):
             and get_pcp_group().ranks == get_ep_group().ranks
         ):
             owner = pcp.single_suffix_owner(layers.window, num_padded)
+            if owner is not None:
+                replay_info["pcp_replay_owner"] = owner
+                if len(pcp.suffix_segments) == 1 and envs.VLLM_DSV41_PCP_SHARD_INDEXER:
+                    replay_info["pcp_indexer_shape"] = (
+                        num_padded,
+                        int(pcp.global_seq_lens_cpu_upper_bound_np[0]),
+                    )
         layers.replay_batch = ReplayBatch(
             self._kept_rows[:num_tokens],
             create_forward_context(
@@ -875,9 +882,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 self.vllm_config,
                 dp_metadata=dp_metadata,
                 is_padding=is_padding,
-                additional_kwargs={"pcp_replay_owner": owner}
-                if owner is not None
-                else None,
+                additional_kwargs=replay_info or None,
                 cudagraph_runtime_mode=cg_mode,
                 batch_descriptor=BatchDescriptor(num_tokens=num_padded),
                 slot_mapping=build_slot_mappings_by_layer(

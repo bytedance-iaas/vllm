@@ -28,6 +28,36 @@ requires_accelerator = pytest.mark.skipif(
 )
 
 
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(120), reason="native SM120 MXFP4 scorer"
+)
+def test_pcp_replay_native_indexer_candidates():
+    from vllm.models.deepseek_v41.nvidia.ops.pcp_indexer import _score_rows
+
+    device = "cuda"
+    length, pages = 65599, 1025
+    storage = torch.zeros((pages, 64 * 68 + 16), dtype=torch.uint8, device=device)
+    storage[:, 64 * 64 : 64 * 68] = 127  # four unit UE8M0 scales per key
+    storage[-8:, : 64 * 64] = 0x22  # exactly 512 tied winners in logical pages 0..7
+    cache = storage[:, : 64 * 68].view(pages, 64, 68)
+    table = torch.arange(pages - 1, -1, -1, dtype=torch.int32, device=device)[None, :]
+    ends = table.new_tensor([length - 14, length])
+    q = torch.full((2, 32, 64), 0x22, dtype=torch.uint8, device=device)
+    scales = table.new_full((2, 32), 0x7F7F7F7F)
+    weights = torch.ones((2, 32), device=device)
+    chosen = table.new_empty((2, 2048))
+    args = (q, scales, weights, ends, table, cache, length, chosen)
+    result = _score_rows(*args, True, "auto")
+    expected = torch.arange(512, device=device, dtype=torch.int32).expand(2, -1)
+    assert torch.equal(result[:, :512].sort(dim=1).values, expected)
+    assert (chosen == ((ends - 1) // 8)[:, None]).any(dim=1).all()
+    # All admitted scores now tie; masked winners must never be resurrected.
+    chosen.fill_(-1)
+    chosen[:, :64] = torch.arange(64, 128, device=device)
+    tokens = _score_rows(*args, False, "auto")
+    assert torch.equal(tokens.sort(dim=1).values, expected + 512)
+
+
 def _local_count(length: int, rank: int, world: int, interleave: int) -> int:
     return sum(1 for pos in range(length) if (pos // interleave) % world == rank)
 

@@ -995,9 +995,8 @@ def maybe_build_pcp_manager(
     dcp_rank = get_dcp_group().rank_in_group if dcp_size > 1 else 0
 
     record_owner = (
-        envs.VLLM_DSV41_PCP_REPLAY_OWNER_MOE
-        and vllm_config.is_dsv41_full_prefill_pcp_mooncake
-    )
+        envs.VLLM_DSV41_PCP_REPLAY_OWNER_MOE or envs.VLLM_DSV41_PCP_SHARD_INDEXER
+    ) and vllm_config.is_dsv41_full_prefill_pcp_mooncake
     return cls(
         record_replay_owner=record_owner,
         replay_window=(
