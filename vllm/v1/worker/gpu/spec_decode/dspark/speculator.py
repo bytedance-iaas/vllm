@@ -291,6 +291,21 @@ class DSparkSpeculator(DFlashSpeculator):
             self.context_window = max(tails)
             self._context_row_pool = UvaBufferPool(self.max_num_tokens, torch.int64)
 
+    def can_discard_prefill_context(self, batch: InputBatch) -> bool:
+        """Called on the global batch after ruling out observable target logits."""
+        if (
+            type(self) is not DSparkSpeculator
+            or self.context_window is None
+            or self.draft_logits is not None
+            or self.acceptance_estimator is not None
+            or self.draft_watermarker is not None
+        ):
+            return False
+        # set_attn includes the allocator rejection margin and excludes draft
+        # groups that must survive for prefix caching or producer transfer.
+        end = batch.seq_lens_cpu_upper_bound.numpy()[: batch.num_reqs]
+        return bool(np.all(batch.prefill_len_np - end >= self.context_window))
+
     def _context_rows(self, input_batch: InputBatch) -> torch.Tensor | None:
         """Keep only scheduled rows within each request's draft context window.
 

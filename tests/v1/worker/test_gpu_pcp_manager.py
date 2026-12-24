@@ -110,6 +110,60 @@ def test_pcp_discarded_prefill_sampler(boundary, monkeypatch):
     assert result.logprobs_tensors is result.num_nans is None
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "lens,window,observer,expected",
+    [
+        ([144, 160], 128, None, True),
+        ([145, 161], 128, None, True),
+        ([144, 159], 128, None, False),
+        ([16, 160], 128, None, False),
+        ([144, 160], None, None, False),
+        ([144, 160], 128, "draft_logits", False),
+        ([144, 160], 128, "acceptance_estimator", False),
+        ([144, 160], 128, "draft_watermarker", False),
+    ],
+)
+def test_pcp_discard_dspark_context(lens, window, observer, expected):
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    spec: Any = DSparkSpeculator.__new__(DSparkSpeculator)
+    spec.context_window = window
+    spec.draft_logits = spec.acceptance_estimator = spec.draft_watermarker = None
+    if observer:
+        setattr(spec, observer, object())
+    batch = SimpleNamespace(
+        num_reqs=2,
+        prefill_len_np=np.array(lens),
+        seq_lens_cpu_upper_bound=torch.tensor([16, 32, 999]),
+    )
+    assert spec.can_discard_prefill_context(batch) is expected
+
+
+@pytest.mark.parametrize("indices", [[], [2], [5, 0, 3]])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_pcp_invalidate_drafts(indices, device):
+    from vllm.v1.worker.gpu.states import RequestState
+
+    if device == "cuda" and (not torch.cuda.is_available() or torch.version.hip):
+        pytest.skip("CUDA sync detection required")
+    state = RequestState.__new__(RequestState)
+    state.draft_tokens = torch.arange(30, device=device).reshape(6, 5)
+    mapping = torch.tensor(indices, dtype=torch.int64, device=device)
+    expected = torch.arange(30).reshape(6, 5)
+    expected[indices] = -1
+    if device == "cuda":
+        previous = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            state.invalidate_drafts(mapping)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+    else:
+        state.invalidate_drafts(mapping)
+    torch.testing.assert_close(state.draft_tokens.cpu(), expected)
+
+
 def _make_config(cudagraph_mode: CUDAGraphMode):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(

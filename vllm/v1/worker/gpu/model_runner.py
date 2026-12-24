@@ -349,6 +349,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and os.getenv("DSV41_PCP_SKIP_INTERMEDIATE_SAMPLER") == "1"
         )
 
+        self._skip_pcp_intermediate_restore = (
+            self._skip_pcp_prefill_sampler
+            and os.getenv("DSV41_PCP_SKIP_INTERMEDIATE_RESTORE") == "1"
+        )
+
         # Pooling models.
         self.is_pooling_model = self.model_config.runner_type == "pooling"
         self.pooling_runner: PoolingRunner | None = None
@@ -2407,9 +2412,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert hidden_states is not None
         draft_hidden_states = hidden_states
         if self.pcp_manager is not None:
-            hidden_states, aux_hidden_states, input_batch = (
-                self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
-            )
+            input_batch = self.pcp_manager.global_batch
 
         skipped = None
         if (
@@ -2426,6 +2429,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             skipped = self.sampler.try_skip_discarded_prefill(
                 input_batch, self.prompt_logprobs_worker
             )
+        skip_restore = False
+        if self.pcp_manager is not None:
+            skip_restore = (
+                self._skip_pcp_intermediate_restore
+                and skipped is not None
+                and self.adaptive_verification is None
+                and self.speculator is not None
+                and self.speculator.can_discard_prefill_context(input_batch)
+            )
+            if not skip_restore:
+                hidden_states, aux_hidden_states, input_batch = (
+                    self.pcp_manager.restore_for_sampling(
+                        hidden_states, aux_hidden_states
+                    )
+                )
+
         if skipped is not None:
             sampler_output, num_sampled, num_rejected = (
                 skipped,
@@ -2530,7 +2549,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
-        if self.speculator is not None:
+        if skip_restore:
+            self.req_states.invalidate_drafts(input_batch.idx_mapping)
+        elif self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
                 self.speculator.prepare_propose(
