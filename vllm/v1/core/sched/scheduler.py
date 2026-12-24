@@ -1769,6 +1769,11 @@ class Scheduler(SchedulerInterface):
         # table. Drained every step so stale offers cannot accumulate.
         boundary_state_offloads = self.kv_cache_manager.take_boundary_state_offloads()
 
+        writer_step = (
+            self.sched_step_seq + 1
+            if self.defer_block_free and total_num_scheduled_tokens > 0
+            else 0
+        )
         kv_connector_block_state = None
         if self.connector is not None:
             # Any request scheduled this step can become a connector job now,
@@ -1782,6 +1787,7 @@ class Scheduler(SchedulerInterface):
                 req_ids=block_state_req_ids,
                 resolve_block_ids=self.kv_cache_manager.get_block_ids,
                 boundary_state_offloads=boundary_state_offloads,
+                writer_step=writer_step,
             )
 
         kv_cache_block_copies, cow_retained_blocks = (
@@ -1858,8 +1864,8 @@ class Scheduler(SchedulerInterface):
 
         # Advance the fence only for non-empty steps (those that actually
         # write KV and have their output processed later in update_from_output).
-        if self.defer_block_free and total_num_scheduled_tokens > 0:
-            self.sched_step_seq += 1
+        if writer_step:
+            self.sched_step_seq = writer_step
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
