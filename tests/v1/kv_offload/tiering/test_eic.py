@@ -25,8 +25,10 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadingGroupConfig
 from vllm.v1.kv_offload.tiering.base import TransferJob
 from vllm.v1.kv_offload.tiering.eic import host_budget
+from vllm.v1.kv_offload.tiering.eic import manager as eic_manager
 from vllm.v1.kv_offload.tiering.eic.host_budget import HostByteBudget
 from vllm.v1.kv_offload.tiering.eic.pages import DirectPages
+from vllm.v1.kv_offload.tiering.eic.read_policy import ReadCost, ReadProgress
 from vllm.v1.kv_offload.tiering.eic.transport import EicClient, RegisteredLane
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
@@ -524,3 +526,90 @@ def test_parallel_read_window_drains_siblings_and_never_publishes_across_gap(
             assert result.transfer_bytes == 113920 * len(expected)
         assert host[0] == (99 if completion == "gap" else 7)
         assert not tier.has_pending_work()
+
+
+class _Prompt(ReqContext):
+    @property
+    def num_prompt_tokens(self) -> int:
+        return 4096
+
+
+def test_read_cost_charges_queue_h2d_and_bounded_replay():
+    cost = ReadCost(44512, 113920, 8, 4, 128, 0)
+    n = 96
+    soft, hard = cost.budgets(n, n * 128, 3)
+    assert soft == pytest.approx(2.75 * (0.01 + n * 113920 / 900_000_000) + 0.05)
+    assert hard == pytest.approx(
+        (0.65 * n * 128 - 134) / 44512 - n * 113920 * 8 / 40_000_000_000
+    )
+    queued, hard2 = cost.budgets(n, n * 128, 4)
+    assert soft < queued < hard2 == hard
+    cost.observe(16 * 113920, 0.01)
+    assert cost.bytes_per_second == 16 * 113920 / 0.01
+    assert cost.budgets(1, 128, 0) == (0.0, 0.0)
+
+
+def test_parallel_progress_window_cannot_be_renewed_by_polling():
+    p = ReadProgress(10, 12, (10.4, 12))
+    p.staged = 8
+    p.mark_verified(10.1)
+    assert p.retry_at(10.41, 16, 0) is None
+    assert p.retry_at(10.41, 16, 4) == pytest.approx(10.7)
+    assert p.retry_at(10.65, 16, 4) == pytest.approx(10.7)
+    assert p.retry_at(10.71, 16, 4) is None
+    large = ReadProgress(10, 16, None, staged=3584)
+    large.mark_verified(10.6)
+    large.mark_verified(10.7)
+    assert large.retry_at(11.02, 4096, 2560) == pytest.approx(11.1)
+    assert large.retry_at(11.11, 4096, 2560) is None
+
+
+def test_factory_declines_uneconomic_read_before_io(factory_tier):
+    key = make_offload_key(b"x", 3)
+    ctx = _Prompt("short-hit")
+    with factory_tier(read_recompute_tokens_per_second=44512) as (tier, storage, _):
+        tier.submit_load(TransferJob(1, [key], np.array([0]), True, ctx))
+        (result,) = tier.get_finished_jobs()
+        assert not result.success and tier.lookup(key, ctx) is LookupResult.MISS
+        storage.mget.assert_not_called()
+
+
+def test_factory_stalled_window_falls_back_before_sdk_returns(
+    factory_tier, monkeypatch
+):
+    now = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(eic_manager, "time", clock)
+    entered = [threading.Event(), threading.Event()]
+    release = threading.Event()
+    keys = [make_offload_key(bytes([i]), 3) for i in range(3)]
+
+    def hold(names, opts, buffers):
+        i = int(names[0].rsplit(":", 1)[1], 16)
+        if i < 2:
+            entered[i].set()
+            assert release.wait(5)
+        return 0, None, SimpleNamespace(status_codes=[0])
+
+    # At this rate 3 pages justify a ~1.93s SDK budget; initial patience
+    # is ~0.28s. Both executing lanes can recover once, not indefinitely.
+    with factory_tier(
+        read_recompute_tokens_per_second=60, batch_chunks=1, read_lanes=2
+    ) as (tier, storage, _):
+        storage.mget.side_effect = hold
+        try:
+            tier.submit_load(
+                TransferJob(1, keys, np.arange(3), True, _Prompt("stalled"))
+            )
+            assert all(e.wait(5) for e in entered)
+            now += 0.3
+            assert not list(tier.get_finished_jobs())
+            now += 0.3
+            (result,) = tier.get_finished_jobs()
+            assert not result.success and result.successful_keys == ()
+            event = result.deferred_release
+            assert event is not None and not event.is_set()
+        finally:
+            release.set()
+        tier.drain_jobs()
+        assert event.is_set() and not list(tier.get_finished_jobs())
