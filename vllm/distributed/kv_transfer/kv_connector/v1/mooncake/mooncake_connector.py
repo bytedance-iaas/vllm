@@ -9,9 +9,9 @@ import queue
 import secrets
 import threading
 import time
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Collection
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Final
@@ -69,6 +69,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_regis
     register_shared_transfer_engine,
 )
 from vllm.distributed.parallel_state import (
+    get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -846,7 +847,12 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_worker: MooncakeConnectorWorker | None = None
         elif role == KVConnectorRole.WORKER:
             self.connector_scheduler = None
-            self.connector_worker = MooncakeConnectorWorker(
+            worker_cls = (
+                PCPMooncakeConnectorWorker
+                if vllm_config.is_dsv41_full_prefill_pcp_mooncake
+                else MooncakeConnectorWorker
+            )
+            self.connector_worker = worker_cls(
                 vllm_config, self.engine_id, kv_cache_config
             )
 
@@ -1012,7 +1018,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         pass
 
     def wait_for_save(self):
-        pass
+        if isinstance(self.connector_worker, PCPMooncakeConnectorWorker):
+            metadata = self._connector_metadata
+            assert isinstance(metadata, MooncakeConnectorMetadata)
+            self.connector_worker.publish_after_forward(metadata)
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         """Return worker-local transfer stats since the last call.
@@ -1405,6 +1414,8 @@ class MooncakeConnectorScheduler:
 class MooncakeConnectorWorker:
     """Implementation of Worker side methods."""
 
+    _passive_pcp_replica = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -1566,7 +1577,9 @@ class MooncakeConnectorWorker:
             self._sender_listener_t.start()
 
             # Start bootstrap server on global rank 0.
-            if should_launch_bootstrap_server(vllm_config):
+            if not self._passive_pcp_replica and should_launch_bootstrap_server(
+                vllm_config
+            ):
                 _, port = get_mooncake_bootstrap_addr(vllm_config)
                 self.bootstrap_server = MooncakeBootstrapServer("0.0.0.0", port)
                 self.bootstrap_server.start()
@@ -1691,9 +1704,7 @@ class MooncakeConnectorWorker:
             if self.sender_loop.is_running():
                 self.sender_loop.call_soon_threadsafe(self.sender_loop.stop)
                 self._sender_listener_t.join()
-            if should_launch_bootstrap_server(self.vllm_config) and hasattr(
-                self, "bootstrap_server"
-            ):
+            if hasattr(self, "bootstrap_server"):
                 self.bootstrap_server.shutdown()
         if not self.is_kv_producer and self.receiver_loop.is_running():
             self.receiver_loop.call_soon_threadsafe(self.receiver_loop.stop)
@@ -2739,8 +2750,9 @@ class MooncakeConnectorWorker:
             self.kv_block_len_per_layer,
         )
 
-        # No need to launch server for D node.
-        if self.is_kv_consumer:
+        # Replicas may share the registered engine with a store connector,
+        # but only the owner advertises this TP/PP endpoint to decoders.
+        if self.is_kv_consumer or self._passive_pcp_replica:
             return
 
         # httpx applies the timeout to each phase (connect, read, write, pool)
@@ -3290,6 +3302,7 @@ class MooncakeConnectorWorker:
             aborted_meta = self.reqs_need_send.pop(transfer_id, None)
             if aborted_meta is not None:
                 assert not aborted_meta.ready.is_set()
+                aborted_meta.ready.set()
 
     async def _send_lease_heartbeats(
         self, lease_heartbeats: dict[EngineId, LeaseHeartbeat]
@@ -3676,6 +3689,76 @@ def _lost_peer_monitor(sock: zmq.asyncio.Socket):
     finally:
         sock.disable_monitor()
         monitor.close(linger=0)
+
+
+class PCPMooncakeConnectorWorker(MooncakeConnectorWorker):
+    """One network sender, one local writer fence per replicated PCP cache."""
+
+    def __init__(
+        self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: "KVCacheConfig"
+    ):
+        assert (config := vllm_config.kv_transfer_config) is not None
+        if config.get_from_extra_config("pcp_sender_policy", "rank0") != "rank0":
+            raise ValueError("Replicated Mooncake PCP requires the rank0 sender policy")
+        self._passive_pcp_replica = get_pcp_group().rank_in_group != 0
+        self._publications: deque[Future[None]] = deque()
+        super().__init__(vllm_config, engine_id, kv_cache_config)
+
+    def start_load_kv(self, metadata: MooncakeConnectorMetadata):
+        # This pure producer finalizes KV after the draft context writer.
+        pass
+
+    def publish_after_forward(self, metadata: MooncakeConnectorMetadata) -> None:
+        if not (metadata.reqs_to_send or metadata.reqs_not_processed):
+            return
+        event = None
+        if any(blocks for _, blocks in metadata.reqs_to_send.values()):
+            event = torch.cuda.Event()
+            event.record()
+        self._publications.append(
+            asyncio.run_coroutine_threadsafe(
+                self._publish(metadata, event), self.sender_loop
+            )
+        )
+
+    async def _publish(
+        self, metadata: MooncakeConnectorMetadata, event: torch.cuda.Event | None
+    ) -> None:
+        if event is None:
+            await self.record_send_reqs(metadata)
+            return
+        # Claim D-first placeholders before waiting: the orphan timeout must
+        # not recycle a record while its producer's writes are in flight.
+        claims = MooncakeConnectorMetadata()
+        claims.reqs_not_processed = metadata.reqs_not_processed
+        claims.reqs_to_send = {
+            req: (tid, []) for req, (tid, _) in metadata.reqs_to_send.items()
+        }
+        await self.record_send_reqs(claims)
+        retired = {
+            req: self.reqs_need_send[tid]
+            for req, (tid, blocks) in metadata.reqs_to_send.items()
+            if blocks and tid not in claims.reqs_not_processed
+        }
+        await asyncio.to_thread(event.synchronize)
+        ready = MooncakeConnectorMetadata()
+        for req, record in retired.items():
+            tid = record.transfer_id
+            if self.reqs_need_send.get(tid) is not record:
+                continue  # Aborted or replaced while the device was writing.
+            if self._passive_pcp_replica:
+                # Only the local writer is done. The world-size aggregate
+                # still needs rank zero's lease/transport completion.
+                del self.reqs_need_send[tid]
+                self.finished_sending_reqs.add(req)
+            else:
+                ready.reqs_to_send[req] = metadata.reqs_to_send[req]
+        await self.record_send_reqs(ready)
+
+    def get_finished(self) -> tuple[set[str] | None, set[str] | None]:
+        while self._publications and self._publications[0].done():
+            self._publications.popleft().result()
+        return super().get_finished()
 
 
 async def _recv_unless_lost(

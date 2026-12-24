@@ -42,6 +42,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     MooncakeXferMetadata,
     MooncakeXferResponse,
     MooncakeXferResponseStatus,
+    PCPMooncakeConnectorWorker,
     PullReqMeta,
     SendBlockMeta,
     TransferRegion,
@@ -1507,6 +1508,56 @@ async def test_receive_kv_selects_remote_pp_workers(
         assert seen_addrs == expected_addrs
         assert pull_metas["d-req-1"].pull_tasks_count == 0
         decode_worker.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.asyncio
+@pytest.mark.parametrize("passive", [False, True])
+async def test_pcp_publication_waits_for_local_writes(passive):
+    worker = PCPMooncakeConnectorWorker.__new__(PCPMooncakeConnectorWorker)
+    worker._passive_pcp_replica = passive
+    worker._kv_lease_duration = 30
+    worker.finished_sending_reqs = set()
+    # Simulate a decoder-first pull for one of two retired producers.
+    record = SendBlockMeta("", "x1", [], asyncio.Event(), expire_time=0)
+    worker.reqs_need_send = {"x1": record}
+    retired = MooncakeConnectorMetadata()
+    retired.reqs_to_send = {"p1": ("x1", [[3]]), "p2": ("x2", [[4]])}
+    waiting = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def wait_for_writes():
+        loop.call_soon_threadsafe(waiting.set)
+        assert release.wait(5)
+
+    task = asyncio.create_task(
+        worker._publish(retired, SimpleNamespace(synchronize=wait_for_writes))
+    )
+    try:
+        await asyncio.wait_for(waiting.wait(), 5)
+        assert record.p_req_id == "p1" and record.expire_time == float("inf")
+        assert not record.ready.is_set()
+        assert not worker.finished_sending_reqs
+        aborted_record = worker.reqs_need_send["x2"]
+        abort = MooncakeConnectorMetadata()
+        abort.reqs_not_processed = {"x2"}
+        await worker._publish(abort, None)
+        assert aborted_record.ready.is_set() and "x2" not in worker.reqs_need_send
+        replacement = SendBlockMeta("p3", "x2", [], asyncio.Event())
+        worker.reqs_need_send["x2"] = replacement
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 5)
+
+    assert worker.reqs_need_send["x2"] is replacement and not replacement.ready.is_set()
+    if passive:
+        assert "x1" not in worker.reqs_need_send
+        assert worker.finished_sending_reqs == {"p1"}
+    else:
+        assert worker.finished_sending_reqs == set()
+        assert record.ready.is_set() and record.local_block_ids == [[3]]
+        assert time.perf_counter() < record.expire_time < float("inf")
 
 
 @pytest.mark.cpu_test
