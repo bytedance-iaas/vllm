@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -56,6 +57,57 @@ def test_profile_budget_covers_mixed_rank_local_rows(
             assert bound <= global_rows
     if pcp_size == 8 and max_decode_query_len == 6:
         assert manager.get_profile_num_tokens(16384, 32, max_decode_query_len) == 2216
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "intermediate",
+        "last",
+        "sampling",
+        "scores",
+        "trace",
+        "drafts",
+        "local",
+        "custom",
+    ],
+)
+def test_pcp_discarded_prefill_sampler(boundary, monkeypatch):
+    from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+
+    sampler: Any = Sampler.__new__(Sampler)
+    sampler.compute_nans = sampler.return_sampling_mask = False
+    sampler._has_custom_processors = boundary == "custom"
+    sampler.trace_replay_state = object() if boundary == "trace" else None
+    sampler.thinking_budget_state = SimpleNamespace(enabled=False)
+    sampler.sampling_states = SimpleNamespace(
+        temperature=SimpleNamespace(np=np.array([0.0, float(boundary == "sampling")]))
+    )
+    monkeypatch.setattr(sampler, "get_logprobs_dims", lambda _: None)
+    logprobs = PromptLogprobsWorker(2, torch.device("cpu"))
+    logprobs.uses_prompt_logprobs[1] = boundary == "scores"
+    batch = SimpleNamespace(
+        num_reqs=2,
+        req_ids=["a", "b"],
+        idx_mapping_np=np.array([1, 0]),
+        pcp=True if boundary == "local" else None,
+        has_structured_output_reqs=False,
+        num_draft_tokens=int(boundary == "drafts"),
+        seq_lens_cpu_upper_bound=torch.tensor([16, 32, 0]),
+        prefill_len_np=np.array([17, 32 if boundary == "last" else 33]),
+        logits_indices=torch.tensor([15, 31]),
+        seq_lens=torch.tensor([16, 32], dtype=torch.int32),
+    )
+    result = sampler.try_skip_discarded_prefill(batch, logprobs)
+    if boundary != "intermediate":
+        assert result is None
+        return
+    assert result is not None
+    assert result.sampled_token_ids.tolist() == [[-1], [-1]]
+    assert result.num_sampled.tolist() == result.num_rejected.tolist() == [0, 0]
+    assert result.logprobs_tensors is result.num_nans is None
 
 
 def _make_config(cudagraph_mode: CUDAGraphMode):
