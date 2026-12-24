@@ -662,7 +662,26 @@ class EplbState:
             logical_to_physical_map,
             logical_replica_count,
         )
-        self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
+        pc = self.parallel_config
+        balance_replicas = (
+            pc.eplb_config.balance_pcp_replicas
+            and model.num_redundant_experts > 0
+            and not self.is_async
+            and not pc.enable_elastic_ep
+            and pc.prefill_context_parallel_size == 8
+            and pc.tensor_parallel_size
+            == pc.data_parallel_size
+            == pc.pipeline_parallel_size
+            == 1
+            and not pc.use_ubatching
+            and current_platform.is_cuda()
+            and get_ep_group().world_size == 8
+        )
+        self._propagate_shared_tensors(
+            model,
+            num_unpadded_tokens_tensors,
+            physical_to_logical_map if balance_replicas else None,
+        )
 
         backend = self.parallel_config.eplb_config.communicator
         assert backend is not None, (
@@ -983,6 +1002,7 @@ class EplbState:
         self,
         model: "MixtureOfExperts",  # type: ignore[name-defined]
         num_unpadded_tokens_tensors: list[torch.Tensor],
+        pcp_layout: torch.Tensor | None = None,
     ) -> None:
         """Propagate shared tensors to every `EplbLayerState`.
 
@@ -1010,6 +1030,13 @@ class EplbState:
             if ls is not None:
                 ls.should_record_tensor = self.should_record_tensor
                 ls.num_unpadded_tokens_tensors = num_unpadded_tokens_tensors
+                # Synchronous migrations update all three maps in place. Keep
+                # a view of this layer, never a host-side snapshot of its layout.
+                ls.pcp_replica_layout = (
+                    pcp_layout[ls.moe_layer_idx]
+                    if pcp_layout is not None and ls.moe_layer_idx is not None
+                    else None
+                )
 
     def rearrange(
         self,
@@ -1471,6 +1498,9 @@ class EplbLayerState:
     router can read the correct per-[u]batch unpadded token count.
     """
 
+    moe_layer_idx: int | None = None
+    pcp_replica_layout: torch.Tensor | None = None
+
     def set_layer_state(
         self,
         moe_layer_idx: int,
@@ -1478,6 +1508,8 @@ class EplbLayerState:
         logical_to_physical_map: torch.Tensor,
         logical_replica_count: torch.Tensor,
     ) -> None:
+        self.moe_layer_idx = moe_layer_idx
+        self.pcp_replica_layout = None
         self.expert_load_view = expert_load_view[moe_layer_idx]
         self.logical_to_physical_map = logical_to_physical_map[moe_layer_idx]
         self.logical_replica_count = logical_replica_count[moe_layer_idx]

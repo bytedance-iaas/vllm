@@ -192,6 +192,10 @@ class EPLBConfig:
     size.
     """
 
+    balance_pcp_replicas: bool = False
+    """Use each PCP8 source's current load to route to existing replicas on
+    large batches. Requires synchronous, non-elastic, unbatched EP."""
+
     draft_num_redundant_experts: int | None = Field(default=None, ge=0)
     """Redundant expert count for an EPLB-backed MoE draft. If unset, the
     target count is inherited when target and draft routed expert counts match
