@@ -1404,6 +1404,20 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         )
         late_aux: list[torch.Tensor] = []
         if self.decoder_replay_layers is not None:
+            if self.decoder_replay_layers.write_only:
+                self.decoder_replay_layers.write_only = False
+                self.decoder_replay_layers.write_batch_kv(
+                    hidden_states,
+                    positions,
+                    local_input_ids,
+                    pre_mix,
+                    post_mix,
+                    res_mix,
+                    residual,
+                )
+                assert residual is not None
+                empty = residual.new_empty((0, residual.shape[-1]))
+                return (empty, late_aux) if self.aux_hidden_state_layers else empty
             hidden_states, pre_mix, *late_aux = self.decoder_replay_layers(
                 hidden_states,
                 positions,
