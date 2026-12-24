@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import numpy as np
 import pytest
 import torch
 
@@ -11,6 +12,7 @@ from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef, GPULoadStoreSpec
 from vllm.v1.kv_offload.cpu import gpu_worker
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.mixed_page_staging import MixedPageStager, _plan_runs
 
 
 @pytest.mark.parametrize(
@@ -52,13 +54,45 @@ def test_mixed_scatter_selection(case, monkeypatch):
         assert copy is gpu_worker.ops.swap_blocks_batch
 
 
+def test_staging_splits_holes_registrations_and_tiles():
+    ids = np.array([7, 3, 2, 4, 8, 1, 5, 12, 10, 11])
+    order, slots, stops = _plan_runs(ids, 4, np.array([3, 11]))
+    assert slots.tolist() == ids[order].tolist() == [1, 2, 3, 4, 5, 7, 8, 10, 11, 12]
+    assert stops == [2, 4, 5, 7, 8, 10]
+    assert _plan_runs(np.arange(0, 100, 2), 100, np.array([])) is None
+
+
+def test_staging_requires_one_contiguous_payload_in_a_host_slot():
+    host = torch.empty((6, 4096), dtype=torch.int8)
+    starts: list[int] = []
+    fields = [host[:, :16], host[:, 16:48]]
+    stager = MixedPageStager.from_views(fields, starts)
+    assert stager is not None
+    assert stager.host.stride() == (4096, 1) and stager.host.shape == (6, 48)
+    assert stager.widths == (2, 4) and stager.offsets == (0, 2)
+    assert not stager.try_load(np.arange(4), torch.empty(0))
+    assert stager.buffer is None
+    assert MixedPageStager.from_views(fields[::-1], starts) is None
+    assert MixedPageStager.from_views([fields[0], fields[1].clone()], starts) is None
+    assert MixedPageStager.from_views([host[:, :8], host[:, 16:48]], starts) is None
+    assert (
+        MixedPageStager.from_views(
+            [torch.empty((6, 8192), dtype=torch.int8)[:, :48]], starts
+        )
+        is None
+    )
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda()
     or not torch.cuda.is_available()
     or not gpu_worker.HAS_TRITON,
     reason="pinned mixed-page scatter needs CUDA and Triton",
 )
-def test_long_mixed_load_preserves_independent_rows_and_padding():
+@pytest.mark.parametrize("stage", [False, True])
+def test_long_mixed_load_preserves_independent_rows_and_padding(stage):
+    if stage and not current_platform.is_device_capability(120):
+        pytest.skip("staging targets SM120")
     pages = 703  # 90K-token hit
     host = torch.empty((pages, 114688), dtype=torch.uint8, pin_memory=True)
     # Each physical device row contains several fields and unrelated bytes.
@@ -89,12 +123,14 @@ def test_long_mixed_load_preserves_independent_rows_and_padding():
         registered.group_data_refs,
         False,
         mixed_page_views=[*host_views, *(t.tensor for t in registered.tensors)],
+        staging_registrations=[host.data_ptr()],
     )
     main = list(range(1, pages + 1))
     halves = list(range(2 * pages, 0, -1))
     spec = GPULoadStoreSpec(main, [pages], [0])
     spec.set_indexer_blocks(halves)
     ptrs = mixed_page_pointers(spec, registered)
+    ptrs.has_concurrent_compute = stage
     slots = CPULoadStoreSpec(list(reversed(range(pages))))
     try:
         for job in range(2):
@@ -103,6 +139,12 @@ def test_long_mixed_load_preserves_independent_rows_and_padding():
             handler.wait({job})
             (result,) = handler.get_finished()
             assert result.success and result.transfer_size == pages * offset
+            if stage:
+                assert (
+                    handler._stager is not None and handler._stager.buffer is not None
+                )
+            elif handler._stager is not None:
+                assert handler._stager.buffer is None
             src = host.flip(0)
             expected = torch.full_like(raw, 255, device="cpu")
             pos = 0

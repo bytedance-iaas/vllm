@@ -29,6 +29,7 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.cpu.host_register import host_register, host_unregister
+from vllm.v1.kv_offload.cpu.mixed_page_staging import MixedPageStager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.swap_blocks_triton import (
     THRESHOLD_BYTES,
@@ -345,6 +346,7 @@ class SingleDirectionOffloadingHandler:
         canonical_layout: bool = False,
         host_memory_is_pinned: bool = True,
         mixed_page_views: Sequence[torch.Tensor] = (),
+        staging_registrations: list[int] | None = None,
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -359,6 +361,7 @@ class SingleDirectionOffloadingHandler:
             host_memory_is_pinned: whether the CPU tensors are pinned, so GPU
                 kernels may dereference them directly.
             mixed_page_views: byte views on both sides of a certified mixed page.
+            staging_registrations: host registration starts, for regular loads only.
 
         """
         assert len(cpu_tensors) > 0
@@ -376,6 +379,15 @@ class SingleDirectionOffloadingHandler:
             gpu_to_cpu,
             host_memory_is_pinned,
             mixed_page_views=mixed_page_views,
+        )
+        self._stager = (
+            MixedPageStager.from_views(cpu_tensors, staging_registrations)
+            if staging_registrations is not None
+            and mixed_page_views
+            and blocks_per_chunk == 1
+            and self._swap_blocks_batch is not ops.swap_blocks_batch
+            and current_platform.is_device_capability(120)
+            else None
         )
         self.blocks_per_chunk = blocks_per_chunk
 
@@ -675,7 +687,11 @@ class SingleDirectionOffloadingHandler:
         try:
             with current_platform.stream(stream):
                 start_event.record(stream)
-                if op_idx > 0:
+                if op_idx > 0 and not (
+                    self._stager is not None
+                    and device_ptrs.has_concurrent_compute
+                    and self._stager.try_load(cpu_blocks, dst)
+                ):
                     self._swap_blocks_batch(
                         src,
                         dst,
@@ -930,7 +946,12 @@ class CPUOffloadingWorker(OffloadingWorker):
             ),
         )
         self._store_handler = make_handler(gpu_to_cpu=True)
-        self._load_handler = make_handler(gpu_to_cpu=False)
+        self._load_handler = make_handler(
+            gpu_to_cpu=False,
+            staging_registrations=mmap_region.pinned_addresses
+            if kv_caches.mixed_page and mmap_region is not None
+            else None,
+        )
         # Own stream, so expedited loads do not queue behind regular loads.
         self._expedited_load_handler = make_handler(gpu_to_cpu=False)
 
