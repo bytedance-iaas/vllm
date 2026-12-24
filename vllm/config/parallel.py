@@ -44,7 +44,7 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
-EPLBPolicyOption = Literal["default"]
+EPLBPolicyOption = Literal["default", "covariance"]
 DCPCommBackend = Literal["ag_rs", "a2a"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
@@ -238,6 +238,12 @@ class EPLBConfig:
     at most one peer. This reduces per-rank network contention at the cost of
     additional sequential communication steps. This option only applies to
     async EPLB and is disabled by default."""
+
+    @model_validator(mode="after")
+    def _validate_covariance(self) -> Self:
+        if self.policy == "covariance" and self.use_async:
+            raise ValueError("Async EPLB cannot use a synchronous covariance window")
+        return self
 
     @property
     def migration_batching_enabled(self) -> bool:
