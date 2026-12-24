@@ -346,6 +346,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_PCP_AGRS_ACTIVE_MX: bool = False
     VLLM_DSV41_PCP_AGRS_INT8_COMBINE: bool = False
     VLLM_DSV41_PCP_AGRS_RELAY: bool = False
+    VLLM_DSV41_PCP_AGRS_MX_DISPATCH: bool = False
     VLLM_DSV41_PCP_AGRS_PACK_MX: bool = False
     VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE: bool = False
     VLLM_DSV41_PCP_ALIGN_REPLAY: bool = False
@@ -2332,6 +2333,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_DSV41_PCP_AGRS_INT8_COMBINE") == "1"
     ),
     "VLLM_DSV41_PCP_AGRS_RELAY": lambda: os.getenv("VLLM_DSV41_PCP_AGRS_RELAY") == "1",
+    "VLLM_DSV41_PCP_AGRS_MX_DISPATCH": lambda: (
+        os.getenv("VLLM_DSV41_PCP_AGRS_MX_DISPATCH") == "1"
+    ),
     "VLLM_DSV41_PCP_AGRS_PACK_MX": lambda: (
         os.getenv("VLLM_DSV41_PCP_AGRS_PACK_MX") == "1"
     ),

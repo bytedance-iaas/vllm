@@ -171,7 +171,13 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 cfg.parallel_config.decode_context_parallel_size,
                 1 + spec.num_speculative_tokens,
             )
-            layout = PeerLayout(capacity, slots, relay=envs.VLLM_DSV41_PCP_AGRS_RELAY)
+            relay = envs.VLLM_DSV41_PCP_AGRS_RELAY
+            layout = PeerLayout(
+                capacity,
+                slots,
+                relay=relay,
+                dispatch=relay and envs.VLLM_DSV41_PCP_AGRS_MX_DISPATCH,
+            )
         # All producer ranks participate before any of them selects peer I/O.
         agree_layout(get_pcp_group().cpu_group, layout)
         self._peer_layout = layout
@@ -359,6 +365,24 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 else _unwrap_scale_and_prepare_for_moe(
                     [broadcast(scales[0])], quant_config
                 )
+            )
+            return a1q, scale, None, topk_ids, topk_weights
+
+        layout = self._peer_layout
+        if (
+            layout is not None
+            and layout.dispatch
+            and 512 <= a1.size(0) <= layout.capacity
+        ):
+            from .pcp_peer_combine import get_peer
+            from .pcp_peer_dispatch import DispatchRelayCombine
+
+            # The profile has no LoRA mapping; only group scales accompany values.
+            assert local_token_lora_mapping is None and scales is not None
+            peer, comm = get_peer(layout, a1.device)
+            assert isinstance(peer, DispatchRelayCombine)
+            a1q, scale, topk_weights, topk_ids = peer.dispatch(
+                a1q, scales[0], topk_weights, topk_ids, comm
             )
             return a1q, scale, None, topk_ids, topk_weights
 
