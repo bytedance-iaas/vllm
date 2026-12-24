@@ -37,8 +37,8 @@ if TYPE_CHECKING:
 
 
 @cache
-def _pcp_combine_stream(device: torch.device) -> torch.cuda.Stream:
-    return torch.cuda.Stream(device=device)
+def _pcp_combine_stream(device: torch.device, priority: int) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device, priority=priority)
 
 
 def _quantize_and_setup_dispatch(
@@ -173,12 +173,14 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 1 + spec.num_speculative_tokens,
             )
             relay = envs.VLLM_DSV41_PCP_AGRS_RELAY
+            fuse = relay and envs.VLLM_DSV41_PCP_AGRS_FUSE_UNPERMUTE
             layout = PeerLayout(
                 capacity,
                 slots,
                 relay=relay,
                 dispatch=relay and envs.VLLM_DSV41_PCP_AGRS_MX_DISPATCH,
-                fuse=relay and envs.VLLM_DSV41_PCP_AGRS_FUSE_UNPERMUTE,
+                fuse=fuse,
+                priority=fuse and envs.VLLM_DSV41_PCP_AGRS_PRIORITY,
             )
         # All producer ranks participate before any of them selects peer I/O.
         agree_layout(get_pcp_group().cpu_group, layout)
@@ -255,7 +257,14 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
     ) -> Callable[[], None]:
         assert self.supports_async_finalize() and not dbo_enabled()
         compute = current_stream()
-        combine = _pcp_combine_stream(output.device)
+        layout = self._peer_layout
+        priority = (
+            layout is not None
+            and layout.priority
+            and 512 <= output.size(0) <= layout.capacity
+            and isinstance(weight_and_reduce_impl, DeferredUnpermute)
+        )
+        combine = _pcp_combine_stream(output.device, -1 if priority else 0)
         combine.wait_stream(compute)
         try:
             with torch.cuda.stream(combine):

@@ -349,6 +349,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_PCP_AGRS_MX_DISPATCH: bool = False
     VLLM_DSV41_PCP_AGRS_FUSE_UNPERMUTE: bool = False
     VLLM_DSV41_PCP_AGRS_WIDE_MX: bool = False
+    VLLM_DSV41_PCP_AGRS_PRIORITY: bool = False
     VLLM_DSV41_PCP_AGRS_PACK_MX: bool = False
     VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE: bool = False
     VLLM_DSV41_PCP_ALIGN_REPLAY: bool = False
@@ -2343,6 +2344,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_DSV41_PCP_AGRS_WIDE_MX": lambda: (
         os.getenv("VLLM_DSV41_PCP_AGRS_WIDE_MX") == "1"
+    ),
+    "VLLM_DSV41_PCP_AGRS_PRIORITY": lambda: (
+        os.getenv("VLLM_DSV41_PCP_AGRS_PRIORITY") == "1"
     ),
     "VLLM_DSV41_PCP_AGRS_PACK_MX": lambda: (
         os.getenv("VLLM_DSV41_PCP_AGRS_PACK_MX") == "1"

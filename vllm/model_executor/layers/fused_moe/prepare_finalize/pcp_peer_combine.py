@@ -104,6 +104,7 @@ class PeerLayout:
     relay: bool = False
     dispatch: bool = False
     fuse: bool = False
+    priority: bool = False
 
 
 def agree_layout(group, layout: PeerLayout | None) -> None:
@@ -115,9 +116,10 @@ def agree_layout(group, layout: PeerLayout | None) -> None:
             int(layout.relay),
             int(layout.dispatch),
             int(layout.fuse),
+            int(layout.priority),
         ]
         if layout
-        else [0] * 5
+        else [0] * 6
     )
     extrema = torch.tensor(cfg + [-x for x in cfg], dtype=torch.int64, device="cpu")
     torch.distributed.all_reduce(
