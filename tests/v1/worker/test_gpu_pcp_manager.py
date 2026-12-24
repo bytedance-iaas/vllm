@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from tests.v1.spec_decode.utils import fake_speculative_config
-from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
+from vllm.config import CUDAGraphMode, KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
@@ -46,6 +46,55 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
         speculative_config=None,
         compilation_config=SimpleNamespace(cudagraph_mode=cudagraph_mode),
     )
+
+
+@pytest.mark.parametrize(
+    "role,async_opt_in,copies,expected",
+    [
+        ("kv_producer", True, 1, True),
+        ("kv_consumer", True, 1, False),
+        ("kv_both", True, 1, False),
+        ("kv_producer", False, 1, False),
+        ("kv_producer", True, 2, False),
+    ],
+)
+def test_full_prefill_mooncake_child_gate(role, async_opt_in, copies, expected):
+    config = _make_config(CUDAGraphMode.NONE)
+    config.parallel_config = SimpleNamespace(
+        prefill_context_parallel_size=8,
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        data_parallel_size=1,
+        decode_context_parallel_size=1,
+        enable_expert_parallel=True,
+        all2all_backend="allgather_reducescatter",
+        use_ubatching=False,
+    )
+    config.model_config.architecture = "DeepseekV41ForCausalLM"
+    config.model_config.enforce_eager = True
+    config.speculative_config = SimpleNamespace(
+        use_dspark=lambda: True,
+        num_speculative_tokens=5,
+        enable_adaptive_verification=False,
+    )
+    config.cache_config = SimpleNamespace(swa_bounded_replay=True)
+    config.scheduler_config = SimpleNamespace(async_scheduling=True)
+    child = dict(
+        kv_connector="MooncakeConnector",
+        kv_role=role,
+        kv_buffer_device="cuda",
+        kv_connector_extra_config={"pcp_async_prefill": async_opt_in},
+    )
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"connectors": [child] * copies},
+    )
+    gate = vars(VllmConfig)["is_dsv41_full_prefill_pcp_mooncake"].fget
+    assert gate(config) is expected
+    config.parallel_config.prefill_context_parallel_size = 1
+    config.parallel_config.data_parallel_size = 32
+    assert not gate(config)
 
 
 def _make_capture_manager(block_table: torch.Tensor):
@@ -266,6 +315,105 @@ def test_partition_padding_is_derived_from_batch_descriptor(
 
     assert local_batch.num_tokens_after_padding == expected_tokens
     assert local_batch.num_reqs_after_padding == expected_reqs
+
+
+@pytest.mark.parametrize("window", [64, 128])
+def test_align_replay_preserves_partitions(window):
+    opts = dict(
+        pcp_world_size=8,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=True,
+    )
+    baseline = PCPManager(**opts)
+    aligned = PCPManager(**opts, record_replay_owner=True, replay_window=window)
+    lengths = np.arange(4097, dtype=np.int32)
+    flags = np.ones_like(lengths, dtype=np.bool_)
+    outputs: list[list[tuple[int, int, int]]] = [[] for _ in lengths]
+    for rank in range(8):
+        original = list(baseline._iter_rank_chunks(rank, lengths, flags))
+        actual = list(aligned._iter_rank_chunks(rank, lengths, flags))
+        counts = np.zeros_like(lengths)
+        for i, _, count in original:
+            counts[i] += count
+        for i, pos, count in actual:
+            counts[i] -= count
+            outputs[i].append((pos, count, rank))
+        assert len(original) == len(actual)
+        assert not counts.any()
+    for length, segments in enumerate(outputs):
+        offset = 0
+        for start, size, _ in sorted(segments):
+            assert start == offset
+            assert size > 0
+            offset += size
+        assert offset == length
+        chunk = (length + 15) // 16
+        tail = length - 15 * chunk
+        if 0 < tail < window < tail + chunk:
+            assert max(segments) == (length - window, window, 0)
+
+
+@pytest.mark.parametrize("enabled,dcp", [(True, 1), (True, 2), (False, 1)])
+def test_align_replay_gather_and_write_order(monkeypatch, enabled, dcp):
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    lengths = np.array([1, 0, 1882, 6, 2050, 17, 16384], dtype=np.int32)
+    prefill = np.array([False, True, True, False, True, True, True])
+    starts = np.pad(np.cumsum(lengths, dtype=np.int32), (1, 0))
+    opts = dict(
+        pcp_world_size=8,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=dcp == 1,
+        dcp_world_size=dcp,
+    )
+    manager = PCPManager(**opts, record_replay_owner=enabled, replay_window=128)
+    ref = PCPManager(**opts)
+    actual = manager._build_batch_layout(
+        lengths, np.zeros_like(lengths), prefill, starts
+    )
+    expected = ref._build_batch_layout(lengths, np.zeros_like(lengths), prefill, starts)
+    assert actual[1] == expected[1]
+    assert (actual[0] != expected[0]) == (enabled and dcp == 1)
+    gather = manager._padded_gather_idx
+    writes = manager._gathered_kv_write_mask
+    assert gather is not None and writes is not None
+    assert manager._hidden_restore_idx is not None
+    indices = torch.arange(int(starts[-1]))
+    assert torch.equal(gather[writes].sort().values, indices)
+    assert torch.equal(gather[manager._hidden_restore_idx], indices)
+
+
+@pytest.mark.parametrize("length, owner", [(2048, None), (4097, 0)])
+def test_global_replay_owner_across_ranks(monkeypatch, length, owner):
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    device = torch.device("cpu")
+    batch = InputBatch.make_dummy(2, length, InputBuffers(2, length, device))
+    batch = replace(
+        batch,
+        is_prefilling_np=np.ones(2, dtype=np.bool_),
+        has_prefill=True,
+        prefill_len_np=batch.num_scheduled_tokens,
+    )
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.NONE, num_tokens=length, num_reqs=2
+    )
+    for rank in range(8):
+        manager = PCPManager(
+            8,
+            rank,
+            device,
+            True,
+            2,
+            length,
+            record_replay_owner=True,
+            replay_window=128,
+        )
+        meta = manager.partition_batch(batch, desc).pcp
+        assert meta is not None
+        assert meta.single_suffix_owner(128, 256) == owner
+        assert meta.single_suffix_owner(128, 257) is None
+        assert meta.single_suffix_owner(128, 0) is None
 
 
 def test_dummy_draft_does_not_reuse_previous_graph_batch():

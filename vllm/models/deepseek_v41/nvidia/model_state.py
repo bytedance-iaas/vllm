@@ -12,7 +12,12 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
+from vllm.distributed.parallel_state import (
+    get_dp_group,
+    get_ep_group,
+    get_pcp_group,
+    get_pp_group,
+)
 from vllm.forward_context import BatchDescriptor, DPMetadata, create_forward_context
 from vllm.models.deepseek_v41.decoder_replay_layers import (
     DecoderReplayLayers,
@@ -818,6 +823,14 @@ class DeepseekV41ModelState(DefaultModelState):
             is_padding = self._kept_is_padding[:num_padded]
             is_padding[:num_real].fill_(False)
             is_padding[num_real:].fill_(True)
+        owner = None
+        if (
+            pcp is not None
+            and pcp.suffix_segments
+            and run_graph is None
+            and get_pcp_group().ranks == get_ep_group().ranks
+        ):
+            owner = pcp.single_suffix_owner(layers.window, num_padded)
         layers.replay_batch = ReplayBatch(
             self._kept_rows[:num_tokens],
             create_forward_context(
@@ -825,6 +838,9 @@ class DeepseekV41ModelState(DefaultModelState):
                 self.vllm_config,
                 dp_metadata=dp_metadata,
                 is_padding=is_padding,
+                additional_kwargs={"pcp_replay_owner": owner}
+                if owner is not None
+                else None,
                 cudagraph_runtime_mode=cg_mode,
                 batch_descriptor=BatchDescriptor(num_tokens=num_padded),
                 slot_mapping=build_slot_mappings_by_layer(

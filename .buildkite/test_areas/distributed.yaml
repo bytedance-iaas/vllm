@@ -11,10 +11,12 @@ steps:
   num_devices: 2
   source_file_dependencies:
   - vllm/distributed
+  - vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py
   - vllm/v1/attention/ops/cp_common.py
   - "!vllm/distributed/kv_transfer/"
   - tests/distributed
   commands:
+  - pytest -v -s tests/distributed/test_pcp_replay_owner_moe.py
   - pytest -v -s tests/distributed/test_localization.py
   - pytest -v -s tests/distributed/test_comm_ops.py
   - pytest -v -s tests/distributed/test_nvlink_fabric.py
