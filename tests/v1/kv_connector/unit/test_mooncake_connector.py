@@ -1536,6 +1536,8 @@ def test_pcp_early_publication_requires_all_retired_writers(asynchronous, monkey
     )
     worker._published = None
     worker._last_writer_step = 3
+    worker._history_lock = threading.Lock()
+    worker._reserved = {}
     submit = MagicMock()
     monkeypatch.setattr(worker, "_submit", submit)
     worker.vllm_config = SimpleNamespace(
@@ -1560,6 +1562,51 @@ def test_pcp_early_publication_requires_all_retired_writers(asynchronous, monkey
     meta.terminal_steps["other"] = 1
     meta.writers = ("other",)
     assert meta.committed_fence(worker._history, asynchronous=asynchronous) is None
+
+
+@pytest.mark.cpu_test
+def test_pcp_read_ahead_holds_receipt_until_exact_bind(monkeypatch):
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    meta = PCPMooncakeMetadata(SchedulerOutput.make_empty())
+    meta.reqs_to_send = {"done": ("x", [[1, 2]]), "new": ("y", [])}
+    meta.terminal_steps = {"done": 8}
+    worker = PCPMooncakeConnectorWorker.__new__(PCPMooncakeConnectorWorker)
+    worker._history_lock = threading.Lock()
+    worker._history = deque([(8, ("done",), "fence")])
+    worker._reserved = {}
+    worker._held = set()
+    worker._published = None
+    worker._publications = deque()
+    worker.tp_rank = 0
+    worker.finished_sending_reqs = set()
+    worker.finished_recving_reqs = set()
+    worker.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True)
+    )
+    submit = MagicMock()
+    monkeypatch.setattr(worker, "_submit", submit)
+    meta.reqs_not_processed = {"aborted"}
+    worker.stage_committed(meta)
+    submit.assert_not_called()
+    meta.reqs_not_processed.clear()
+    worker.stage_committed(meta)
+    worker.stage_committed(meta)
+    sends, fence = submit.call_args.args
+    assert fence == "fence" and sends.reqs_to_send == {"done": ("x", [[1, 2]])}
+    assert "new" in meta.reqs_to_send
+    worker.finished_sending_reqs.update(("done", "unrelated"))
+    assert worker.get_finished() == ({"unrelated"}, None)
+    # Eviction between read-ahead and binding must not publish twice.
+    worker._history.clear()
+    worker.try_early_publish(PCPMooncakeMetadata(SchedulerOutput.make_empty()))
+    assert worker.get_finished() == (None, None)
+    worker.try_early_publish(meta)
+    assert worker.get_finished() == ({"done"}, None)
+    assert worker.get_finished() == (None, None)
+    assert meta.reqs_to_send == {"new": ("y", [])}
+    worker.publish_after_forward(meta)
+    assert submit.call_count == 2 and submit.call_args.args == (meta, None)
 
 
 @pytest.mark.cpu_test
