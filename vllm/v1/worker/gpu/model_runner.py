@@ -338,6 +338,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cls=self.pcp_manager_cls,
         )
 
+        self._pcp_full_prefill = (
+            self.pcp_manager is not None
+            and vllm_config.is_dsv41_full_prefill_pcp_mooncake
+        )
+
         # Pooling models.
         self.is_pooling_model = self.model_config.runner_type == "pooling"
         self.pooling_runner: PoolingRunner | None = None
@@ -973,6 +978,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             f"({self.max_num_tokens})"
         )
 
+        profile_global_tokens = None
+        if is_profile and self._pcp_full_prefill:
+            assert self.pcp_manager is not None
+            profile_global_tokens = num_tokens
+            num_tokens = self.pcp_manager.get_profile_num_tokens(
+                num_tokens, num_reqs, self.decode_query_len
+            )
+
         # Distribute the remainder evenly so no dummy request exceeds
         # ceil(num_tokens / num_reqs) <= max_model_len tokens.
 
@@ -1037,6 +1050,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.step_timing.forward_end()
 
+        if profile_global_tokens is not None:
+            assert self.pcp_manager is not None and hidden_states is not None
+            # DSpark consumes the restored global context, not a rank-local shard.
+            rows = torch.arange(profile_global_tokens, device=self.device)
+            hidden_states = self.pcp_manager.restore_hidden_states(hidden_states, rows)
+            if aux_hidden_states is not None:
+                aux_hidden_states = [
+                    self.pcp_manager.restore_hidden_states(states, rows)
+                    for states in aux_hidden_states
+                ]
+            input_batch = InputBatch.make_dummy(
+                num_reqs, profile_global_tokens, self.input_buffers, is_padding=False
+            )
+
         if idle_dp_rank and self.collective_lm_head is not None:
             assert hidden_states is not None
             self.collective_lm_head.project(hidden_states[:0], dp_sync_state)
@@ -1052,7 +1079,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 mm_inputs = [], all_false
 
-            spec_hidden_states = get_drafter_hidden_states(self.model, hidden_states)
+            spec_hidden_states = (
+                hidden_states
+                if profile_global_tokens is not None
+                else get_drafter_hidden_states(self.model, hidden_states)
+            )
             if isinstance(self.sampler, GPUWatermarkSampler):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
@@ -2477,8 +2508,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_propose(
                     input_batch, num_sampled, num_rejected, self.sampler
                 )
-            spec_hidden_states = get_drafter_hidden_states(
-                self.model, draft_hidden_states
+            spec_hidden_states = (
+                hidden_states
+                if self._pcp_full_prefill
+                else get_drafter_hidden_states(self.model, draft_hidden_states)
             )
             with self.draft_context():
                 draft_tokens = self.speculator.propose(

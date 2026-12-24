@@ -453,6 +453,23 @@ class PCPManager:
         )
         return segments_by_rank, per_rank_num_tokens
 
+    def get_profile_num_tokens(
+        self, max_num_tokens: int, max_num_reqs: int, max_decode_query_len: int = 1
+    ) -> int:
+        """Conservatively bound the largest rank-local target forward."""
+        pcp_size = self.pcp_world_size
+        # Two ceil-rounded chunks add at most (2 * PCP - 1) / PCP rows
+        # per request. A replicated decode can be wider with speculation.
+        overhead = max(2 * pcp_size - 1, (pcp_size - 1) * max_decode_query_len)
+        if self.dcp_world_size > 1:
+            # The longest short prefill replicated by this layout has
+            # (2 * PCP - 1)**2 tokens.
+            overhead = max(overhead, (pcp_size - 1) * (2 * pcp_size - 1) ** 2)
+        return min(
+            max_num_tokens,
+            (max_num_tokens + max_num_reqs * overhead) // pcp_size,
+        )
+
     def get_num_tokens_for_dispatch(
         self,
         num_scheduled_tokens: np.ndarray,
@@ -875,11 +892,15 @@ class PCPManager:
         )
         return gathered_kv_slot_mappings
 
-    def restore_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self._hidden_restore_idx is None:
+    def restore_hidden_states(
+        self, hidden_states: torch.Tensor, rows: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if rows is None:
+            rows = self._hidden_restore_idx
+        if rows is None:
             return hidden_states
         gathered = get_pcp_group().all_gather(hidden_states, dim=0)
-        return gathered[self._hidden_restore_idx]
+        return gathered[rows]
 
     def get_draft_input_buffers(
         self, input_buffers: InputBuffers, num_tokens: int
