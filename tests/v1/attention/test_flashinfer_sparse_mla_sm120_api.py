@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Behavior checks for FlashInfer SM120 sparse MLA backend selection."""
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -38,6 +39,51 @@ def test_sm120_pcp_padding_is_not_an_attention_query(num_tokens):
     result.copy_(queries)
     torch.testing.assert_close(output[:num_tokens], q[:num_tokens])
     assert not torch.count_nonzero(output[num_tokens:])
+
+
+@pytest.mark.parametrize("planner_available", [True, False])
+def test_sm120_prefill_tiles_fit_workspace_including_ragged_tail(
+    monkeypatch, planner_available
+):
+    from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import _cake_prefill_rows
+
+    mla = ModuleType("flashinfer.mla")
+    if planner_available:
+
+        def splits(*, num_tokens, head_tiles, ragged, **shape):
+            assert head_tiles == 2 and ragged
+            assert shape == dict(num_heads=64, topk=128, extra_topk=512, num_sms=188)
+            # A near-full tile fits unsplit; its shorter tail needs partials.
+            return (1 if num_tokens == 2048 else 4), 1
+
+        monkeypatch.setattr(
+            mla,
+            "cake_sparse_mla_sm120_dsv41_mixed_plan_head_tiles",
+            lambda **_: 2,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            mla, "cake_sparse_mla_sm120_dsv41_mixed_plan_splits", splits, raising=False
+        )
+    monkeypatch.setitem(sys.modules, "flashinfer.mla", mla)
+    _cake_prefill_rows.cache_clear()
+    workspace = 128 << 20
+    safe_rows = (workspace - 48) // (64 * (16 * (512 * 2 + 4) + 4))
+    remaining = 2048 + 801
+    tiles = []
+    try:
+        while remaining:
+            tile = _cake_prefill_rows(min(remaining, 2048), workspace, safe_rows, 188)
+            assert 0 < tile <= remaining
+            tiles.append(tile)
+            remaining -= tile
+    finally:
+        _cake_prefill_rows.cache_clear()
+    if planner_available:
+        assert tiles == [2048, 400, 401]
+    else:
+        assert max(tiles) == safe_rows
+        assert sum(tiles) == 2849
 
 
 def test_sm120_backend_uses_dedicated_backend_name() -> None:
