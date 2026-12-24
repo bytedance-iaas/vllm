@@ -69,9 +69,9 @@ def _plan_runs(
 
 
 class MixedPageStager:
-    """One scratch tile per regular ordered load handler; never shared with
-    stores or expedited loads. The handler joins its preceding transfer before
-    reusing the tile and drains before unregistering the source memory.
+    """One scratch tile per regular ordered load handler. Required loads may
+    borrow an idle peer tile. The next regular user joins the required stream
+    before reusing it. Stores never access this allocation.
     """
 
     @classmethod

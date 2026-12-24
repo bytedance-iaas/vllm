@@ -602,6 +602,9 @@ class SingleDirectionOffloadingHandler:
         job_id: int,
         device_ptrs: DevicePointers,
         cpu_spec: BlockIDsLoadStoreSpec,
+        *,
+        priority: "SingleDirectionOffloadingHandler | None" = None,
+        borrow_from: "SingleDirectionOffloadingHandler | None" = None,
     ) -> bool:
         cpu_blocks = cpu_spec.block_ids
         assert cpu_blocks.ndim == 1
@@ -676,6 +679,13 @@ class SingleDirectionOffloadingHandler:
         # shipped in an earlier step for a since-reallocated block; with async
         # scheduling nothing else orders that zeroing against this copy.
         stream.wait_stream(current_platform.current_stream())
+        stager = self._stager if device_ptrs.has_concurrent_compute else None
+        if stager is not None and priority is not None and priority._transfers:
+            # The required load may already be using this scratch, even if
+            # the subsequent job vote rejected its speculative local stripe.
+            stream.wait_event(priority._transfers[-1].end_event)
+        if borrow_from is not None:
+            stager = borrow_from._stager
         if self._transfers:
             last_transfer: Transfer = self._transfers[-1]
             last_event = last_transfer.end_event
@@ -688,7 +698,6 @@ class SingleDirectionOffloadingHandler:
         # writing; we must keep STREAM ordering so source reads are gated
         # by the transfer stream's wait_stream(compute) barrier.
         is_src_access_order_any = not self.gpu_to_cpu
-        stager = self._stager if device_ptrs.has_concurrent_compute else None
         peer = (
             stager.peer
             if stager is not None and stager.large_enough(num_cpu_blocks)
@@ -697,6 +706,16 @@ class SingleDirectionOffloadingHandler:
         try:
             with current_platform.stream(stream):
                 start_event.record(stream)
+                if borrow_from is not None:
+                    if peer is None:
+                        stager = None
+                    elif borrow_from._transfers and not (
+                        borrow_from._transfers[-1].end_event.query()
+                    ):
+                        # Another rank may already have staged its stripe.
+                        # Vote against borrowing; never wait for prefetch.
+                        peer.agree(job_id, np.ascontiguousarray(cpu_blocks), False)
+                        stager = None
                 if op_idx > 0 and not (
                     stager is not None and stager.try_load(cpu_blocks, dst, job_id)
                 ):
@@ -1054,8 +1073,16 @@ class CPUOffloadingWorker(OffloadingWorker):
     ) -> bool:
         """Async CPU -> GPU."""
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
-        handler = self._expedited_load_handler if expedited else self._load_handler
-        return handler.transfer_async(job_id, device_ptrs, src_spec)
+        if expedited:
+            return self._expedited_load_handler.transfer_async(
+                job_id,
+                device_ptrs,
+                src_spec,
+                borrow_from=self._load_handler if self._peer is not None else None,
+            )
+        return self._load_handler.transfer_async(
+            job_id, device_ptrs, src_spec, priority=self._expedited_load_handler
+        )
 
     def get_finished(self) -> list[TransferResult]:
         return (
