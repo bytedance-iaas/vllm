@@ -2,10 +2,47 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from dataclasses import dataclass
+
 import torch
 
 import vllm._custom_ops as ops
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+
+
+@dataclass(eq=False)
+class DeferredUnpermute(mk.TopKWeightAndReduce):
+    """Per-call top-k reduction for experts that use moe_permute.
+
+    Unlike the TRTLLM layer output, inv_perm uses indices >= offsets[-1]
+    for remote routes. Carry the GPU bound to avoid rewriting the indices.
+    """
+
+    permuted: torch.Tensor | None = None
+    inv_perm: torch.Tensor | None = None
+    offsets: torch.Tensor | None = None
+
+    def inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert self.permuted is not None
+        assert self.inv_perm is not None and self.offsets is not None
+        return self.permuted, self.inv_perm, self.offsets
+
+    def apply(
+        self,
+        output: torch.Tensor | None,
+        fused_expert_output: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        apply_router_weight_on_input: bool,
+    ) -> torch.Tensor:
+        from .moe_permute_unpermute import moe_unpermute
+
+        assert not apply_router_weight_on_input
+        if output is None:
+            output = fused_expert_output
+        values, indices, offsets = self.inputs()
+        moe_unpermute(output, values, topk_weights, indices, offsets)
+        return output
 
 
 class TopKWeightAndReduceDelegate(mk.TopKWeightAndReduce):

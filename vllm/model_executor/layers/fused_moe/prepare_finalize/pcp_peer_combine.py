@@ -103,14 +103,21 @@ class PeerLayout:
     slots: int
     relay: bool = False
     dispatch: bool = False
+    fuse: bool = False
 
 
 def agree_layout(group, layout: PeerLayout | None) -> None:
     """Fail on every rank before choosing different collectives or bank strides."""
     cfg = (
-        [layout.capacity, layout.slots, int(layout.relay), int(layout.dispatch)]
+        [
+            layout.capacity,
+            layout.slots,
+            int(layout.relay),
+            int(layout.dispatch),
+            int(layout.fuse),
+        ]
         if layout
-        else [0] * 4
+        else [0] * 5
     )
     extrema = torch.tensor(cfg + [-x for x in cfg], dtype=torch.int64, device="cpu")
     torch.distributed.all_reduce(
@@ -249,11 +256,17 @@ def get_peer(layout: PeerLayout, device: torch.device):
     return peer, comm
 
 
-def combine_routed(src, ids, out, layout: PeerLayout) -> None:
+def combine_routed(src, ids, out, layout: PeerLayout, permuted=None) -> None:
     peer, comm = get_peer(layout, out.device)
 
     def fence(token: torch.Tensor) -> None:
         if comm.all_reduce(token, token) is None:
             raise RuntimeError("Missing PCP visibility barrier")
 
-    peer.run(src, ids, out, fence)
+    if permuted is not None:
+        from .pcp_peer_relay import RelayCombine
+
+        assert isinstance(peer, RelayCombine)
+        peer.run(src, ids, out, fence, permuted)
+    else:
+        peer.run(src, ids, out, fence)

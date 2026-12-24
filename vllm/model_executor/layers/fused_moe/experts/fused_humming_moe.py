@@ -1196,9 +1196,21 @@ class HummingGroupedExperts(HummingExpertsBase):
             tuning_config=self.w2_tuning_config_str,
         )
 
+        down_output = buffers["down_output"].view(*topk_ids.shape, -1)
+        if (
+            expert_tokens_meta is not None
+            and expert_tokens_meta.deferred_unpermute is not None
+        ):
+            deferred = expert_tokens_meta.deferred_unpermute
+            deferred.permuted, deferred.inv_perm, deferred.offsets = (
+                down_output,
+                inv_perm,
+                expert_offsets,
+            )
+            return
         moe_unpermute(
             out=output,
-            permuted_hidden_states=buffers["down_output"].view(*topk_ids.shape, -1),
+            permuted_hidden_states=down_output,
             topk_weights=topk_weights,
             inv_permuted_idx=inv_perm,
             expert_first_token_offset=expert_offsets,
