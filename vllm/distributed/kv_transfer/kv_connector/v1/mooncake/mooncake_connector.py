@@ -10,7 +10,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import IntEnum
@@ -1002,6 +1002,22 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
             return False
         extra_config = kv_transfer_config.kv_connector_extra_config
         return extra_config.get("mooncake_protocol", "rdma") == "rdma"
+
+    def get_committed_send_handler(
+        self,
+    ) -> Callable[[KVConnectorMetadata], None] | None:
+        worker = self.connector_worker
+        config = self._kv_transfer_config
+        if (
+            isinstance(worker, PCPMooncakeConnectorWorker)
+            and not worker._passive_pcp_replica
+            and self._vllm_config.parallel_config.nnodes_within_dp == 1
+            and config.get_from_extra_config("early_pcp_terminal_publish", False)
+            is True
+            and config.get_from_extra_config("pcp_committed_read_ahead", False) is True
+        ):
+            return worker.stage_committed
+        return None
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
@@ -3767,15 +3783,36 @@ class PCPMooncakeConnectorWorker(MooncakeConnectorWorker):
         )
         self._published: PCPMooncakeMetadata | None = None
         self._last_writer_step = 0
+        self._history_lock = threading.Lock()
+        self._reserved: dict[ReqId, PCPMooncakeMetadata] = {}
+        self._held: set[ReqId] = set()
         super().__init__(vllm_config, engine_id, kv_cache_config)
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
         # This pure producer finalizes KV after the draft context writer.
         pass
 
+    def stage_committed(self, metadata: KVConnectorMetadata) -> None:
+        if not isinstance(metadata, PCPMooncakeMetadata) or metadata.reqs_not_processed:
+            return
+        with self._history_lock:
+            fence = metadata.committed_fence(self._history, asynchronous=True)
+            if fence is None or self._reserved.keys() & metadata.terminal_steps.keys():
+                return
+            sends = MooncakeConnectorMetadata()
+            for req in metadata.terminal_steps:
+                self._reserved[req] = metadata
+                sends.reqs_to_send[req] = metadata.reqs_to_send[req]
+            self._submit(sends, fence)
+
     def try_early_publish(self, metadata: PCPMooncakeMetadata) -> None:
         if self._published is metadata:
             return
+        with self._history_lock:
+            for req in tuple(metadata.terminal_steps):
+                if self._reserved.get(req) is metadata:
+                    del self._reserved[req], metadata.terminal_steps[req]
+                    del metadata.reqs_to_send[req]
         event = metadata.committed_fence(
             self._history,
             asynchronous=self.vllm_config.scheduler_config.async_scheduling
@@ -3789,16 +3826,17 @@ class PCPMooncakeConnectorWorker(MooncakeConnectorWorker):
         event = None
         if isinstance(metadata, PCPMooncakeMetadata) and metadata.writers:
             step = metadata.writer_step
-            if (
-                self.vllm_config.scheduler_config.async_scheduling is not False
-                and step <= self._last_writer_step
-            ):
-                self._history.clear()
-            else:
-                event = torch.cuda.Event()
-                event.record()
-                self._last_writer_step = step
-                self._history.append((step, metadata.writers, event))
+            with self._history_lock:
+                if (
+                    self.vllm_config.scheduler_config.async_scheduling is not False
+                    and step <= self._last_writer_step
+                ):
+                    self._history.clear()
+                else:
+                    event = torch.cuda.Event()
+                    event.record()
+                    self._last_writer_step = step
+                    self._history.append((step, metadata.writers, event))
         if self._published is metadata:
             self._published = None
             return
@@ -3856,9 +3894,16 @@ class PCPMooncakeConnectorWorker(MooncakeConnectorWorker):
         await self.record_send_reqs(ready)
 
     def get_finished(self) -> tuple[set[str] | None, set[str] | None]:
-        while self._publications and self._publications[0].done():
-            self._publications.popleft().result()
-        return super().get_finished()
+        with self._history_lock:
+            while self._publications and self._publications[0].done():
+                self._publications.popleft().result()
+            sent, received = super().get_finished()
+            ready = self._held
+            if sent:
+                ready.update(sent)
+            self._held = ready.intersection(self._reserved)
+            ready.difference_update(self._held)
+            return ready or None, received
 
 
 async def _recv_unless_lost(

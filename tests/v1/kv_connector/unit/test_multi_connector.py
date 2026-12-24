@@ -35,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
+    MultiKVConnectorMetadata,
     MultiKVConnectorPromMetrics,
     MultiKVConnectorStats,
     MultiKVConnectorWorkerMetadata,
@@ -227,6 +228,25 @@ def _lookahead_connector_config(supported: bool) -> dict[str, Any]:
             "supports_lookahead_block_hashes": supported,
         },
     }
+
+
+@pytest.mark.cpu_test
+def test_committed_send_handler_routes_only_one_child():
+    connector = object.__new__(MultiConnector)
+    children = [MagicMock(spec_set=KVConnectorBase_V1) for _ in range(2)]
+    connector._connectors = children
+    for child in children:
+        child.get_committed_send_handler.return_value = None
+    assert connector.get_committed_send_handler() is None
+    selected = MagicMock()
+    children[1].get_committed_send_handler.return_value = selected
+    handler = connector.get_committed_send_handler()
+    assert handler is not None
+    metadata = MultiKVConnectorMetadata(metadata=(MagicMock(), MagicMock()))
+    handler(metadata)
+    selected.assert_called_once_with(metadata.metadata[1])
+    children[0].get_committed_send_handler.return_value = MagicMock()
+    assert connector.get_committed_send_handler() is None
 
 
 def test_register_finished_partial_tail_notifies_every_connector():

@@ -409,6 +409,24 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             c.finish_forward()
 
+    def get_committed_send_handler(
+        self,
+    ) -> Callable[[KVConnectorMetadata], None] | None:
+        handlers = [
+            (i, h)
+            for i, c in enumerate(self._connectors)
+            if (h := c.get_committed_send_handler()) is not None
+        ]
+        if len(handlers) != 1:
+            return None
+        index, handler = handlers[0]
+
+        def submit(metadata: KVConnectorMetadata) -> None:
+            assert isinstance(metadata, MultiKVConnectorMetadata)
+            handler(metadata.metadata[index])
+
+        return submit
+
     def reset_capture_state(self) -> None:
         for c in self._connectors:
             c.reset_capture_state()
