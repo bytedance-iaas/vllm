@@ -695,6 +695,8 @@ class CanonicalKVCaches:
     # Per-KV-cache-group list of data references that map each layer
     # in the group to the appropriate entry in the tensors list.
     group_data_refs: list[list[CanonicalKVCacheRef]]
+    # Certified mixed 128/64 PCP page, represented by independent field views.
+    mixed_page: bool = False
 
 
 @dataclass(slots=True)
