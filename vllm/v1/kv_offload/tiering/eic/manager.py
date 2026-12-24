@@ -31,6 +31,7 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 from vllm.v1.kv_offload.tiering.eic.host_budget import HostByteBudget, HostByteLease
 from vllm.v1.kv_offload.tiering.eic.pages import DirectPages
+from vllm.v1.kv_offload.tiering.eic.read_policy import ReadCost, ReadProgress
 from vllm.v1.kv_offload.tiering.eic.read_window import ReadWindow
 from vllm.v1.kv_offload.tiering.eic.transport import EicClient, RegisteredLane
 
@@ -67,7 +68,7 @@ class _Lookup(AsyncLookupManager):
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
     ) -> Iterable[bool]:
-        deadline = _deadline(self.tier.read_ms)
+        deadline = _deadline(self.tier.read_ms or (60_000 if self.tier._cost else 0))
         width = self.tier.lookup_batch
         for start in range(0, len(keys), width):
             yield from self.client.request(
@@ -82,6 +83,8 @@ class _Lookup(AsyncLookupManager):
 class _Transfer:
     job: TransferJob
     deadline: float | None
+    check_at: float | None
+    progress: ReadProgress | None
     accepted: list[OffloadKey] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
     abandoned: bool = False
@@ -96,6 +99,13 @@ class _Transfer:
                 self.first_gap = (
                     gap if self.first_gap is None else min(self.first_gap, gap)
                 )
+            if self.progress is not None:
+                if count != len(keys):
+                    self.progress.recovery_window = None
+                staged = sum(hits)
+                if staged:
+                    self.progress.staged += staged
+                    self.progress.mark_verified(time.monotonic())
             self.ready[start] = keys[:count]
             while (batch := self.ready.pop(len(self.accepted), None)) is not None:
                 self.accepted.extend(batch)
@@ -133,6 +143,7 @@ class EicTierManager(SecondaryTierManager):
         read_timeout_ms: int = 0,
         write_timeout_ms: int = 0,
         read_min_prompt_tokens: int = 0,
+        read_recompute_tokens_per_second: int = 0,
         store_min_prompt_tokens: int = 0,
         max_store_pages_per_job: int = 0,
         host_byte_budget_bytes: int = 0,
@@ -172,6 +183,7 @@ class EicTierManager(SecondaryTierManager):
             0 < ttl_seconds <= 259200
             and 1 <= batch_chunks <= 256
             and host_byte_budget_bytes >= 0
+            and read_recompute_tokens_per_second >= 0
             and 0 <= max_store_pages_per_job <= 256
             and 1 <= read_lanes <= 8
             and read_lanes <= self.read_limit <= max_queued_jobs
@@ -181,6 +193,18 @@ class EicTierManager(SecondaryTierManager):
             and all(0 <= ms <= 60_000 for ms in (read_timeout_ms, write_timeout_ms))
         ):
             raise ValueError("Invalid EIC v5 transfer limits")
+        self._cost = (
+            ReadCost(
+                read_recompute_tokens_per_second,
+                self.pages.payload_bytes,
+                config.parallel.world_size,
+                read_lanes,
+                batch_chunks,
+                read_timeout_ms,
+            )
+            if read_recompute_tokens_per_second
+            else None
+        )
         self.batch = batch_chunks
         self.max_chunks_per_cascade = max_store_pages_per_job
         self.write_limit = max_queued_jobs
@@ -311,14 +335,20 @@ class EicTierManager(SecondaryTierManager):
                             return
                 batch = pairs[start : start + width]
                 keys = [k for k, _ in batch]
-                hits = lane.transfer(
-                    self.data,
-                    self.block_size_bytes,
-                    keys,
-                    [s for _, s in batch],
-                    load=load,
-                    deadline=transfer.deadline,
-                )
+                try:
+                    hits = lane.transfer(
+                        self.data,
+                        self.block_size_bytes,
+                        keys,
+                        [s for _, s in batch],
+                        load=load,
+                        deadline=transfer.deadline,
+                    )
+                except Exception:
+                    if transfer.progress is not None:
+                        with transfer.lock:
+                            transfer.progress.recovery_window = None
+                    raise
                 if load:
                     transfer.record_read(start, keys, hits)
                 else:
@@ -367,6 +397,28 @@ class EicTierManager(SecondaryTierManager):
             if load
             else self.on_new_request(job.req_context).receives_stores
         )
+        check_at = deadline = _deadline(self.read_ms if load else self.write_ms)
+        progress = None
+        if (
+            allowed
+            and load
+            and self._cost
+            and job.req_context.num_prompt_tokens is not None
+        ):
+            pages = len(job.keys)
+            patience, budget = self._cost.budgets(
+                pages, pages * 128, reads + len(self._retired)
+            )
+            allowed = budget > 0
+            now = time.monotonic()
+            check_at, deadline = now + patience, now + budget
+            progress = ReadProgress(
+                now,
+                deadline if pages >= 2048 else None,
+                (check_at, deadline)
+                if self._cost.readers > 1 and pages > self.batch and patience < budget
+                else None,
+            )
         if allowed and self._budget is not None:
             lease = self._budget.reserve(len(job.keys) * self.pages.payload_bytes)
             if lease is None:
@@ -378,7 +430,7 @@ class EicTierManager(SecondaryTierManager):
                 self._missing.setdefault(job.req_context.req_id, set()).update(job.keys)
             self._results.append(JobResult(job.job_id, False))
             return
-        transfer = _Transfer(job, _deadline(self.read_ms if load else self.write_ms))
+        transfer = _Transfer(job, deadline, check_at, progress)
         window = self._window if load else None
         if window is not None:
             window.reserve()
@@ -406,13 +458,32 @@ class EicTierManager(SecondaryTierManager):
         for job_id, (transfer, future) in list(self._pending.items()):
             job = transfer.job
             expired = (
-                transfer.deadline is not None and time.monotonic() >= transfer.deadline
+                transfer.check_at is not None and time.monotonic() >= transfer.check_at
             )
             if job.is_promotion and (
                 transfer.abandoned or (expired and not future.done())
             ):
                 with transfer.lock:
                     keys = () if transfer.abandoned else tuple(transfer.accepted)
+                    progress = transfer.progress
+                    if (
+                        not transfer.abandoned
+                        and progress is not None
+                        and transfer.deadline is not None
+                        and (now := time.monotonic()) < transfer.deadline
+                    ):
+                        until = progress.retry_at(
+                            now, len(job.keys), len(keys), running=future.running()
+                        )
+                        if (
+                            until is None
+                            and progress.economic_deadline is None
+                            and 2 * len(keys) > len(job.keys)
+                        ):
+                            until = transfer.deadline
+                        if until is not None:
+                            transfer.check_at = min(until, transfer.deadline)
+                            continue
                 if keys and len(keys) == len(job.keys):
                     # All slots are ready. Let normal completion return the metrics;
                     # a full success must not carry a deferred-release event.
@@ -433,6 +504,10 @@ class EicTierManager(SecondaryTierManager):
                 result = JobResult(job_id, False)
             else:
                 continue
+            if job.is_promotion and self._cost is not None:
+                self._cost.observe(
+                    result.transfer_bytes or 0, result.transfer_time or 0.0
+                )
             if job.is_promotion and not result.success and not transfer.abandoned:
                 missing = self._missing.setdefault(job.req_context.req_id, set())
                 missing.update(set(job.keys).difference(result.successful_keys or ()))
