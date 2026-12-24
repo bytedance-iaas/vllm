@@ -241,9 +241,12 @@ class SharedOffloadRegion:
                     self.total_size_bytes / 1e9,
                 )
 
+            # Capture identities from the mapped fds; the paths may be unlinked.
+            self.mapped_segments: list[tuple[int, int, int, int]] = []
             single = len(self._segments) == 1
             self.mmap_obj: mmap.mmap | None = None
             if single:
+                self._record_segment(self.fd, 0, self.total_size_bytes)
                 self.mmap_obj = mmap.mmap(
                     self.fd,
                     self.total_size_bytes,
@@ -338,22 +341,31 @@ class SharedOffloadRegion:
                 "MADV_POPULATE_WRITE entire region: %.3f s", time.perf_counter() - _t0
             )
 
+    def _record_segment(self, fd: int, offset: int, length: int) -> None:
+        stat = os.fstat(fd)
+        if stat.st_size < length:
+            raise ValueError("Short backing file for CPU offload region")
+        self.mapped_segments.append((stat.st_dev, stat.st_ino, offset, length))
+
     def _map_segments(self) -> None:
         """Replace the anonymous mapping with the segment files, back to back."""
         assert self.mmap_obj is not None and self.fd is not None
         base = ctypes.addressof(ctypes.c_char.from_buffer(self.mmap_obj))
         for path, offset, length in self._segments:
             fd = self.fd if offset == 0 else os.open(path, os.O_RDWR)
-            address = _libc_mmap()(
-                base + offset,
-                length,
-                mmap.PROT_READ | mmap.PROT_WRITE,
-                mmap.MAP_SHARED | _MAP_FIXED,
-                fd,
-                0,
-            )
-            if fd != self.fd:
-                os.close(fd)
+            try:
+                self._record_segment(fd, offset, length)
+                address = _libc_mmap()(
+                    base + offset,
+                    length,
+                    mmap.PROT_READ | mmap.PROT_WRITE,
+                    mmap.MAP_SHARED | _MAP_FIXED,
+                    fd,
+                    0,
+                )
+            finally:
+                if fd != self.fd:
+                    os.close(fd)
             if address != base + offset:
                 raise OSError(ctypes.get_errno(), f"Failed to map {path}")
 

@@ -7,7 +7,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
@@ -36,6 +36,9 @@ from vllm.v1.kv_offload.cpu.swap_blocks_triton import (
     swap_blocks_batch,
 )
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
+
+if TYPE_CHECKING:
+    from .peer_staging import PeerPageExchange
 
 logger = init_logger(__name__)
 
@@ -108,6 +111,7 @@ class Transfer:
     batch_dst: torch.Tensor
     batch_sizes: torch.Tensor
     failed: bool = False
+    peer: "PeerPageExchange | None" = None
 
 
 def compute_sub_block_ptrs(
@@ -684,13 +688,17 @@ class SingleDirectionOffloadingHandler:
         # writing; we must keep STREAM ordering so source reads are gated
         # by the transfer stream's wait_stream(compute) barrier.
         is_src_access_order_any = not self.gpu_to_cpu
+        stager = self._stager if device_ptrs.has_concurrent_compute else None
+        peer = (
+            stager.peer
+            if stager is not None and stager.large_enough(num_cpu_blocks)
+            else None
+        )
         try:
             with current_platform.stream(stream):
                 start_event.record(stream)
                 if op_idx > 0 and not (
-                    self._stager is not None
-                    and device_ptrs.has_concurrent_compute
-                    and self._stager.try_load(cpu_blocks, dst)
+                    stager is not None and stager.try_load(cpu_blocks, dst, job_id)
                 ):
                     self._swap_blocks_batch(
                         src,
@@ -699,7 +707,11 @@ class SingleDirectionOffloadingHandler:
                         is_src_access_order_any=is_src_access_order_any,
                     )
                 end_event.record(stream)
-        except RuntimeError:
+        except Exception as exc:
+            if peer is not None:
+                peer.abort(job_id)
+            if not isinstance(exc, RuntimeError):
+                raise
             _clear_pending_device_error()
             logger.exception(
                 "KV offload %s transfer failed for job %d",
@@ -731,6 +743,7 @@ class SingleDirectionOffloadingHandler:
                 start_event=start_event,
                 end_event=end_event,
                 num_bytes=num_transfer_bytes,
+                peer=peer,
                 batch_src=batch_src,
                 batch_dst=batch_dst,
                 batch_sizes=batch_sizes,
@@ -754,6 +767,8 @@ class SingleDirectionOffloadingHandler:
                     else transfer.start_event.elapsed_time(transfer.end_event) * 1e-3
                 )
             except RuntimeError:
+                if transfer.peer is not None:
+                    transfer.peer.abort(transfer.job_id)
                 logger.exception(
                     "KV offload %s transfer failed for job %d while polling "
                     "for completion",
@@ -794,6 +809,9 @@ class SingleDirectionOffloadingHandler:
                 try:
                     event.synchronize()
                 except RuntimeError:
+                    for transfer in self._transfers:
+                        if transfer.job_id == job_id and transfer.peer is not None:
+                            transfer.peer.abort(job_id)
                     logger.exception(
                         "KV offload transfer for job %d failed while waiting "
                         "for it to complete",
@@ -822,6 +840,7 @@ class SingleDirectionOffloadingHandler:
         self._stream_pool.clear()
         self._event_pool.clear()
         self._buffer_pool.clear()
+        self._stager = None
         self.cpu_tensors.clear()
         if sync_error is not None:
             raise sync_error
@@ -856,6 +875,7 @@ class CPUOffloadingWorker(OffloadingWorker):
     """
 
     _setup_thread: threading.Thread | None = None
+    _peer: "PeerPageExchange | None" = None
 
     def __init__(
         self,
@@ -867,6 +887,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         defer_host_setup: bool = False,
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
+        pcp_peer_staging: bool = False,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
         start_deferred_setup(); prefault_shard is then the share this worker
@@ -954,6 +975,18 @@ class CPUOffloadingWorker(OffloadingWorker):
         )
         # Own stream, so expedited loads do not queue behind regular loads.
         self._expedited_load_handler = make_handler(gpu_to_cpu=False)
+        if pcp_peer_staging:
+            from .peer_staging import PeerPageExchange
+
+            stager = self._load_handler._stager
+            self._peer = PeerPageExchange.connect(
+                stager, mmap_region, mmap_region is not None and mmap_region.is_pinned
+            )
+            if self._peer is None:
+                logger.warning("PCP peer staging unavailable; using local transfers")
+            else:
+                assert stager is not None
+                stager.peer = self._peer
 
     def start_deferred_setup(self) -> None:
         if self._defer_host_setup and self._setup_thread is None:
@@ -1054,6 +1087,19 @@ class CPUOffloadingWorker(OffloadingWorker):
             except Exception:
                 logger.exception("Failed to shut down load offloading handler")
                 handler_failed = True
+
+        if self._peer is not None:
+            # A missing end event cannot prove that IPC and host DMA retired.
+            # Leave both mappings to process teardown on failure.
+            if handler_failed or self._peer.failed:
+                self._peer.failed = True
+                raise RuntimeError("Cannot release unretired PCP peer staging")
+            try:
+                self._peer.close()
+            except Exception:
+                self._peer.failed = True
+                raise
+            self._peer = None
 
         if self._mmap_region is not None:
             if handler_failed:
