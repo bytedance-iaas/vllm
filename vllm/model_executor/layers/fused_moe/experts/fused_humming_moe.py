@@ -997,10 +997,31 @@ class HummingIndexedExperts(HummingExpertsBase):
 
 
 class HummingGroupedExperts(HummingExpertsBase):
-    def init_humming_moe(self):
-        super().init_humming_moe()
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self._pack_mxfp4 = (
             self.quant_config.pre_dispatch_mx and envs.VLLM_DSV41_PCP_AGRS_PACK_MX
+        )
+        self._active_mxfp4 = (
+            self._pack_mxfp4
+            and envs.VLLM_DSV41_PCP_AGRS_ACTIVE_MX
+            and self._supports_active_mxfp4()
+        )
+
+    def _supports_active_mxfp4(self) -> bool:
+        cfg = self.humming_configs["w2"]
+        act = self.activation_config
+        return (
+            cfg.input_quant_mode == _hm.InputQuantizationMode.DynamicGroup
+            and cfg.a_dtype == _hm.dtypes.float4e2m1
+            and cfg.as_dtype == _hm.dtypes.float8e8m0
+            and cfg.input_scale_group_size == 32
+            and (cfg.shape_k, cfg.shape_n) == (2304, 5120)
+            and cfg.pad_shape_k == cfg.pad_shape_n == 0
+            and self.quant_config.w2_hadamard_block_size in (None, 0, 1)
+            and self.quant_config.w2_input_scale is None
+            and self.quant_config.w2_input_scale_2 is None
+            and (act.clamp_limit, act.alpha, act.beta) == (10.0, 1.0, 0.0)
         )
 
     def _prequantizes_dispatch_activation(self) -> bool:
@@ -1133,13 +1154,34 @@ class HummingGroupedExperts(HummingExpertsBase):
             tuning_config=self.w13_tuning_config_str,
         )
 
-        inputs, input_scale, input_scale_2 = self.process_input(
-            "w2",
-            inputs=buffers["gate_up_output"],
-            quanted_input=buffers["quanted_down_input"],
-            activation=activation,
-            num_valid_tokens=expert_offsets[-1:],
-        )
+        gate_up = buffers["gate_up_output"]
+        down = buffers["quanted_down_input"]
+        if (
+            self._active_mxfp4
+            and a1q_scale is not None
+            and activation in (MoEActivation.SILU, MoEActivation.SWIGLUOAI_UNINTERLEAVE)
+            and gate_up.dtype == torch.bfloat16
+            and down.dtype == torch.uint8
+            and gate_up.shape == (gate_up.size(0), 4608)
+            and down.shape == (gate_up.size(0), 1152)
+            and gate_up.is_contiguous()
+            and down.is_contiguous()
+        ):
+            from vllm.models.deepseek_v41.nvidia.ops.active_mxfp4 import (
+                active_silu_mxfp4,
+            )
+
+            inputs, input_scale, input_scale_2 = active_silu_mxfp4(
+                gate_up, down, expert_offsets[-1:]
+            )
+        else:
+            inputs, input_scale, input_scale_2 = self.process_input(
+                "w2",
+                inputs=gate_up,
+                quanted_input=down,
+                activation=activation,
+                num_valid_tokens=expert_offsets[-1:],
+            )
 
         self.humming_forward(
             "w2",
