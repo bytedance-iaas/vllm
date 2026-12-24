@@ -5,6 +5,7 @@
 from typing import Any
 
 import pytest
+import torch
 
 from vllm.platforms import current_platform
 
@@ -12,6 +13,7 @@ if not current_platform.is_cuda_alike():
     pytest.skip("NVIDIA dispatch tests require CUDA", allow_module_level=True)
 
 from vllm.model_executor.kernels.mhc.tilelang_kernels import (
+    CachedMhcPostTileLangKernel,
     HcHeadFusedTileLangKernel,
     HcPrenormGemmTileLangKernel,
     MhcFusedTileLangKernel,
@@ -21,6 +23,34 @@ from vllm.model_executor.kernels.mhc.tilelang_kernels import (
     require_fused_post_pre_config,
 )
 from vllm.model_executor.warmup import jit_warmup_tilelang_helper
+
+
+@pytest.mark.parametrize("warmup", [False, True])
+def test_cached_post_dynamic_streams_and_graph(warmup):
+    if not current_platform.is_cuda() or not current_platform.is_device_capability(120):
+        pytest.skip("Requires SM120 TileLang")
+    stock, cached = MhcPostTileLangKernel(), CachedMhcPostTileLangKernel()
+    if warmup:
+        cached.compile(cached.dispatch(hidden_size=5120, hc_mult=4))
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    for i, n in enumerate((128, 237, 2048)):
+        with torch.cuda.stream(streams[i % 2]):
+            residual = torch.randn(n, 4, 5120, device="cuda", dtype=torch.bfloat16)
+            x = torch.randn_like(residual[:, 0].contiguous())
+            mix = torch.randn(n, 4, 4, device="cuda", dtype=torch.float32)
+            post = torch.randn(n, 4, device="cuda", dtype=torch.float32)
+            ref, out = torch.empty_like(residual), torch.empty_like(residual)
+            stock(mix, residual, post, x, ref, 4, 5120)
+            cached(mix, residual, post, x, out, 4, 5120)
+            assert torch.equal(ref.view(torch.int16), out.view(torch.int16))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+                cached(mix, residual, post, x, out, 4, 5120)
+            x.neg_()
+            stock(mix, residual, post, x, ref, 4, 5120)
+            graph.replay()
+            assert torch.equal(ref.view(torch.int16), out.view(torch.int16))
+    assert list(cached._compiled_cache) == [torch.accelerator.current_device_index()]
 
 
 @pytest.mark.parametrize(
