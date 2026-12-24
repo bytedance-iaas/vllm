@@ -30,6 +30,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierRequestContext,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.eic.host_budget import HostByteBudget, HostByteLease
 from vllm.v1.kv_offload.tiering.eic.pages import DirectPages
 from vllm.v1.kv_offload.tiering.eic.transport import EicClient, RegisteredLane
 
@@ -120,6 +121,8 @@ class EicTierManager(SecondaryTierManager):
         read_min_prompt_tokens: int = 0,
         store_min_prompt_tokens: int = 0,
         max_store_pages_per_job: int = 0,
+        host_byte_budget_bytes: int = 0,
+        host_byte_budget_name: str = "",
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
     ) -> None:
@@ -154,6 +157,7 @@ class EicTierManager(SecondaryTierManager):
         if not (
             0 < ttl_seconds <= 259200
             and 1 <= batch_chunks <= 256
+            and host_byte_budget_bytes >= 0
             and 0 <= max_store_pages_per_job <= 256
             and 1 <= read_lanes <= 8
             and read_lanes <= self.read_limit <= max_queued_jobs
@@ -170,11 +174,19 @@ class EicTierManager(SecondaryTierManager):
         self.read_ms, self.write_ms = read_timeout_ms, write_timeout_ms
         self.read_min, self.store_min = read_min_prompt_tokens, store_min_prompt_tokens
         self._pending: dict[int, tuple[_Transfer, Future[JobResult]]] = {}
-        self._retired: dict[Future[JobResult], threading.Event] = {}
+        self._retired: dict[Future[JobResult], tuple[int, threading.Event]] = {}
         self._results: list[JobResult] = []
         self._missing: dict[str, set[OffloadKey]] = {}
         self._read_lanes: SimpleQueue[RegisteredLane] = SimpleQueue()
+        self._leases: dict[int, HostByteLease] = {}
         with ExitStack() as stack:
+            self._budget = (
+                HostByteBudget(host_byte_budget_name or domain, host_byte_budget_bytes)
+                if host_byte_budget_bytes
+                else None
+            )
+            if self._budget is not None:
+                stack.callback(self._budget.close)
             self.data = stack.enter_context(primary_kv_view.cast("B"))
 
             def client() -> EicClient:
@@ -326,22 +338,38 @@ class EicTierManager(SecondaryTierManager):
             if load
             else len(self._pending) - reads >= self.write_limit
         )
-        if full or not (
+        allowed = not full and (
             self.access_mode.can_read
             if load
             else self.on_new_request(job.req_context).receives_stores
-        ):
+        )
+        if allowed and self._budget is not None:
+            lease = self._budget.reserve(len(job.keys) * self.pages.payload_bytes)
+            if lease is None:
+                allowed = False
+            else:
+                self._leases[job.job_id] = lease
+        if not allowed:
             if load:
                 self._missing.setdefault(job.req_context.req_id, set()).update(job.keys)
             self._results.append(JobResult(job.job_id, False))
             return
         transfer = _Transfer(job, _deadline(self.read_ms if load else self.write_ms))
-        future = (self._reads if load else self._writes).submit(self._run, transfer)
+        try:
+            future = (self._reads if load else self._writes).submit(self._run, transfer)
+        except BaseException:
+            self._release_lease(job.job_id)
+            raise
         self._pending[job.job_id] = transfer, future
 
+    def _release_lease(self, job_id: int) -> None:
+        if (lease := self._leases.pop(job_id, None)) is not None:
+            lease.release()
+
     def _poll(self) -> None:
-        for future, releasable in list(self._retired.items()):
+        for future, (job_id, releasable) in list(self._retired.items()):
             if future.done():
+                self._release_lease(job_id)
                 releasable.set()
                 del self._retired[future]
         for job_id, (transfer, future) in list(self._pending.items()):
@@ -361,7 +389,7 @@ class EicTierManager(SecondaryTierManager):
                 event = None
                 if not future.cancel() and not future.done():
                     event = threading.Event()
-                    self._retired[future] = event
+                    self._retired[future] = job_id, event
                 result = JobResult(
                     job_id,
                     False,
@@ -384,6 +412,8 @@ class EicTierManager(SecondaryTierManager):
                 and not future.cancelled()
             ):
                 self._lookup.mark_present(transfer.accepted)
+            if result.deferred_release is None:
+                self._release_lease(job_id)
             self._results.append(result)
             del self._pending[job_id]
 
