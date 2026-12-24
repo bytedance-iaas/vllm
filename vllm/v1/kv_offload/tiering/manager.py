@@ -1044,11 +1044,7 @@ class TieringOffloadingManager(OffloadingManager):
             return
 
         for tier_idx in request_level_tiers:
-            tier = self.secondary_tiers[tier_idx]
-            if not self._should_store_to_tier(tier, len(ready_keys)):
-                continue
-            job_metadata = self.create_store_job(ready_keys, req_context, tier_idx)
-            tier.submit_store(job_metadata)
+            self._submit_cascade(tier_idx, ready_keys, req_context)
 
     def _flush_pending_cascades(self) -> None:
         """Retry request-level cascades parked on an in-flight primary write.
@@ -1104,19 +1100,24 @@ class TieringOffloadingManager(OffloadingManager):
         if success:
             # Each participating tier gets its own pin for the async transfer.
             skip_tiers = state.skip_cascade_tiers
-            for tier_idx, tier in enumerate(self.secondary_tiers):
+            for tier_idx in range(len(self.secondary_tiers)):
                 if skip_tiers is not None and tier_idx in skip_tiers:
                     continue
-                if not self._should_store_to_tier(tier, len(keys)):
-                    continue
-                job_metadata = self.create_store_job(keys, req_context, tier_idx)
-                tier.submit_store(job_metadata)
+                self._submit_cascade(tier_idx, keys, req_context)
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
         assert state.pending_primary_stores > 0
         state.pending_primary_stores -= 1
         self._maybe_finalize_request(req_id)
+
+    def _submit_cascade(
+        self, tier_idx: int, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> None:
+        tier = self.secondary_tiers[tier_idx]
+        if self._should_store_to_tier(tier, len(keys)):
+            for batch in tier.cascade_batches(keys):
+                tier.submit_store(self.create_store_job(batch, req_context, tier_idx))
 
     def create_store_job(
         self,

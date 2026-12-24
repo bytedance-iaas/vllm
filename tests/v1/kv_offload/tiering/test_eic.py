@@ -5,6 +5,7 @@ import multiprocessing
 import sys
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from vllm.v1.kv_offload.base import (
     LookupResult,
     ReqContext,
     ScheduleEndContext,
+    StoreTrigger,
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadingGroupConfig
@@ -27,6 +29,7 @@ from vllm.v1.kv_offload.tiering.eic.host_budget import HostByteBudget
 from vllm.v1.kv_offload.tiering.eic.pages import DirectPages
 from vllm.v1.kv_offload.tiering.eic.transport import EicClient, RegisteredLane
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
+from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 
@@ -180,7 +183,7 @@ def test_v5_expired_probe_submits_no_io(sdk_client):
 
 
 @pytest.fixture
-def factory_tier(sdk_client, monkeypatch):
+def eic_config(sdk_client, monkeypatch):
     sdk = sdk_client.sdk
     storage = sdk_client.storage
     sdk.__version__ = "1.7.3"
@@ -190,11 +193,7 @@ def factory_tier(sdk_client, monkeypatch):
     sdk.Client = lambda: storage
     monkeypatch.setitem(sys.modules, "eic", sdk)
     storage.init.return_value = storage.deinit.return_value = 0
-    stride = 114688
-    host = bytearray([99]) * (3 * stride)
-    primary = memoryview(host).cast("B", shape=(3, stride))
-    spec = TieringOffloadingSpec(mixed_config())
-    config = dict(
+    return dict(
         type="eic",
         endpoint="test",
         instance="test",
@@ -210,6 +209,15 @@ def factory_tier(sdk_client, monkeypatch):
         canonical_replicated_pages=True,
         batch_chunks=2,
     )
+
+
+@pytest.fixture
+def factory_tier(eic_config, sdk_client):
+    stride = 114688
+    host = bytearray([99]) * (3 * stride)
+    primary = memoryview(host).cast("B", shape=(3, stride))
+    spec = TieringOffloadingSpec(mixed_config())
+    config, storage = eic_config, sdk_client.storage
 
     @contextmanager
     def open_tier(**changes):
@@ -397,3 +405,66 @@ def test_factory_accounts_retired_bytes_until_reader_exits(
             )
     finally:
         observer.close()
+
+
+def test_parent_caps_eic_cascades_before_pinning_and_reserving(
+    eic_config, sdk_client, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(host_budget, "BUDGET_ROOT", tmp_path)
+    keys = [make_offload_key(bytes([i]), 3) for i in range(3)]
+    fourth = make_offload_key(b"new", 3)
+    context = ReqContext("test")
+    trigger = StoreTrigger.ON_COMPUTE
+    entered, resume = threading.Event(), threading.Event()
+
+    def store(names, buffers, opt):
+        entered.set()
+        assert resume.wait(5)
+        return 0, SimpleNamespace(status_codes=[0] * len(names))
+
+    sdk_client.storage.mset.side_effect = store
+    spec = TieringOffloadingSpec(
+        replace(
+            mixed_config(),
+            engine_id=uuid.uuid4().hex,
+            extra_config=dict(
+                cpu_bytes_to_use=3 * 114688,
+                tier_poll_interval_s=0,
+                secondary_tiers=[
+                    eic_config
+                    | dict(
+                        batch_chunks=3,
+                        max_store_pages_per_job=2,
+                        host_byte_budget_bytes=2 * 113920,
+                    )
+                ],
+            ),
+        )
+    )
+    manager = spec.get_manager()
+    assert isinstance(manager, TieringOffloadingManager)
+    try:
+        manager.on_new_request(context)
+        assert manager.prepare_store(keys, context, trigger=trigger) is not None
+        manager.complete_store(keys, context, trigger=trigger)
+        assert entered.wait(5)
+        # The first two slots remain pinned by the running store. Only the third
+        # cascade was rejected; its slot can be evicted independently.
+        manager.poll_tiers()
+        assert manager.prepare_store([fourth], context, trigger=trigger) is not None
+        manager.complete_store([fourth], context, trigger=trigger, success=False)
+        assert all(
+            manager.primary_tier.lookup(k, context) is LookupResult.HIT
+            for k in keys[:2]
+        )
+        assert manager.primary_tier.lookup(keys[2], context) is LookupResult.MISS
+        assert len(sdk_client.storage.mset.call_args.args[0]) == 2
+        resume.set()
+        manager.reset_cache()
+        assert not manager.secondary_tiers[0].has_pending_work()
+        assert all(
+            manager.primary_tier.lookup(k, context) is LookupResult.MISS for k in keys
+        )
+    finally:
+        resume.set()
+        manager.shutdown()

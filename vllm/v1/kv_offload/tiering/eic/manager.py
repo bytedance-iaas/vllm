@@ -168,7 +168,7 @@ class EicTierManager(SecondaryTierManager):
         ):
             raise ValueError("Invalid EIC v5 transfer limits")
         self.batch = batch_chunks
-        self.store_batch = min(batch_chunks, max_store_pages_per_job or batch_chunks)
+        self.max_chunks_per_cascade = max_store_pages_per_job
         self.write_limit = max_queued_jobs
         self.lookup_batch = lookup_batch_keys
         self.read_ms, self.write_ms = read_timeout_ms, write_timeout_ms
@@ -268,7 +268,7 @@ class EicTierManager(SecondaryTierManager):
         started = time.monotonic()
         lane = self._read_lanes.get() if load else self._writer
         assert lane is not None
-        width = self.batch if load else self.store_batch
+        width = self.batch
         try:
             pairs = list(zip(job.keys, map(int, job.chunk_ids), strict=True))
             if load:
