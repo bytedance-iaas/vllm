@@ -342,6 +342,9 @@ class SchedulerOutput:
     encoder_cache_events: "list[ECCacheEvent] | None" = None
     encoder_cache_epoch: int = 0
 
+    # The next FCFS head chunk must trim this window even under co-batching.
+    pcp_next_chunk_window: int = 0
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

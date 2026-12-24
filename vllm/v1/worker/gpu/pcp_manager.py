@@ -945,6 +945,13 @@ class PCPManager:
         self.draft_prefill_batch = None
         return last_hidden_states, hidden_states
 
+    def agree_replay_window(self, window: int, eligible: bool) -> int:
+        vote = torch.tensor(window if eligible else 0, dtype=torch.int32, device="cpu")
+        torch.distributed.all_reduce(
+            vote, op=torch.distributed.ReduceOp.MIN, group=get_pcp_group().cpu_group
+        )
+        return int(vote.item())
+
     def sync_drafts(
         self,
         draft_tokens: torch.Tensor,

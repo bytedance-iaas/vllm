@@ -100,11 +100,10 @@ def test_pcp_discarded_prefill_sampler(boundary, monkeypatch):
         logits_indices=torch.tensor([15, 31]),
         seq_lens=torch.tensor([16, 32], dtype=torch.int32),
     )
-    result = sampler.try_skip_discarded_prefill(batch, logprobs)
+    assert sampler.can_discard_prefill(batch, logprobs) == (boundary == "intermediate")
     if boundary != "intermediate":
-        assert result is None
         return
-    assert result is not None
+    result = sampler.discarded_prefill_output(batch)
     assert result.sampled_token_ids.tolist() == [[-1], [-1]]
     assert result.num_sampled.tolist() == result.num_rejected.tolist() == [0, 0]
     assert result.logprobs_tensors is result.num_nans is None
@@ -162,6 +161,46 @@ def test_pcp_invalidate_drafts(indices, device):
     else:
         state.invalidate_drafts(mapping)
     torch.testing.assert_close(state.draft_tokens.cpu(), expected)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("aux", [(), (1,)])
+def test_pcp_write_only_boundary_kv(aux, monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm.models.deepseek_v41.nvidia import model as dsv41
+
+    monkeypatch.setattr(
+        dsv41, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True)
+    )
+    h = torch.arange(20).view(4, 5)
+    pos = torch.arange(4) + 93
+    ids = pos.flip((0,))
+    mix = torch.ones(4, 2)
+    residual = h[:, None, :]
+    replay = SimpleNamespace(write_only=True, write_batch_kv=Mock())
+    model: Any = SimpleNamespace(
+        start_layer=0,
+        decoder_replay_start=3,
+        engram_hash=None,
+        use_sequence_parallel=False,
+        use_native_mega_moe=False,
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=8, enable_expert_parallel=True
+        ),
+        _run_layers=Mock(return_value=(h, residual, mix, mix, mix)),
+        aux_hidden_state_layers=aux,
+        decoder_replay_layers=replay,
+    )
+    out = dsv41.DeepseekV4Model.forward(model, ids, pos, None, inputs_embeds=h)
+    model._run_layers.assert_called_once()
+    replay.write_batch_kv.assert_called_once_with(h, pos, ids, mix, mix, mix, residual)
+    assert not replay.write_only
+    if aux:
+        assert isinstance(out, tuple)
+        out, states = out
+        assert states == []
+    assert isinstance(out, torch.Tensor) and out.shape == (0, 5)
 
 
 def _make_config(cudagraph_mode: CUDAGraphMode):

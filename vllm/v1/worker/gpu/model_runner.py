@@ -2052,6 +2052,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
+            if scheduler_output.pcp_next_chunk_window and self.pcp_manager is not None:
+                batch = self.pcp_manager.global_batch
+                eligible = (
+                    scheduler_output.skip_drafts
+                    and batch_desc.cg_mode == CUDAGraphMode.NONE
+                    and self._can_discard_pcp_restore(
+                        batch, self._can_discard_pcp_sample(batch, None, 0)
+                    )
+                )
+                input_batch.pcp_next_chunk_window = (
+                    self.pcp_manager.agree_replay_window(
+                        scheduler_output.pcp_next_chunk_window, eligible
+                    )
+                )
             block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
@@ -2363,6 +2377,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )[: input_batch.num_tokens]
         return None
 
+    def _can_discard_pcp_sample(
+        self, batch: InputBatch, grammar: GrammarOutput | None, num_spec_tokens: int
+    ) -> bool:
+        return (
+            self._skip_pcp_prefill_sampler
+            and not num_spec_tokens
+            and grammar is None
+            and self.pp_handler is None
+            and self.batch_sharder is None
+            and self.collective_lm_head is None
+            and self.aux_output_connector is None
+            and type(self.sampler) is Sampler
+            and self.prompt_logprobs_worker is not None
+            and self.sampler.can_discard_prefill(batch, self.prompt_logprobs_worker)
+        )
+
+    def _can_discard_pcp_restore(
+        self, batch: InputBatch, can_skip_sample: bool
+    ) -> bool:
+        return (
+            self._skip_pcp_intermediate_restore
+            and can_skip_sample
+            and self.adaptive_verification is None
+            and self.speculator is not None
+            and self.speculator.can_discard_prefill_context(batch)
+        )
+
     @torch.inference_mode()
     @step_eplb_after()
     def sample_tokens(
@@ -2411,45 +2452,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Last rank: sample tokens
         assert hidden_states is not None
         draft_hidden_states = hidden_states
+        local_window = input_batch.pcp_next_chunk_window
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.global_batch
 
-        skipped = None
-        if (
-            self._skip_pcp_prefill_sampler
-            and not num_spec_tokens
-            and grammar_output is None
-            and self.pp_handler is None
-            and self.batch_sharder is None
-            and self.collective_lm_head is None
-            and self.aux_output_connector is None
-            and type(self.sampler) is Sampler
-            and self.prompt_logprobs_worker is not None
-        ):
-            skipped = self.sampler.try_skip_discarded_prefill(
-                input_batch, self.prompt_logprobs_worker
+        can_skip = self._can_discard_pcp_sample(
+            input_batch, grammar_output, num_spec_tokens
+        )
+        skip_restore = self._can_discard_pcp_restore(input_batch, can_skip)
+        if local_window and not skip_restore:
+            raise RuntimeError("PCP replay output requested after a write-only step")
+        if self.pcp_manager is not None and not skip_restore:
+            hidden_states, aux_hidden_states, input_batch = (
+                self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
-        skip_restore = False
-        if self.pcp_manager is not None:
-            skip_restore = (
-                self._skip_pcp_intermediate_restore
-                and skipped is not None
-                and self.adaptive_verification is None
-                and self.speculator is not None
-                and self.speculator.can_discard_prefill_context(input_batch)
-            )
-            if not skip_restore:
-                hidden_states, aux_hidden_states, input_batch = (
-                    self.pcp_manager.restore_for_sampling(
-                        hidden_states, aux_hidden_states
-                    )
-                )
 
-        if skipped is not None:
-            sampler_output, num_sampled, num_rejected = (
-                skipped,
-                skipped.num_sampled,
-                skipped.num_rejected,
+        if can_skip:
+            sampler_output = Sampler.discarded_prefill_output(input_batch)
+            num_sampled, num_rejected = (
+                sampler_output.num_sampled,
+                sampler_output.num_rejected,
             )
         else:
             sampler_output, num_sampled, num_rejected = self.sample(
