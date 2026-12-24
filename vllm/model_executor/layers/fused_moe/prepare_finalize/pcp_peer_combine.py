@@ -105,6 +105,8 @@ class PeerLayout:
     dispatch: bool = False
     fuse: bool = False
     priority: bool = False
+    early: bool = False
+    split_gate: bool = False
 
 
 def agree_layout(group, layout: PeerLayout | None) -> None:
@@ -117,9 +119,11 @@ def agree_layout(group, layout: PeerLayout | None) -> None:
             int(layout.dispatch),
             int(layout.fuse),
             int(layout.priority),
+            int(layout.early),
+            int(layout.split_gate),
         ]
         if layout
-        else [0] * 6
+        else [0] * 8
     )
     extrema = torch.tensor(cfg + [-x for x in cfg], dtype=torch.int64, device="cpu")
     torch.distributed.all_reduce(
@@ -258,7 +262,9 @@ def get_peer(layout: PeerLayout, device: torch.device):
     return peer, comm
 
 
-def combine_routed(src, ids, out, layout: PeerLayout, permuted=None) -> None:
+def combine_routed(
+    src, ids, out, layout: PeerLayout, permuted=None, *, prefix_sent=False
+) -> None:
     peer, comm = get_peer(layout, out.device)
 
     def fence(token: torch.Tensor) -> None:
@@ -269,6 +275,6 @@ def combine_routed(src, ids, out, layout: PeerLayout, permuted=None) -> None:
         from .pcp_peer_relay import RelayCombine
 
         assert isinstance(peer, RelayCombine)
-        peer.run(src, ids, out, fence, permuted)
+        peer.run(src, ids, out, fence, permuted, prefix_sent=prefix_sent)
     else:
         peer.run(src, ids, out, fence)

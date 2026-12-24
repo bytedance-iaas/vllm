@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from functools import cache
+from functools import cache, partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -174,13 +174,21 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             )
             relay = envs.VLLM_DSV41_PCP_AGRS_RELAY
             fuse = relay and envs.VLLM_DSV41_PCP_AGRS_FUSE_UNPERMUTE
+            priority = fuse and envs.VLLM_DSV41_PCP_AGRS_PRIORITY
+            early = (
+                priority
+                and envs.VLLM_DSV41_PCP_AGRS_MX_DISPATCH
+                and fused_experts._split_w2_tuning is not None
+            )
             layout = PeerLayout(
                 capacity,
                 slots,
                 relay=relay,
                 dispatch=relay and envs.VLLM_DSV41_PCP_AGRS_MX_DISPATCH,
                 fuse=fuse,
-                priority=fuse and envs.VLLM_DSV41_PCP_AGRS_PRIORITY,
+                priority=priority,
+                early=early,
+                split_gate=early and fused_experts._split_gate_tuning is not None,
             )
         # All producer ranks participate before any of them selects peer I/O.
         agree_layout(get_pcp_group().cpu_group, layout)
@@ -408,6 +416,14 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             a1q, scale, topk_weights, topk_ids = peer.dispatch(
                 a1q, scales[0], topk_weights, topk_ids, comm
             )
+            if layout.early and meta is not None:
+                assert meta.deferred_unpermute is not None
+                meta.deferred_unpermute.project_and_send = partial(
+                    peer.project_and_send,
+                    topk_ids,
+                    topk_weights,
+                    _pcp_combine_stream(a1q.device, -1),
+                )
             return a1q, scale, meta, topk_ids, topk_weights
 
         with self._comm_region():
@@ -453,6 +469,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             from .pcp_peer_combine import combine_routed
 
             assert self._peer_layout is not None and self._peer_layout.fuse
+            weight_and_reduce_impl.wait_for_prefix()
             values, indices, offsets = weight_and_reduce_impl.inputs()
             combine_routed(
                 fused_expert_output,
@@ -460,6 +477,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 output,
                 self._peer_layout,
                 (values, topk_weights, indices, offsets),
+                prefix_sent=weight_and_reduce_impl.prefix_stream is not None,
             )
             return
         if isinstance(weight_and_reduce_impl, TopKWeightAndReduceDelegate):

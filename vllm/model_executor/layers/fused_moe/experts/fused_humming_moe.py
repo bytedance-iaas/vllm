@@ -5,7 +5,7 @@
 import json
 import math
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
 
@@ -1038,6 +1038,58 @@ def _prefer_wide_mxfp4(ranges: list) -> list:
     return [(lo, hi, wide if eligible(cfg) else cfg) for lo, hi, cfg in ranges]
 
 
+def _pcp_split_tuning(ranges: list) -> str | None:
+    # Split projections must not use Stream-K reductions or depend on PDL.
+    large = [cfg for _, hi, cfg in ranges if hi >= 512 * 6]
+    if large and all(cfg == large[0] for cfg in large):
+        cfg = large[0]
+        if (
+            tuple(cfg.get("block_shape", ())) == (128, 256, 128)
+            and tuple(cfg.get("warp_shape", ())) == (64, 64, 128)
+            and cfg.get("use_stream_k") is False
+            and cfg.get("mma_type") == "mxmma"
+        ):
+            return json.dumps(cfg | {"use_pdl": False})
+    return None
+
+
+class _PCPTailTuning(NamedTuple):
+    gate: str
+    down: str
+    send_blocks: int
+    projection_sms: tuple[int, int]
+
+
+def _pcp_tail_tuning(gate: str, down: str, sm_count: int) -> _PCPTailTuning | None:
+    """Budget the two persistent projections that run alongside the PCP send."""
+    up, w2 = json.loads(gate), json.loads(down)
+    for cfg in (up, w2):
+        if (
+            cfg.get("num_sms") != sm_count
+            or cfg.get("num_ctas_per_sm") != 1
+            or cfg.get("use_stream_k") is not False
+            or cfg.get("use_pdl") is not False
+            or tuple(cfg.get("block_shape", ())) != (128, 256, 128)
+            or tuple(cfg.get("warp_shape", ())) != (64, 64, 128)
+            or cfg.get("mma_type") != "mxmma"
+        ):
+            return None
+
+    # The wide SM120 MX tiles use nearly a full register file. A full grid
+    # can stall the other stream until the last wave, even at high priority.
+    # The 8-warp sender fits three CTAs per SM. Reserve one eighth of
+    # the grid (rounded up) so the peer writes do not displace persistent tiles.
+    # Keep complete peer groups, leaving any slack for the last wave.
+    reserve = (sm_count + 7) // 8
+    send_blocks = min(96, reserve * 3 // 8 * 8)
+    if not send_blocks:
+        return None
+    up["num_sms"] = w2["num_sms"] = sm_count - reserve
+    return _PCPTailTuning(
+        json.dumps(up), json.dumps(w2), send_blocks, (sm_count, sm_count - reserve)
+    )
+
+
 class HummingGroupedExperts(HummingExpertsBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1050,6 +1102,9 @@ class HummingGroupedExperts(HummingExpertsBase):
             and self._supports_active_mxfp4()
         )
 
+        self._split_gate_tuning: str | None = None
+        self._split_w2_tuning: str | None = None
+        self._tail_tuning: _PCPTailTuning | None = None
         if (
             self._active_mxfp4
             and envs.VLLM_DSV41_PCP_AGRS_WIDE_MX
@@ -1076,6 +1131,17 @@ class HummingGroupedExperts(HummingExpertsBase):
         self.w2_tuning_config = _prefer_wide_mxfp4(self.w2_tuning_config)
         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
         self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)
+        if envs.VLLM_DSV41_PCP_AGRS_EARLY_COMBINE:
+            self._split_w2_tuning = _pcp_split_tuning(self.w2_tuning_config)
+            if self._split_w2_tuning and envs.VLLM_DSV41_PCP_AGRS_SPLIT_GATE:
+                self._split_gate_tuning = _pcp_split_tuning(self.w13_tuning_config)
+                if self._split_gate_tuning:
+                    sms = torch.cuda.get_device_properties(
+                        self.moe_config.device
+                    ).multi_processor_count
+                    self._tail_tuning = _pcp_tail_tuning(
+                        self._split_gate_tuning, self._split_w2_tuning, sms
+                    )
 
     def _supports_active_mxfp4(self) -> bool:
         cfg = self.humming_configs["w2"]
@@ -1210,22 +1276,9 @@ class HummingGroupedExperts(HummingExpertsBase):
             num_valid_tokens=num_valid_tokens,
         )
 
-        self.humming_forward(
-            "w13",
-            inputs=inputs,
-            weight=w1,
-            input_scale=input_scale,
-            input_scale_2=input_scale_2,
-            outputs=buffers["gate_up_output"],
-            valid_shape_m=valid_shape_m,
-            expert_layout=expert_offsets,
-            compute_config=self.compute_config_str,
-            tuning_config=self.w13_tuning_config_str,
-        )
-
         gate_up = buffers["gate_up_output"]
         down = buffers["quanted_down_input"]
-        if (
+        active = (
             self._active_mxfp4
             and a1q_scale is not None
             and activation in (MoEActivation.SILU, MoEActivation.SWIGLUOAI_UNINTERLEAVE)
@@ -1235,42 +1288,137 @@ class HummingGroupedExperts(HummingExpertsBase):
             and down.shape == (gate_up.size(0), 1152)
             and gate_up.is_contiguous()
             and down.is_contiguous()
-        ):
+        )
+        deferred = (
+            expert_tokens_meta.deferred_unpermute
+            if expert_tokens_meta is not None
+            else None
+        )
+        early = (
+            deferred is not None
+            and deferred.project_and_send is not None
+            and self._split_w2_tuning is not None
+            and valid_shape_m >= 512 * 6
+        )
+        out = buffers["down_output"]
+        # Only pipeline both projections once the estimated average expert
+        # fills at least one 128-row Humming tile. Small shapes keep W2 alone.
+        split_gate = (
+            early
+            and active
+            and self._split_gate_tuning is not None
+            and valid_shape_m >= self.num_experts * 128
+            and inputs.shape == (out.size(0), 2560)
+            and inputs.dtype == torch.uint8
+            and inputs.is_contiguous()
+            and inputs.data_ptr() == down.data_ptr()
+            and out.dtype == torch.bfloat16
+            and out.shape == (gate_up.size(0), 5120)
+            and out.is_contiguous()
+        )
+        if active:
             from vllm.models.deepseek_v41.nvidia.ops.active_mxfp4 import (
                 active_silu_mxfp4,
             )
 
-            inputs, input_scale, input_scale_2 = active_silu_mxfp4(
-                gate_up, down, expert_offsets[-1:]
+        if split_gate:
+            # The packed activation uses 1152 bytes per row in a workspace
+            # holding 2560-byte input rows. Its prefix cannot reach the tail.
+            # W2 uses 5120 values per row, W13 only 4608. Right-align W13 so
+            # that for any cut b, out[:b] and gate_up[b:] are disjoint.
+            gate_up = out.flatten()[out.size(0) * 512 :].view(-1, 4608)
+            down_scale = down.new_empty((out.size(0), 18), dtype=torch.int32)
+        else:
+            self.humming_forward(
+                "w13",
+                inputs=inputs,
+                weight=w1,
+                input_scale=input_scale,
+                input_scale_2=input_scale_2,
+                outputs=gate_up,
+                valid_shape_m=valid_shape_m,
+                expert_layout=expert_offsets,
+                compute_config=self.compute_config_str,
+                tuning_config=self.w13_tuning_config_str,
+            )
+
+            if active:
+                inputs, input_scale, input_scale_2 = active_silu_mxfp4(
+                    gate_up, down, expert_offsets[-1:]
+                )
+            else:
+                inputs, input_scale, input_scale_2 = self.process_input(
+                    "w2",
+                    inputs=gate_up,
+                    quanted_input=down,
+                    activation=activation,
+                    num_valid_tokens=expert_offsets[-1:],
+                )
+
+        if early:
+            assert deferred is not None and deferred.project_and_send is not None
+
+            tail = self._tail_tuning if split_gate else None
+
+            def project(layout: torch.Tensor, concurrent: bool) -> None:
+                tuning = tail if concurrent else None
+                if split_gate:
+                    self.humming_forward(
+                        "w13",
+                        inputs=inputs,
+                        weight=w1,
+                        input_scale=input_scale,
+                        input_scale_2=input_scale_2,
+                        outputs=gate_up,
+                        valid_shape_m=valid_shape_m,
+                        expert_layout=layout,
+                        compute_config=self.compute_config_str,
+                        tuning_config=tuning.gate
+                        if tuning
+                        else self._split_gate_tuning,
+                    )
+                    x, scales, secondary = active_silu_mxfp4(
+                        gate_up, down, layout[-1:], start=layout[:1], scales=down_scale
+                    )
+                else:
+                    x, scales, secondary = inputs, input_scale, input_scale_2
+                self.humming_forward(
+                    "w2",
+                    inputs=x,
+                    weight=w2,
+                    input_scale=scales,
+                    input_scale_2=secondary,
+                    outputs=buffers["down_output"],
+                    valid_shape_m=valid_shape_m,
+                    expert_layout=layout,
+                    compute_config=self.compute_config_str,
+                    tuning_config=tuning.down if tuning else self._split_w2_tuning,
+                )
+
+            deferred.prefix_stream = deferred.project_and_send(
+                buffers["down_output"],
+                inv_perm,
+                expert_offsets,
+                project,
+                split_gate,
+                tail.send_blocks if tail else None,
+                tail.projection_sms if tail else None,
             )
         else:
-            inputs, input_scale, input_scale_2 = self.process_input(
+            self.humming_forward(
                 "w2",
-                inputs=gate_up,
-                quanted_input=down,
-                activation=activation,
-                num_valid_tokens=expert_offsets[-1:],
+                inputs=inputs,
+                weight=w2,
+                input_scale=input_scale,
+                input_scale_2=input_scale_2,
+                outputs=buffers["down_output"],
+                valid_shape_m=valid_shape_m,
+                expert_layout=expert_offsets,
+                compute_config=self.compute_config_str,
+                tuning_config=self.w2_tuning_config_str,
             )
-
-        self.humming_forward(
-            "w2",
-            inputs=inputs,
-            weight=w2,
-            input_scale=input_scale,
-            input_scale_2=input_scale_2,
-            outputs=buffers["down_output"],
-            valid_shape_m=valid_shape_m,
-            expert_layout=expert_offsets,
-            compute_config=self.compute_config_str,
-            tuning_config=self.w2_tuning_config_str,
-        )
-
         down_output = buffers["down_output"].view(*topk_ids.shape, -1)
-        if (
-            expert_tokens_meta is not None
-            and expert_tokens_meta.deferred_unpermute is not None
-        ):
-            deferred = expert_tokens_meta.deferred_unpermute
+        if deferred is not None:
             deferred.permuted, deferred.inv_perm, deferred.offsets = (
                 down_output,
                 inv_perm,
