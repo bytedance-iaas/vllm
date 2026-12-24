@@ -996,6 +996,48 @@ class HummingIndexedExperts(HummingExpertsBase):
         )
 
 
+def _prefer_wide_mxfp4(ranges: list) -> list:
+    """Reuse a native FP4 tile already offered by this Humming layer.
+
+    On SM120 the wide tile needs fewer weight reads at high expert load.
+    Preserve the small-M and split-K choices, including their accumulation
+    order. Never mutate Humming's shared heuristic tables in place.
+    """
+    wide = next(
+        (
+            cfg
+            for _, _, cfg in ranges
+            if tuple(cfg.get("block_shape", ())) == (128, 256, 128)
+            and tuple(cfg.get("warp_shape", ())) == (64, 64, 128)
+            and cfg.get("mma_type") == "mxmma"
+            and cfg.get("num_stages") == 3
+            and cfg.get("use_stream_k") is False
+            and cfg.get("use_warp_spec") is False
+        ),
+        None,
+    )
+    if wide is None:
+        return ranges
+
+    def eligible(cfg: dict) -> bool:
+        block = cfg.get("block_shape", ())
+        warp = cfg.get("warp_shape", ())
+        if len(block) != 3 or len(warp) != 3:
+            return False
+        m, n, k = block
+        return (
+            m >= 64
+            and n == 256
+            and k == warp[2] == 128
+            and cfg.get("use_stream_k") is False
+            and cfg.get("mma_type") == "mxmma"
+            and cfg.get("num_sms") == wide.get("num_sms")
+            and cfg.get("use_pdl") == wide.get("use_pdl")
+        )
+
+    return [(lo, hi, wide if eligible(cfg) else cfg) for lo, hi, cfg in ranges]
+
+
 class HummingGroupedExperts(HummingExpertsBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1007,6 +1049,33 @@ class HummingGroupedExperts(HummingExpertsBase):
             and envs.VLLM_DSV41_PCP_AGRS_ACTIVE_MX
             and self._supports_active_mxfp4()
         )
+
+        if (
+            self._active_mxfp4
+            and envs.VLLM_DSV41_PCP_AGRS_WIDE_MX
+            and not self.compute_config["use_batch_invariant"]
+            and self.moe_config.num_logical_experts == 384
+            and self.moe_config.experts_per_token == 6
+            and 48 <= self.num_experts < 64
+            and self.global_num_experts == 8 * self.num_experts
+        ):
+            self._tune_grouped_mxfp4()
+
+    def _tune_grouped_mxfp4(self) -> None:
+        gate = self.humming_configs["w13"]
+        if (gate.shape_k, gate.shape_n) != (5120, 4608) or (
+            gate.pad_shape_k or gate.pad_shape_n
+        ):
+            return
+        if any(
+            cfg.a_dtype != _hm.dtypes.float4e2m1 or cfg.b_dtype != _hm.dtypes.float4e2m1
+            for cfg in self.humming_configs.values()
+        ):
+            return
+        self.w13_tuning_config = _prefer_wide_mxfp4(self.w13_tuning_config)
+        self.w2_tuning_config = _prefer_wide_mxfp4(self.w2_tuning_config)
+        self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
+        self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)
 
     def _supports_active_mxfp4(self) -> bool:
         cfg = self.humming_configs["w2"]
