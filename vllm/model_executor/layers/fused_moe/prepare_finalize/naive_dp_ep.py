@@ -3,6 +3,7 @@
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from functools import cache
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -29,6 +30,9 @@ from vllm.v1.worker.ubatching import (
     dbo_switch_to_compute_sync,
     dbo_yield_and_switch_from_compute_to_comm,
 )
+
+if TYPE_CHECKING:
+    from .pcp_peer_combine import PeerLayout
 
 
 @cache
@@ -115,6 +119,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # hidden_states and writes the gathered result back to the context so
         # experts can use the per-rank-local mapping.
         self._lora_context = None
+        self._peer_layout: PeerLayout | None = None
         self._allow_owner_replay = envs.VLLM_DSV41_PCP_REPLAY_OWNER_MOE
         cfg = get_current_vllm_config_or_none()
         self._pcp_overlap_finalize = (
@@ -128,6 +133,48 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 and cfg.parallel_config.eplb_config.use_async
             )
         )
+
+    def post_init_setup(self, fused_experts: mk.FusedMoEExperts):
+        cfg = get_current_vllm_config_or_none()
+        if cfg is None or not cfg.is_dsv41_full_prefill_pcp_mooncake:
+            return
+        from vllm.distributed import get_pcp_group
+        from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+            HummingGroupedExperts,
+        )
+        from vllm.v1.worker.gpu.pcp_manager import pcp_rank_token_upper_bound
+
+        from .pcp_peer_combine import PeerLayout, agree_layout
+
+        moe = fused_experts.moe_config
+        slots = moe.num_local_experts
+        layout = None
+        if (
+            self._pcp_overlap_finalize
+            and envs.VLLM_DSV41_PCP_AGRS_INT8_COMBINE
+            and cfg.parallel_config.expert_placement_strategy == "linear"
+            and current_platform.is_device_capability(120)
+            and isinstance(fused_experts, HummingGroupedExperts)
+            and fused_experts.quant_config.pre_dispatch_mx
+            and moe.num_logical_experts == 384
+            and 48 <= slots < 64
+            and moe.num_experts == 8 * slots
+            and moe.experts_per_token == 6
+            and moe.hidden_dim == 5120
+        ):
+            spec = cfg.speculative_config
+            assert spec is not None
+            capacity = pcp_rank_token_upper_bound(
+                cfg.scheduler_config.max_num_batched_tokens,
+                cfg.scheduler_config.max_num_seqs,
+                cfg.parallel_config.prefill_context_parallel_size,
+                cfg.parallel_config.decode_context_parallel_size,
+                1 + spec.num_speculative_tokens,
+            )
+            layout = PeerLayout(capacity, slots)
+        # All producer ranks participate before any of them selects peer I/O.
+        agree_layout(get_pcp_group().cpu_group, layout)
+        self._peer_layout = layout
 
     def _replay_owner(self) -> int | None:
         if not self._allow_owner_replay or not is_forward_context_available():
@@ -383,6 +430,16 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             dist.reduce(output, dst=group.ranks[owner], group=group.device_group)
             if group.rank_in_group != owner:
                 output.zero_()
+            return
+
+        if (
+            self._peer_layout is not None
+            and 256 <= output.shape[0] <= self._peer_layout.capacity
+            and isinstance(weight_and_reduce_impl, TopKWeightAndReduceNoOP)
+        ):
+            from .pcp_peer_combine import combine_routed
+
+            combine_routed(out, topk_ids, output, self._peer_layout)
             return
 
         with self._comm_region():
