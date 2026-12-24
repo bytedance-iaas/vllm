@@ -587,6 +587,22 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 candidate_write=is_candidate_source,
             )
 
+        op = self.indexer.indexer_op if self.indexer is not None else None
+        self._shard_replay_indexer = (
+            envs.VLLM_DSV41_PCP_SHARD_INDEXER
+            and vllm_config.is_dsv41_sm120_packed_pcp_producer
+            and self.indexer is not None
+            and self.indexer.n_head == 32
+            and self.indexer.compress_ratio == 1
+            and isinstance(op, SparseAttnIndexer)
+            and op.use_fp4_cache
+            and op.head_dim == 128
+            and op.topk_tokens == 512
+            and op.logits_dtype == torch.float32
+            and op.candidate_blocks is not None
+            and op.candidate_blocks.shape[1] == 2048
+            and op.candidate_block_size == 8
+        )
         self.aux_stream_list = aux_stream_list
         # [0]: GEMM start / post-GEMM event0. [1..3]: GEMM done events;
         # [1] doubles as post-GEMM event1. Reuse is safe: GEMM fully joins
@@ -1248,7 +1264,24 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         positions: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
-        if self.indexer is not None and index_q is not None:
+        sharded = False
+        if self._shard_replay_indexer and self.indexer is not None:
+            from .nvidia.ops.pcp_indexer import try_sharded_replay
+
+            op = self.indexer.indexer_op
+            assert isinstance(op, SparseAttnIndexer)
+            sharded = try_sharded_replay(
+                index_q,
+                index_q_scale,
+                index_weights,
+                kv=op.k_cache.kv_cache,
+                prefix=op.k_cache.prefix,
+                indices=op.topk_indices_buffer,
+                candidates=op.candidate_blocks,
+                write=op.candidate_write,
+                backend=op.topk_backend,
+            )
+        if not sharded and self.indexer is not None and index_q is not None:
             assert index_weights is not None
             q_quant = (index_q, index_q_scale) if index_q_scale is not None else index_q
             self.indexer.indexer_op(

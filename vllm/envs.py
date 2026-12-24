@@ -341,6 +341,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_PCP_INPLACE_Q_ROPE: bool = False
     VLLM_DSV41_PCP_ALIGN_REPLAY: bool = False
     VLLM_DSV41_PCP_REPLAY_OWNER_MOE: bool = False
+    VLLM_DSV41_PCP_SHARD_INDEXER: bool = False
     VLLM_DSV41_MIXED_REPLAY_GRAPH: bool = False
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: int = 0
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
@@ -2304,6 +2305,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_DSV41_PCP_ALIGN_REPLAY": lambda: (
         os.getenv("VLLM_DSV41_PCP_ALIGN_REPLAY") == "1"
+    ),
+    "VLLM_DSV41_PCP_SHARD_INDEXER": lambda: (
+        os.getenv("VLLM_DSV41_PCP_SHARD_INDEXER") == "1"
     ),
     "VLLM_DSV41_PCP_REPLAY_OWNER_MOE": lambda: (
         os.getenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE") == "1"
