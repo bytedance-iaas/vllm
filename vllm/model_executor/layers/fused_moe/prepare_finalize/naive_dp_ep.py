@@ -171,7 +171,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 cfg.parallel_config.decode_context_parallel_size,
                 1 + spec.num_speculative_tokens,
             )
-            layout = PeerLayout(capacity, slots)
+            layout = PeerLayout(capacity, slots, relay=envs.VLLM_DSV41_PCP_AGRS_RELAY)
         # All producer ranks participate before any of them selects peer I/O.
         agree_layout(get_pcp_group().cpu_group, layout)
         self._peer_layout = layout

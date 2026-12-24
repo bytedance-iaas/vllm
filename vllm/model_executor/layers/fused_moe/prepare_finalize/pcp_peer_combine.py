@@ -101,11 +101,12 @@ def _receive(
 class PeerLayout:
     capacity: int
     slots: int
+    relay: bool = False
 
 
 def agree_layout(group, layout: PeerLayout | None) -> None:
     """Fail on every rank before choosing different collectives or bank strides."""
-    cfg = [layout.capacity, layout.slots] if layout is not None else [0, 0]
+    cfg = [layout.capacity, layout.slots, int(layout.relay)] if layout else [0] * 3
     extrema = torch.tensor(cfg + [-x for x in cfg], dtype=torch.int64, device="cpu")
     torch.distributed.all_reduce(
         extrema, op=torch.distributed.ReduceOp.MAX, group=group
@@ -118,6 +119,7 @@ def agree_layout(group, layout: PeerLayout | None) -> None:
 class PeerCombine:
     """Own both banks for the lifetime of the local PCP communicator."""
 
+    layout: PeerLayout
     slots: int = 48
 
     @staticmethod
@@ -223,11 +225,17 @@ def get_peer(layout: PeerLayout, device: torch.device):
             raise RuntimeError(
                 "PCP INT8 combine needs eight local peer-connected GPUs and PyNCCL"
             )
-        peer = PeerCombine(rank, layout.capacity, cpu, device)
+        if layout.relay:
+            from .pcp_peer_relay import RelayCombine
+
+            peer = RelayCombine(rank, layout.capacity, cpu, device)
+        else:
+            peer = PeerCombine(rank, layout.capacity, cpu, device)
+        peer.layout = layout
         peer.slots = layout.slots
         _shared[pcp] = peer
         logger.info_once("Using routed INT8 PCP combine")
-    if (peer.capacity, peer.slots) != (layout.capacity, layout.slots):
+    if peer.layout != layout:
         raise RuntimeError("PCP peer layout changed after initialization")
     return peer, comm
 
