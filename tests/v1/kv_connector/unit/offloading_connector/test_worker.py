@@ -115,6 +115,7 @@ def _make_worker(
     spec.replicated_layout = replicated_layout
     spec.async_init = False
     spec.config = MagicMock()
+    spec.config.mixed_indexer_group_id = None
     spec.config.replicated_layout = replicated_layout and config_replicated_layout
     spec.config.canonical_layout = canonical_layout
     spec.config.parallel.rank = rank
@@ -138,6 +139,89 @@ def _make_worker(
     )
 
     return worker, spec
+
+
+def test_mixed_pcp_page_round_trip():
+    import numpy as np
+
+    from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+        _mixed_pcp_config,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.mixed_page import (
+        mixed_page_pointers,
+        register_mixed_page,
+    )
+    from vllm.v1.kv_offload.cpu.gpu_worker import SingleDirectionOffloadingHandler
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    _, cache = _mixed_pcp_config()
+    raw = torch.randint(
+        0,
+        256,
+        (cache.kv_cache_tensors[0].size,),
+        dtype=torch.uint8,
+        generator=torch.Generator().manual_seed(42),
+    )
+    views = allocate_kv_cache(
+        cache, torch.device("cpu"), KVCacheLayout.LBHNC, allocate=lambda _: raw
+    )
+    registered = register_mixed_page(views, 16)
+    host = torch.full((4, 114688), 255, dtype=torch.uint8)
+    host_expected = host.clone()
+    expected = raw.clone()
+    slot_ids = np.array([2, 0])
+    src = GPULoadStoreSpec([3, 6], group_sizes=[2], block_indices=[4])
+    src.set_indexer_blocks([5, 2, 9, 1])
+    dst = GPULoadStoreSpec([14, 11], group_sizes=[2], block_indices=[4])
+    dst.set_indexer_blocks([8, 13, 7, 12])
+    # Independent reference: logical field names, actual GPU views, no
+    # registration offsets, selectors, or descriptor order from the writer.
+    for slot, source, target in zip(
+        slot_ids, [(3, 5, 2), (6, 9, 1)], [(14, 8, 13), (11, 7, 12)]
+    ):
+        pos = 0
+        for name, view in sorted(views.items()):
+            for table in (1, 2) if name.endswith("20.attn.indexer.k_cache") else (0,):
+                payload = view[source[table]].flatten()
+                start = view[target[table]].data_ptr() - raw.data_ptr()
+                expected[start : start + len(payload)] = payload
+                host_expected[slot, pos : pos + len(payload)] = payload
+                pos += len(payload)
+        assert pos == 113920
+
+    offset = 0
+    host_views = []
+    for tensor in registered.tensors:
+        end = offset + tensor.page_size_bytes
+        host_views.append(host[:, offset:end].view(torch.int8))
+        offset = end
+    for store, spec in ((True, src), (False, dst)):
+        handler = SingleDirectionOffloadingHandler(
+            host_views,
+            1,
+            registered.group_data_refs,
+            store,
+            host_memory_is_pinned=False,
+        )
+        ptrs = mixed_page_pointers(spec, registered)
+        assert ptrs.group_block_counts == (2,) and ptrs.group_data_ref_counts == (9,)
+        a, b, sizes = np.empty((3, 18), dtype=np.int64)
+        assert handler._fill_direct_ops(0, ptrs, 0, slot_ids, 2, 0, a, b, sizes, 0) == (
+            18,
+            2 * 113920,
+        )
+        x, y = (raw, host.flatten()) if store else (host.flatten(), raw)
+        for i, j, size in zip(a - x.data_ptr(), b - y.data_ptr(), sizes):
+            assert 0 <= i <= len(x) - size and 0 <= j <= len(y) - size
+            y[j : j + size] = x[i : i + size]
+        assert torch.equal(host, host_expected)
+    assert torch.equal(raw, expected)
+    with pytest.raises(ValueError, match="Incomplete"):
+        dst.set_indexer_blocks([1, 2, 3])
+    for bad in (0, 16):
+        dst.set_indexer_blocks([1, 2, bad, 3])
+        with pytest.raises(ValueError, match="out-of-range"):
+            mixed_page_pointers(dst, registered)
 
 
 def _store_metadata(job_id: int) -> OffloadingConnectorMetadata:

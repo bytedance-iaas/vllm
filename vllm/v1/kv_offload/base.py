@@ -598,6 +598,12 @@ class GPULoadStoreSpec(BlockIDsLoadStoreSpec):
         assert len(block_indices) == len(group_sizes)
         self.group_sizes: Sequence[int] = group_sizes
         self.block_indices: Sequence[int] = block_indices
+        self.indexer_block_ids: np.ndarray | None = None
+
+    def set_indexer_blocks(self, block_ids: list[int]) -> None:
+        if len(block_ids) != 2 * len(self.block_ids):
+            raise ValueError("Incomplete mixed PCP indexer pair")
+        self.indexer_block_ids = np.asarray(block_ids, dtype=np.int64)
 
 
 @dataclass(slots=True)

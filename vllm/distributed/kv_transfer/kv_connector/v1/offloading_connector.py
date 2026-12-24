@@ -88,10 +88,14 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         vllm_config: VllmConfig,
         role: KVConnectorRole,
         kv_cache_config: KVCacheConfig,
+        *,
+        packed_pcp_producer: bool = False,
     ):
         super().__init__(vllm_config, role, kv_cache_config)
 
-        offloading_config = build_offloading_config(vllm_config, kv_cache_config)
+        offloading_config = build_offloading_config(
+            vllm_config, kv_cache_config, packed_pcp_producer=packed_pcp_producer
+        )
         self._canonical_layout = offloading_config.canonical_layout
         spec = OffloadingSpecFactory.create_spec(offloading_config)
 

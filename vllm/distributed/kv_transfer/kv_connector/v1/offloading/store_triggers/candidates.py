@@ -191,6 +191,11 @@ def select_store_candidates(
                 continue
             # A reachable null block would leave part of the chunk unwritten.
             chunk_start = abs_chunk_idx * blocks_per_chunk
+            if (
+                config.mixed_indexer_group_id is not None
+                and not group_state.indexer_pair(chunk_start)
+            ):
+                continue
             if any(
                 group_state.block_ids[chunk_start + b] == 0
                 and (block_mask is None or block_mask[key_idx * blocks_per_chunk + b])

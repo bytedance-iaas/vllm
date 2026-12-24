@@ -108,6 +108,83 @@ def _make_kv_cache_config() -> KVCacheConfig:
     )
 
 
+def _mixed_pcp_config():
+    config = _make_vllm_config(
+        extra_config={
+            "packed_pcp_single_copy_host": True,
+            "dsv41_sm120_inline_nvfp4_layout": True,
+            "block_size": 128,
+            "cpu_bytes_to_use": 4 * 114688,
+        }
+    )
+    parallel = MagicMock(wraps=config.parallel_config)
+    for attr, value in dict(
+        world_size=8,
+        local_world_size=8,
+        rank=0,
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        decode_context_parallel_size=1,
+        prefill_context_parallel_size=8,
+        distributed_executor_backend="mp",
+    ).items():
+        setattr(parallel, attr, value)
+    config.parallel_config = parallel
+    config.speculative_config = None
+    # The 64-token group overlays the main group's pages in the same pool.
+    # Physical order need not match the lexicographic, unpadded host layout.
+    main: dict[str, KVCacheSpec] = {}
+    split: dict[str, KVCacheSpec] = {}
+    tensors = []
+    stride = 107712
+    offset = 16
+    for layer in (2, 8, 14, 20):
+        for suffix in ("", ".indexer.k_cache"):
+            half = layer == 20 and bool(suffix)
+            name = f"language_model.model.layers.{layer}.attn{suffix}"
+            spec = MLAAttentionSpec(
+                block_size=64 if half else 128,
+                num_kv_heads=1,
+                head_size=68 if suffix else 288,
+                tokens_per_state=1 if layer == 20 else 2,
+                dtype=torch.uint8,
+            )
+            (split if half else main)[name] = spec
+            tensors.append(
+                KVCacheTensor(
+                    size=16 * stride,
+                    layers=[name],
+                    offset=8 if half else offset,
+                    layer_stride=stride,
+                    block_stride=stride,
+                )
+            )
+            if not half:
+                offset += spec.page_size_bytes + 32
+    return config, KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=tensors,
+        kv_cache_groups=[
+            make_kv_cache_group_from_specs(split),
+            make_kv_cache_group_from_specs(main),
+        ],
+    )
+
+
+def test_mixed_pcp_config_requires_certified_producer():
+    config, cache = _mixed_pcp_config()
+    with pytest.raises(ValueError, match="certified"):
+        build_offloading_config(config, cache)
+    offload = build_offloading_config(config, cache, packed_pcp_producer=True)
+    assert [g.group_id for g in offload.groups] == [1]
+    assert offload.mixed_indexer_group_id == 0
+    assert offload.replicated_layout and offload.worker_kv_bytes_per_block == 113920
+    assert cache.prefix_cacheable_group_ids == (0, 1)
+    cache.kv_cache_groups[0].kv_cache_specs.clear()
+    with pytest.raises(ValueError, match="source groups"):
+        build_offloading_config(config, cache, packed_pcp_producer=True)
+
+
 def _make_sizing_kv_cache_config(packed: bool) -> KVCacheConfig:
     """One 16 byte-per-block allocation, described two ways.
 
