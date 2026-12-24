@@ -40,6 +40,7 @@ class PCPBatchMetadata:
     # [num_reqs_after_padding], set only under PCP+DCP.
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
     suffix_segments: tuple[tuple[int, int], ...] = ()
+    max_segments_per_rank: int | None = None
 
     def single_suffix_owner(self, window: int, kept: int) -> int | None:
         """Prove one rank owns *all* retained rows using the global partition."""
@@ -745,6 +746,11 @@ class PCPManager:
             pcp=PCPBatchMetadata(
                 global_num_tokens=global_batch.num_tokens,
                 suffix_segments=suffix_segments,
+                max_segments_per_rank=(
+                    max(1, max(map(len, segments_by_rank)))
+                    if batch_desc.cg_mode == CUDAGraphMode.NONE
+                    else None
+                ),
                 global_query_lens_np=num_scheduled_tokens[
                     local_to_global_batch_req_idx_np
                 ],

@@ -338,6 +338,7 @@ def test_v41_pcp_swa_cache_matches_non_pcp_writer(kv_mxfp8, monkeypatch):
         kv_mxfp8=kv_mxfp8,
         accepts_unnormed_unroped_query=False,
         _pads_q_by_copy=False,
+        _pcp_inplace_q_rope=False,
         n_local_heads=num_heads,
         padded_heads=num_heads,
         eps=1e-20,
@@ -1460,14 +1461,32 @@ def test_v41_compressor_plain_row_cache_keeps_insert_cache(compress_ratio, cache
     assert not main_cache.view(torch.uint8).any()
 
 
-def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
-    """PCP compresses locally and publishes the gathered latent to both caches."""
+@pytest.mark.parametrize("rows_per_rank", [2, 767, 768])
+def test_v41_pcp_compressor_cache_writes(monkeypatch, rows_per_rank):
+    """Packed KV publishes once, smaller batches still gather local latents."""
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41 import attention as attention_module
     from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+    from vllm.models.deepseek_v41.nvidia.ops import pcp_kv, pcp_swa
 
-    local_latent = torch.arange(8, dtype=torch.float32).view(2, 4)
-    cache_positions = torch.tensor([0, 1, 10, 11])
+    n = rows_per_rank
+    local_latent = torch.arange(4 * n, dtype=torch.float32).view(n, 4)
+    cache_positions = torch.arange(2 * n)
+    published = []
+    starts = torch.tensor([0, n // 2, n], dtype=torch.int32)
+
+    def publish_swa(*args, query_start_loc, max_segments_per_rank, window):
+        assert query_start_loc is starts
+        assert max_segments_per_rank == 2 and window == 128
+        published.append("swa")
+
+    monkeypatch.setattr(pcp_swa, "gather_swa_records", publish_swa)
+
+    def publish(layer, group, metadata, latent):
+        assert latent is local_latent
+        published.append("kv")
+
+    monkeypatch.setattr(pcp_kv, "gather_kv_records", publish)
     observed = {}
 
     class Compressor:
@@ -1488,29 +1507,50 @@ def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
             all_gather=lambda tensor, dim: torch.cat((tensor, tensor + 10), dim=dim)
         ),
     )
-    metadata = {"swa": SimpleNamespace(cache_positions=cache_positions)}
+    metadata = {
+        "swa": SimpleNamespace(
+            cache_positions=cache_positions,
+            cache_slot_mapping=cache_positions,
+            query_start_loc=starts,
+            pcp_max_segments_per_rank=2,
+        )
+    }
     attention = SimpleNamespace(
         use_pcp=True,
         compressor=Compressor(),
         indexer=prepare_indexer,
         aux_stream_list=None,
         ln_events=[None, None],
-        swa_cache_layer=SimpleNamespace(prefix="swa"),
-        rotary_emb=SimpleNamespace(),
+        swa_cache_layer=SimpleNamespace(prefix="swa", kv_cache=None),
+        rotary_emb=SimpleNamespace(cos_sin_cache=None),
         indexer_rotary_emb=SimpleNamespace(),
         n_local_heads=1,
         head_dim=4,
         _wq_b_proj=lambda qr, scale: qr,
-        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta: q,
-        _sparse_indexer_and_attn=lambda *args: None,
+        _pack_swa_before_gather=True,
+        _pcp_swa_tail_window=128,
+        _pack_pcp_kv=True,
+        _swa_stream=None,
+        compress_ratio=2,
+        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta, *, separate_swa: q,
+        _sparse_indexer_and_attn=lambda *args: published.append("attn"),
     )
-    rows = torch.zeros(2, 4)
-    positions = torch.arange(2)
+    rows = torch.zeros(n, 4)
+    positions = torch.arange(n)
     with override_forward_context(ForwardContext({}, metadata, {})):
         DeepseekV4Attention._prepare_and_attn(
             attention, rows, rows, rows, None, rows, rows, positions, rows
         )
 
+    if n == 768:
+        assert published == ["swa", "kv", "attn"]
+        assert "insert" not in observed
+        latent, kwargs = observed["indexer"]
+        assert latent is None and kwargs["cache_published"]
+        return
+
+    assert published == (["swa", "attn"] if n == 767 else ["attn"])
+    assert not observed["indexer"][1]["cache_published"]
     expected_global = torch.cat((local_latent, local_latent + 10))
     insert_latent, insert_positions = observed["insert"]
     torch.testing.assert_close(insert_latent, expected_global)
@@ -1586,6 +1626,10 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
         use_fp4_kv=False,
     )
 
+    indexer._produce_k_into = lambda *args: DeepseekV4Indexer._produce_k_into(
+        indexer, *args
+    )
+
     def prepare_indexer(qr, latent, weights, positions, rotary, qr_scale, **kwargs):
         DeepseekV4Indexer._produce_k(indexer, latent, positions, rotary)
         return None, None, None
@@ -1606,7 +1650,9 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
         n_local_heads=1,
         head_dim=512,
         _wq_b_proj=lambda qr, scale: qr.clone(),
-        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta: q,
+        _pack_swa_before_gather=False,
+        _pack_pcp_kv=False,
+        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta, *, separate_swa: q,
         _sparse_indexer_and_attn=observe,
     )
 
@@ -1778,7 +1824,26 @@ def test_v41_pcp_ring_links_match_request_positions(
     torch.testing.assert_close(torch.cat(contributed_keys), keys)
 
 
-def _build_pcp_ring_metadata(ranks, all_gather, spec, config, device, monkeypatch):
+def test_v41_pcp_segment_bound_reaches_only_the_compressor() -> None:
+    from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
+    from vllm.models.deepseek_v41.nvidia.model_state import ReplayAttnMetadata
+    from vllm.v1.attention.backends.mla.sparse_swa import (
+        DeepseekSparseSWAMetadataBuilder,
+    )
+
+    start = torch.tensor([8, 16, 32])
+    ring = CompressorMetadataBuilder.__new__(CompressorMetadataBuilder)
+    swa = DeepseekSparseSWAMetadataBuilder.__new__(DeepseekSparseSWAMetadataBuilder)
+    replay = ReplayAttnMetadata(start, 3)
+    assert replay.get_extra_attn_kwargs(ring, 1) == {"max_segments_per_rank": 3}
+    assert ReplayAttnMetadata(start).get_extra_attn_kwargs(ring, 1) == {}
+    assert replay.get_extra_attn_kwargs(object(), 1) == {}
+    assert replay.get_extra_attn_kwargs(swa, 1)["replay_start"].tolist() == [8]
+
+
+def _build_pcp_ring_metadata(
+    ranks, all_gather, spec, config, device, monkeypatch, bound
+):
     from vllm.models.deepseek_v41 import compressor as compressor_module
     from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
 
@@ -1789,14 +1854,20 @@ def _build_pcp_ring_metadata(ranks, all_gather, spec, config, device, monkeypatc
     )
     for local in ranks:
         builder = CompressorMetadataBuilder(spec, ["ring"], config, device)
-        local.metadata = builder.build(0, local.common)
+        local.metadata = builder.build(0, local.common, max_segments_per_rank=bound)
+        if bound is not None:
+            assert (
+                local.metadata.gather_tokens.numel()
+                == min(bound, local.positions.numel()) * builder.tail_size
+            )
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
 @pytest.mark.parametrize("pcp_size", [2, 4])
 @pytest.mark.parametrize("num_speculative_tokens", [0, 5, 9])
+@pytest.mark.parametrize("compact", [False, True])
 def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
-    pcp_size, num_speculative_tokens, monkeypatch
+    pcp_size, num_speculative_tokens, compact, monkeypatch
 ):
     """Cross-rank pairs and rejection rollback preserve the reference latents."""
     from vllm.forward_context import ForwardContext, override_forward_context
@@ -1911,6 +1982,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
             )
 
         # Each rank's builder contributes its last-row candidates to a gather.
+        bound = max(r.common.num_reqs for r in ranks) if compact else None
         candidates: list[torch.Tensor] = []
         _build_pcp_ring_metadata(
             ranks,
@@ -1919,6 +1991,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
             config,
             device,
             monkeypatch,
+            bound,
         )
         _build_pcp_ring_metadata(
             ranks,
@@ -1927,6 +2000,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
             config,
             device,
             monkeypatch,
+            bound,
         )
         gathered_rows = torch.cat([r.raw[r.metadata.gather_tokens] for r in ranks])
         monkeypatch.setattr(
@@ -3597,3 +3671,106 @@ def test_v41_indexer_forward_q(quant_tuple):
         "use_fp4": False,
         "weights_out_dtype": torch.float32,
     }
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(120), reason="SM120 PCP SWA"
+)
+@pytest.mark.parametrize("rows,page_size,padding", [(513, 64, 0), (2048, 128, 1152)])
+def test_v41_pcp_swa_records(dist_init, rows, page_size, padding):
+    from vllm.distributed import get_pcp_group
+    from vllm.models.deepseek_v41.nvidia.ops.pcp_swa import gather_swa_records
+
+    rng = torch.Generator(device="cuda").manual_seed(317)
+    pages = rows // page_size + 3
+    stride = page_size * 528 + padding
+    ref = torch.full((pages, stride), 63, device="cuda", dtype=torch.uint8)
+    actual = ref.clone()
+
+    def view(storage):
+        return storage.as_strided((pages, page_size, 528), (stride, 528, 1))
+
+    kv = torch.randn(rows, 514, device="cuda", dtype=torch.bfloat16, generator=rng)
+    cos = torch.rand(4096, 64, device="cuda", generator=rng)
+    positions = torch.randperm(4096, device="cuda", generator=rng)[:rows]
+    slots = torch.randperm(pages * page_size, device="cuda", generator=rng)[:rows]
+    slots[::7] = -1
+    torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+        kv[:, :512].contiguous(),
+        view(ref),
+        slots,
+        positions,
+        cos,
+        page_size,
+        None,
+        True,
+    )
+    gather_swa_records(
+        get_pcp_group(), kv[:, :512], positions, slots, cos, view(actual)
+    )
+    assert torch.equal(ref, actual)
+
+    # Each producer must still retain *all* local rows. The smaller case
+    # falls back when padding and per-record indices exceed a full gather.
+    actual.fill_(63)
+    starts = torch.tensor([0, rows - 17, rows], device="cuda", dtype=torch.int32)
+    gather_swa_records(
+        get_pcp_group(),
+        kv[:, :512],
+        positions,
+        slots,
+        cos,
+        view(actual),
+        query_start_loc=starts,
+        max_segments_per_rank=2,
+        window=128,
+    )
+    assert torch.equal(ref, actual)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.parametrize("page", [32, 64, 128])
+def test_v41_pcp_swa_publishes_only_segment_tails(page):
+    from vllm.models.deepseek_v41.nvidia.ops.pcp_swa import (
+        _pack_swa_tails,
+        _scatter_records,
+    )
+
+    # Two long segments, a short one, padding and one absent peer segment.
+    rows, keep = 1536, 256
+    starts = torch.tensor([0, 799, 821, 1504], device="cuda", dtype=torch.int32)
+    rng = torch.Generator(device="cuda").manual_seed(316)
+    producer = torch.randperm(2 * rows, device="cuda", generator=rng)
+    consumer = torch.randperm(2 * rows, device="cuda", generator=rng)
+    producer[rows + 749] = -1
+    consumer[rows + 815] = -1
+    stride = page * 132 + 128
+    source = torch.randint(
+        0,
+        100000,
+        (2 * rows // page, stride),
+        device="cuda",
+        dtype=torch.int32,
+        generator=rng,
+    )
+    target = torch.full_like(source, -1)
+    expected = target.clone()
+    packed = torch.empty((4 * keep, 136), device="cuda", dtype=torch.int32)
+    _pack_swa_tails[(packed.shape[0],)](
+        source, producer, starts, packed, rows, 3, keep, stride, page, num_warps=1
+    )
+    _scatter_records[(packed.shape[0],)](
+        packed, consumer, target, stride, page, 132, indexed=True, num_warps=1
+    )
+    # Invalid and absent records must not transmit stale data.
+    assert (packed[packed[:, 132] < 0, :132] == 0).all()
+    for end, size in [(799, keep), (821, 22), (1504, keep)]:
+        span = slice(rows + end - size, rows + end)
+        src, dst = producer[span], consumer[span]
+        good = (src >= 0) & (dst >= 0)
+        src, dst = src[good], dst[good]
+        columns = torch.arange(132, device="cuda")
+        i = dst[:, None] % page * 132 + columns
+        j = src[:, None] % page * 132 + columns
+        expected[dst[:, None] // page, i] = source[src[:, None] // page, j]
+    assert torch.equal(target, expected)
