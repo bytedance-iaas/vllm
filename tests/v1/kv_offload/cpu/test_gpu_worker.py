@@ -253,7 +253,7 @@ def _submittable_handler(monkeypatch: pytest.MonkeyPatch, gpu_to_cpu: bool = Tru
     return handler
 
 
-def _submit(handler, job_id: int) -> bool:
+def _submit(handler, job_id: int, *, concurrent=False, **options) -> bool:
     device_ptrs = DevicePointers(
         ptrs=np.zeros(1, dtype=np.uint64),
         sizes=np.zeros(1, dtype=np.uint64),
@@ -262,7 +262,44 @@ def _submit(handler, job_id: int) -> bool:
         block_indices=(0,),
     )
     cpu_spec = CPULoadStoreSpec(block_ids=[0])
-    return handler.transfer_async(job_id, device_ptrs, cpu_spec)
+    device_ptrs.has_concurrent_compute = concurrent
+    return handler.transfer_async(job_id, device_ptrs, cpu_spec, **options)
+
+
+@pytest.mark.parametrize("mode", ["busy", "idle", "small", "rejected", "no-peer"])
+def test_expedited_restore_borrows_only_idle_peer_scratch(monkeypatch, mode):
+    regular = _submittable_handler(monkeypatch, gpu_to_cpu=False)
+    required = _submittable_handler(monkeypatch, gpu_to_cpu=False)
+    previous = MagicMock()
+    previous.end_event.query.return_value = mode != "busy"
+    regular._transfers.append(previous)
+    stage = regular._stager = MagicMock()
+    stage.large_enough.return_value = mode != "small"
+    stage.try_load.return_value = mode == "idle"
+    if mode == "no-peer":
+        stage.peer = None
+    required_stream, next_stream = MagicMock(), MagicMock()
+    required._stream_pool = [required_stream]
+    required._event_pool = [MagicMock(), MagicMock()]
+    _submit(required, 7, borrow_from=regular)
+    borrowed = mode in ("idle", "rejected")
+    assert stage.try_load.called is borrowed
+    assert required._swap_blocks_batch.called is (mode != "idle")
+    if stage.peer is not None:
+        assert stage.peer.agree.called is (mode == "busy")
+    assert previous.end_event.query.called is (mode not in ("small", "no-peer"))
+    required_stream.wait_event.assert_not_called()
+    previous.end_event.synchronize.assert_not_called()
+
+    # Even a rejected borrow may have staged a local stripe. The next
+    # regular DMA waits on the required end event and its own preceding job.
+    regular._stream_pool = [next_stream]
+    regular._event_pool = [MagicMock(), MagicMock()]
+    _submit(regular, 8, concurrent=True, priority=required)
+    assert [c.args[0] for c in next_stream.wait_event.call_args_list] == [
+        required._transfer_events[7],
+        previous.end_event,
+    ]
 
 
 def test_submit_failure_is_not_reported_until_stream_drains(

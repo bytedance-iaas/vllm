@@ -16,7 +16,8 @@ Configuration via kv_connector_extra_config:
     eviction_policy from when it names an out-of-tree CachePolicy not
     registered via CachePolicyFactory
   - pcp_peer_staging: (optional) Split large replicated mixed-page loads among
-    same-switch peers in one PCP8 engine (default: false).
+    same-switch peers in one PCP8 engine (default: false). Required loads
+    borrow idle peer scratch or use direct DMA without waiting for prefetch.
   - secondary_tiers: (optional) List of secondary tier configurations
     Each secondary tier config is a dict with:
       - type: (required) Type of secondary tier (e.g., "example", "fs",
