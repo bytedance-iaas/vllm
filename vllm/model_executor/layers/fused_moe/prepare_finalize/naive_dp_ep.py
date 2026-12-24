@@ -4,9 +4,12 @@ from collections.abc import Generator
 from contextlib import contextmanager
 
 import torch
+import torch.distributed as dist
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm import envs
 from vllm.distributed import get_ep_group
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceContiguous,
@@ -97,6 +100,12 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # hidden_states and writes the gathered result back to the context so
         # experts can use the per-rank-local mapping.
         self._lora_context = None
+        self._allow_owner_replay = envs.VLLM_DSV41_PCP_REPLAY_OWNER_MOE
+
+    def _replay_owner(self) -> int | None:
+        if not self._allow_owner_replay or not is_forward_context_available():
+            return None
+        return get_forward_context().additional_kwargs.get("pcp_replay_owner")
 
     def set_lora_context(self, ctx) -> None:
         self._lora_context = ctx
@@ -123,6 +132,8 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         dtype: torch.dtype,
         device: torch.device,
     ) -> torch.Tensor | None:
+        if self._replay_owner() is not None:
+            return None
         return get_ep_group().allocate_combine_input(
             shape,
             dtype,
@@ -214,6 +225,37 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 extra_tensors = []
             extra_tensors.append(local_token_lora_mapping)
 
+        owner = self._replay_owner()
+        if owner is not None:
+            assert local_token_lora_mapping is None
+            group = get_ep_group()
+
+            def broadcast(t: torch.Tensor) -> torch.Tensor:
+                # Do not overwrite the residual or routing tensors on non-owners.
+                buf = (
+                    t.contiguous()
+                    if group.rank_in_group == owner
+                    else torch.empty_like(t, memory_format=torch.contiguous_format)
+                )
+                dist.broadcast(
+                    buf.view(torch.uint8),
+                    src=group.ranks[owner],
+                    group=group.device_group,
+                )
+                return buf
+
+            a1q = broadcast(a1q)
+            topk_weights = broadcast(topk_weights)
+            topk_ids = broadcast(topk_ids)
+            scale = (
+                a1q_scale_orig
+                if scales is None
+                else _unwrap_scale_and_prepare_for_moe(
+                    [broadcast(scales[0])], quant_config
+                )
+            )
+            return a1q, scale, None, topk_ids, topk_weights
+
         with self._comm_region():
             res = get_ep_group().dispatch(
                 a1q,
@@ -274,6 +316,15 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             topk_ids=topk_ids,
             apply_router_weight_on_input=apply_router_weight_on_input,
         )
+
+        owner = self._replay_owner()
+        if owner is not None:
+            group = get_ep_group()
+            output.copy_(out)
+            dist.reduce(output, dst=group.ranks[owner], group=group.device_group)
+            if group.rank_in_group != owner:
+                output.zero_()
+            return
 
         with self._comm_region():
             get_ep_group().combine_into_output(

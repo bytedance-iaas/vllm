@@ -334,6 +334,8 @@ if TYPE_CHECKING:
     VLLM_TK300_PEER_LM_HEAD: bool = False
     VLLM_TK300_FLASHINFER_CANDIDATE: bool = False
     VLLM_TK300_DP_VERIFY_TUNING: bool = False
+    VLLM_DSV41_PCP_ALIGN_REPLAY: bool = False
+    VLLM_DSV41_PCP_REPLAY_OWNER_MOE: bool = False
     VLLM_DSV41_MIXED_REPLAY_GRAPH: bool = False
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: int = 0
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
@@ -2285,6 +2287,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TK300_DP_VERIFY_TUNING": lambda: (
         os.getenv("VLLM_TK300_DP_VERIFY_TUNING") == "1"
+    ),
+    "VLLM_DSV41_PCP_ALIGN_REPLAY": lambda: (
+        os.getenv("VLLM_DSV41_PCP_ALIGN_REPLAY") == "1"
+    ),
+    "VLLM_DSV41_PCP_REPLAY_OWNER_MOE": lambda: (
+        os.getenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE") == "1"
     ),
     "VLLM_DSV41_MIXED_REPLAY_GRAPH": lambda: (
         os.getenv("VLLM_DSV41_MIXED_REPLAY_GRAPH") == "1"
