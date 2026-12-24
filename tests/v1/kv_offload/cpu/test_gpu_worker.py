@@ -69,7 +69,8 @@ def test_unpinned_cpu_to_gpu_uses_dma(monkeypatch: pytest.MonkeyPatch) -> None:
     ) is (ops.swap_blocks_batch)
 
 
-def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:
+@pytest.mark.parametrize("peer_state", ["disabled", "ready", "failed"])
+def test_worker_shutdown_releases_region_and_runs_both_handlers(peer_state) -> None:
     """Both directions drain before the worker releases its shared region."""
     worker = CPUOffloadingWorker.__new__(CPUOffloadingWorker)
     calls: list[str] = []
@@ -104,9 +105,24 @@ def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:
     worker._expedited_load_handler = expedited_load_handler
     worker._mmap_region = mmap_region
 
+    if peer_state != "disabled":
+        worker._peer = MagicMock(failed=peer_state == "failed")
+        worker._peer.close.side_effect = lambda: calls.append("ipc")
+    if peer_state == "failed":
+        with pytest.raises(RuntimeError, match="unretired"):
+            worker.shutdown()
+        assert calls == ["store", "load", "expedited_load"]
+        assert worker._mmap_region is mmap_region
+        return
     worker.shutdown()
 
-    assert calls == ["store", "load", "expedited_load", "region"]
+    assert calls == [
+        "store",
+        "load",
+        "expedited_load",
+        *(["ipc"] if peer_state == "ready" else []),
+        "region",
+    ]
     store_handler.shutdown.assert_called_once_with()
     load_handler.shutdown.assert_called_once_with()
     mmap_region.cleanup.assert_called_once_with()
@@ -341,11 +357,15 @@ def test_submit_failure_propagates_when_the_end_event_cannot_be_recorded(
         _submit(handler, 7)
 
 
-def test_get_finished_reports_failure_when_event_query_raises() -> None:
+@pytest.mark.parametrize("peer_job", [False, True])
+def test_get_finished_reports_failure_when_event_query_raises(peer_job) -> None:
     """A device error latched after submit surfaces at poll time, not as a raise."""
     handler = _bare_handler()
     failing = MagicMock()
     failing.end_event.query.side_effect = RuntimeError("device lost")
+    from vllm.v1.kv_offload.cpu.peer_staging import PeerPageExchange
+
+    failing.peer = PeerPageExchange(None, 0, (0, 1), None) if peer_job else None
     failing.job_id = 3
     ready = MagicMock()
     ready.job_id = 4
@@ -356,6 +376,11 @@ def test_get_finished_reports_failure_when_event_query_raises() -> None:
     handler._transfers.extend([failing, ready])
     handler._transfer_events = {3: failing.end_event, 4: ready.end_event}
 
+    if peer_job:
+        with pytest.raises(RuntimeError, match="restart required"):
+            handler.get_finished()
+        assert failing.peer.failed and handler._transfers[0] is failing
+        return
     results = handler.get_finished()
 
     assert [(r.job_id, r.success) for r in results] == [(3, False), (4, True)]

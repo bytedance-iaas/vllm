@@ -56,10 +56,13 @@ def test_mixed_scatter_selection(case, monkeypatch):
 
 def test_staging_splits_holes_registrations_and_tiles():
     ids = np.array([7, 3, 2, 4, 8, 1, 5, 12, 10, 11])
-    order, slots, stops = _plan_runs(ids, 4, np.array([3, 11]))
+    order, slots, stops = _plan_runs(ids, 4, np.array([3, 11]), 13)
     assert slots.tolist() == ids[order].tolist() == [1, 2, 3, 4, 5, 7, 8, 10, 11, 12]
     assert stops == [2, 4, 5, 7, 8, 10]
-    assert _plan_runs(np.arange(0, 100, 2), 100, np.array([])) is None
+    assert _plan_runs(np.arange(0, 100, 2), 100, np.array([]), 100) is None
+    for bad_slot in (-1, 13):
+        with pytest.raises(ValueError, match="outside the host region"):
+            _plan_runs(np.append(ids, bad_slot), 4, np.array([]), 13)
 
 
 def test_staging_requires_one_contiguous_payload_in_a_host_slot():
@@ -161,3 +164,100 @@ def test_long_mixed_load_preserves_independent_rows_and_padding(stage):
             assert torch.equal(raw.cpu(), expected)
     finally:
         handler.shutdown()
+
+
+def test_peer_staging_requires_disjoint_and_symmetric_switch_groups():
+    """An asymmetric map can leave a gap or overwrite another sender's rows."""
+    from vllm.v1.kv_offload.cpu.peer_staging import _partitioned
+
+    # Peer membership need not follow visible CUDA ordinals.
+    assert _partitioned([(0, 2), (1, 3), (0, 2), (1, 3)])
+    assert not _partitioned([(0,), (1,)])
+    assert not _partitioned([(0, 2), (1, 3), (2, 3), (1, 3)])
+    assert not _partitioned([(0, 1), (0, 1), (2,)])
+    assert not _partitioned([(0, 0), (1, 1)])
+    assert not _partitioned([(0, 1), (1, 0)])
+
+
+@pytest.mark.parametrize("pages", [1, 2, 3, 4, 5, 63, 1023, 1024])
+def test_peer_staging_writes_the_exact_tail_once(pages):
+    """A tail may leave several peers idle, even in a multi-tile job."""
+    from vllm.v1.kv_offload.cpu.peer_staging import stripe_rows
+
+    begin = 1024
+    for width in (2, 4, 8):
+        owners = [
+            list(range(*stripe_rows(begin, pages, i, width))) for i in range(width)
+        ]
+        assert [row for rows in owners for row in rows] == list(
+            range(begin, begin + pages)
+        )
+        assert max(map(len, owners)) - min(map(len, owners)) <= 1
+
+
+def test_peer_tile_event_phase_wrap_and_next_publication(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.v1.kv_offload.cpu import peer_staging as peer
+
+    ring = peer.ShmRingBuffer(2, peer._TileFence._LINE, 3)
+    fence = peer._TileFence(ring, 0, (1, 2))
+    buf = ring.shared_memory.buf
+    assert buf is not None
+    # A faster peer can post one, but never two, additional events
+    # before the last reader finishes the current phase.
+    ticks = iter(range(0, 9000, 11))
+    monkeypatch.setattr(peer, "time", SimpleNamespace(monotonic=ticks.__next__))
+    for i in range(1, 780):
+        next_phase = (i + 1) & 255
+        buf[64] = i & 255
+        buf[128] = next_phase
+        fence.publish()
+        assert buf[0] == (i & 255)
+    # The phase from a missing peer must not release any new work.
+    with pytest.raises(TimeoutError, match="publication stalled"):
+        fence.publish()
+
+
+def test_peer_vote_wrap_lag_and_negative_votes(monkeypatch):
+    from itertools import count
+    from types import SimpleNamespace
+
+    from vllm.v1.kv_offload.cpu import peer_staging as peer
+
+    # Rank 2 is in a different switch group. It participates in votes,
+    # never in this writer's CUDA publication sequence.
+    ring = peer.ShmRingBuffer(2, peer._TileFence._LINE, 3)
+    fence = peer._TileFence(ring, 0, (1,))
+    buf = ring.shared_memory.buf
+    assert buf is not None
+    ticks = count(0, 11)
+    monkeypatch.setattr(peer, "time", SimpleNamespace(monotonic=ticks.__next__))
+    signed = fence._VOTE
+    for i in range(1, 780):
+        job, n, digest = i, 512, i.to_bytes(8, "little")
+        slot = 8 + signed.size * (i % 2)
+        other_slot = 8 + signed.size * (1 - i % 2)
+        signed.pack_into(buf, 64 + slot, job, n, digest)
+        buf[65] = i & 255
+        mode = i % 6
+        signed.pack_into(
+            buf,
+            128 + slot,
+            job + (mode == 1),
+            -1 if mode == 2 else n,
+            bytes(8) if mode == 3 else digest,
+        )
+        # A faster writer has already entered the next vote.
+        signed.pack_into(buf, 128 + other_slot, job + 1, 37, bytes(8))
+        buf[129] = (i + 1) & 255
+        assert fence.agree(job, -1 if mode == 4 else n, digest) is (mode in (0, 5))
+        assert buf[1] == (i & 255)
+        if i % 3:
+            buf[64] = (fence.phase + 1) & 255
+            fence.publish()
+            assert buf[1] == (i & 255)
+
+    # A missing voter fails the entire exchange, even on a negative vote.
+    with pytest.raises(TimeoutError, match="publication stalled"):
+        fence.agree(780, -1, bytes(8))
