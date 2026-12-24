@@ -15,6 +15,7 @@ from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+    DeferredUnpermute,
     TopKWeightAndReduceContiguous,
     TopKWeightAndReduceDelegate,
     TopKWeightAndReduceNoOP,
@@ -177,6 +178,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 slots,
                 relay=relay,
                 dispatch=relay and envs.VLLM_DSV41_PCP_AGRS_MX_DISPATCH,
+                fuse=relay and envs.VLLM_DSV41_PCP_AGRS_FUSE_UNPERMUTE,
             )
         # All producer ranks participate before any of them selects peer I/O.
         agree_layout(get_pcp_group().cpu_group, layout)
@@ -369,6 +371,19 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             return a1q, scale, None, topk_ids, topk_weights
 
         layout = self._peer_layout
+        deferred = (
+            layout is not None
+            and layout.fuse
+            and 320 <= a1.size(0) <= layout.capacity
+            and not apply_router_weight_on_input
+            and scales is not None
+            and topk_weights.dtype == torch.float32
+        )
+        meta = (
+            mk.ExpertTokensMetadata(None, None, deferred_unpermute=DeferredUnpermute())
+            if deferred
+            else None
+        )
         if (
             layout is not None
             and layout.dispatch
@@ -384,7 +399,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             a1q, scale, topk_weights, topk_ids = peer.dispatch(
                 a1q, scales[0], topk_weights, topk_ids, comm
             )
-            return a1q, scale, None, topk_ids, topk_weights
+            return a1q, scale, meta, topk_ids, topk_weights
 
         with self._comm_region():
             res = get_ep_group().dispatch(
@@ -414,7 +429,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             else:
                 a1q_scale = a1q_scale_orig
 
-        return a1q, a1q_scale, None, topk_ids, topk_weights
+        return a1q, a1q_scale, meta, topk_ids, topk_weights
 
     def finalize(
         self,
@@ -425,6 +440,19 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         apply_router_weight_on_input: bool,
         weight_and_reduce_impl: mk.TopKWeightAndReduce,
     ) -> None:
+        if isinstance(weight_and_reduce_impl, DeferredUnpermute):
+            from .pcp_peer_combine import combine_routed
+
+            assert self._peer_layout is not None and self._peer_layout.fuse
+            values, indices, offsets = weight_and_reduce_impl.inputs()
+            combine_routed(
+                fused_expert_output,
+                topk_ids,
+                output,
+                self._peer_layout,
+                (values, topk_weights, indices, offsets),
+            )
+            return
         if isinstance(weight_and_reduce_impl, TopKWeightAndReduceDelegate):
             weight_and_reduce_impl = TopKWeightAndReduceContiguous()
 
