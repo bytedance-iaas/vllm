@@ -23,7 +23,9 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm import envs
 from vllm.config import get_current_vllm_config
+from vllm.config.quantization import user_activation_override
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
@@ -35,6 +37,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    kMxfp4Dynamic,
     kMxfp8Dynamic,
 )
 from vllm.platforms import current_platform
@@ -383,4 +386,19 @@ def mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
         or current_platform.is_device_capability(90)
         else Mxfp4MoEMethod
     )
-    return method_cls(moe, activation_key=kMxfp8Dynamic)
+    key = kMxfp8Dynamic
+    if (
+        envs.VLLM_DSV41_MOE_ACTIVATION == "mxfp4"
+        and current_platform.is_device_capability(120)
+    ):
+        cfg = get_current_vllm_config()
+        if cfg.is_dsv41_full_prefill_pcp_mooncake:
+            if moe.moe_backend != "humming" or envs.VLLM_HUMMING_INPUT_QUANT_CONFIG:
+                raise ValueError(
+                    "PCP MXFP4 requires Humming without an input schema override"
+                )
+            override, explicit = user_activation_override("moe", cfg)
+            if explicit and override != kMxfp4Dynamic:
+                raise ValueError("PCP MXFP4 conflicts with the explicit MoE activation")
+            key = kMxfp4Dynamic
+    return method_cls(moe, activation_key=key)
