@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -8,6 +10,7 @@ from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import make_offload_key
 from vllm.v1.kv_offload.config import OffloadingGroupConfig
 from vllm.v1.kv_offload.tiering.eic.pages import DirectPages
+from vllm.v1.kv_offload.tiering.eic.transport import EicClient, RegisteredLane
 
 
 def mixed_config():
@@ -68,3 +71,92 @@ def test_v5_slot_excludes_padding_and_adjacent_pages():
     for row in (-1, 2):
         with pytest.raises(ValueError, match="exceeds"):
             pages.slot(host, stride, row)
+
+
+class Buffers:
+    def __init__(self):
+        self.rows = []
+
+    def append(self, ptr, size, host):
+        self.rows.append((ptr, size, host))
+
+
+@pytest.fixture
+def sdk_client():
+    sdk = SimpleNamespace(
+        StringVector=list,
+        IOBuffers=Buffers,
+        MemoryInfo=SimpleNamespace,
+        MemoryType=SimpleNamespace(MEMORY_DEFAULT=0),
+        GetOption=SimpleNamespace,
+        SetOption=SimpleNamespace,
+        ExistOption=SimpleNamespace,
+        StatusCode=SimpleNamespace(
+            SUCCESS=0, PARTIAL_FAILED=1, KEY_NOT_EXIST=2, FAILED=3, TIMEOUT=4
+        ),
+    )
+    storage = MagicMock()
+    storage.register_memory.return_value = True
+    return EicClient(sdk, storage, "test", 60)
+
+
+def test_v5_registered_batch_retries_only_transient_rows(sdk_client):
+    client = sdk_client
+    pages = DirectPages.from_config(mixed_config(), "test", "1" * 64, "2" * 64)
+    keys = [make_offload_key(bytes([i]), 3) for i in range(3)]
+    stride = 114688
+    host = memoryview(bytearray([1]) * (3 * stride))
+    with RegisteredLane.open(client, pages, 3) as lane:
+        base = lane.storage.data_ptr()
+        assert base % 4096 == 0 and lane.pitch == stride
+        bufs, info = client.storage.register_memory.call_args.args
+        assert bufs.rows == [(base, 3 * stride, True)]
+        assert info.type == client.sdk.MemoryType.MEMORY_DEFAULT
+        client.storage.mset.return_value = (0, SimpleNamespace(status_codes=[0, 0, 0]))
+        assert (
+            lane.transfer(host, stride, keys, [2, 0, 1], load=False, deadline=None)
+            == [True] * 3
+        )
+        names, buffers, option = client.storage.mset.call_args.args
+        assert names == [pages.key(k) for k in keys]
+        assert buffers.rows == [(base + i * stride, 113920, True) for i in range(3)]
+        assert option.atomic_write and option.ns == "test" and option.ttl_second == 60
+        for i in range(3):
+            offset = i * lane.pitch
+            assert bytes(lane.view[offset : offset + 113920]) == bytes([1]) * 113920
+            lane.view[offset : offset + 113920] = bytes([7 + i]) * 113920
+        client.storage.mget.side_effect = [
+            (3, None, SimpleNamespace(status_codes=[0, 2, 4])),
+            (0, None, SimpleNamespace(status_codes=[0])),
+        ]
+        assert lane.transfer(
+            host, stride, keys, [2, 0, 1], load=True, deadline=None
+        ) == [True, False, True]
+        retry_names, option, retry_buffers = client.storage.mget.call_args.args
+        assert option.atomic_read and retry_names == names[2:]
+        assert retry_buffers.rows == buffers.rows[2:]
+        assert bytes(host[:stride]) == bytes([1]) * stride
+        for slot, value in ((2, 7), (1, 9)):
+            assert (
+                bytes(host[slot * stride : (slot + 1) * stride])
+                == bytes([value]) * 113920 + bytes([1]) * 768
+            )
+    client.storage.unregister_memory.assert_called_once_with(bufs)
+
+
+def test_v5_malformed_reply_cannot_publish_a_host_page(sdk_client):
+    pages = DirectPages.from_config(mixed_config(), "test", "1" * 64, "2" * 64)
+    data = memoryview(bytearray(114688))
+    key = make_offload_key(b"page", 3)
+    sdk_client.storage.mget.return_value = (0, None, SimpleNamespace(status_codes=[]))
+    with RegisteredLane.open(sdk_client, pages, 1) as lane:
+        lane.view[:] = bytes([7]) * len(lane.view)
+        with pytest.raises(RuntimeError, match="outcome count"):
+            lane.transfer(data, 114688, [key], [0], load=True, deadline=None)
+        assert bytes(data) == bytes(len(data))
+
+
+def test_v5_expired_probe_submits_no_io(sdk_client):
+    with pytest.raises(TimeoutError, match="deadline"):
+        sdk_client.request("exist", ["page"], 0.0, retry_transient=True)
+    sdk_client.storage.mexist.assert_not_called()
