@@ -45,6 +45,13 @@ def _quantize_and_setup_dispatch(
     if defer_input_quant:
         a1q = a1
         a1q_scale = None
+    elif getattr(quant_config, "pre_dispatch_mx", False):
+        from vllm.model_executor.layers.quantization.utils.humming.moe import (
+            HummingMoEQuantConfig,
+        )
+
+        assert isinstance(quant_config, HummingMoEQuantConfig)
+        a1q, a1q_scale = quant_config.quantize_mx_for_dispatch(a1)
     else:
         input_sf = (
             quant_config.a1_gscale

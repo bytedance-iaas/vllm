@@ -9,7 +9,9 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 import vllm.model_executor.layers.quantization.utils.humming.schema as humming_schema
+import vllm.utils.humming as _hm
 from vllm import envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
     maybe_make_prepare_finalize,
@@ -23,6 +25,7 @@ from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
     BatchedHummingGroupedExperts,
     HummingGroupedExperts,
     HummingIndexedExperts,
+    get_humming_moe_gemm_type,
 )
 from vllm.model_executor.layers.quantization.utils.humming.linear import (
     get_live_param,
@@ -38,6 +41,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
 )
 from vllm.model_executor.utils import replace_parameter
+from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_humming
 
 if TYPE_CHECKING:
@@ -57,6 +61,59 @@ class HummingMoEQuantConfig(FusedMoEQuantConfig):
     w2_input_scale: torch.Tensor | None = None
     w1_input_scale_2: torch.Tensor | None = None
     w2_input_scale_2: torch.Tensor | None = None
+    pre_dispatch_mx: bool = False
+
+    def quantize_mx_for_dispatch(
+        self, inputs: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        rows, width = inputs.shape
+        if inputs.dtype != torch.bfloat16 or width % 128:
+            raise ValueError(
+                "MXFP4 dispatch requires BF16 rows aligned to 128 elements"
+            )
+        if rows == 0:
+            return (
+                inputs.new_empty((0, width // 2), dtype=torch.uint8),
+                inputs.new_empty((0, width // 128), dtype=torch.int32),
+            )
+        values, scales, secondary = _hm.may_process_input(
+            self.w1_humming_config, inputs=inputs, layout="normal"
+        )
+        # Two values per byte and four group-32 E8M0 scales per int32 word.
+        if (
+            values.dtype != torch.uint8
+            or values.shape != (rows, width // 2)
+            or scales is None
+            or scales.dtype != torch.int32
+            or scales.shape != (rows, width // 128)
+            or secondary is not None
+        ):
+            raise ValueError("Unexpected Humming MXFP4 dispatch pack")
+        return values.contiguous(), scales.contiguous()
+
+
+def _use_pcp_mx_dispatch(moe: FusedMoEConfig, config: HummingMoEQuantConfig) -> bool:
+    if not envs.VLLM_HUMMING_MXFP8_EP_PREQUANTIZE:
+        return False
+    runtime = get_current_vllm_config_or_none()
+    if runtime is None or not runtime.is_dsv41_full_prefill_pcp_mooncake:
+        return False
+    w1 = config.w1_humming_config
+    return (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+        and moe.moe_parallel_config.use_ag_rs_all2all_kernels
+        and moe.in_dtype == torch.bfloat16
+        and moe.hidden_dim % 128 == 0
+        and w1.a_dtype == _hm.dtypes.float4e2m1
+        and w1.as_dtype == _hm.dtypes.float8e8m0
+        and w1.input_scale_group_size == 32
+        and w1.input_quant_mode == _hm.InputQuantizationMode.DynamicGroup
+        and config.w1_hadamard_block_size <= 1
+        and config.w1_input_scale is None
+        and config.w1_input_scale_2 is None
+        and get_humming_moe_gemm_type(moe) == "grouped_contiguous"
+    )
 
 
 def make_humming_moe_quant_config(
@@ -197,6 +254,7 @@ def get_humming_moe_quant_config(
             key = f"{prefix}_{name}"
             value = get_live_param(layer, f"{sublayer}_{name}")
             setattr(config, key, value)
+    config.pre_dispatch_mx = _use_pcp_mx_dispatch(layer.moe_config, config)
     return config
 
 

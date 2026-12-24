@@ -29,6 +29,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kNvfp4Dynamic,
 )
+from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_humming
 
 # make_humming_moe_quant_config stores per-sublayer humming LayerConfigs but the
@@ -85,6 +86,129 @@ def test_humming_bf16_input_schema_is_unquantized():
         input_schema_to_quant_key(HummingInputSchema(), param_dtype=torch.bfloat16)
         is None
     )
+
+
+@pytest.fixture
+def mx_config():
+    pytest.importorskip("humming")
+    from vllm.model_executor.layers.quantization.utils.humming import (
+        make_humming_moe_quant_config,
+    )
+    from vllm.utils.humming import LayerConfig, dtypes
+
+    layer = LayerConfig(
+        sm_version=120,
+        shape_k=5120,
+        shape_n=4608,
+        a_dtype=dtypes.float4e2m1,
+        b_dtype=dtypes.float4e2m1,
+        c_dtype=dtypes.bfloat16,
+        as_dtype=dtypes.float8e8m0,
+        bs_dtype=dtypes.float8e8m0,
+        input_quant_mode="dynamic_group",
+        input_scale_group_size=32,
+        weight_scale_type="group",
+        weight_scale_group_size=32,
+    )
+    return make_humming_moe_quant_config(
+        quant_dtype="float4e2m1",
+        weight_dtype="float4e2m1",
+        humming_configs={"w13": layer, "w2": layer},
+    )
+
+
+@pytest.mark.parametrize(
+    "profile", ["producer", "decode", "disabled", "indexed", "bf16"]
+)
+def test_mx_dispatch_is_only_enabled_for_grouped_pcp(profile, mx_config, monkeypatch):
+    from types import SimpleNamespace
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.quantization.utils.humming import moe
+    from vllm.utils.humming import dtypes
+
+    conf = make_dummy_moe_config(hidden_dim=5120)
+    parallel = conf.moe_parallel_config
+    parallel.pcp_size = parallel.ep_size = 8
+    parallel.use_ep = True
+    parallel.all2all_backend = "allgather_reducescatter"
+    monkeypatch.setenv(
+        "VLLM_HUMMING_MXFP8_EP_PREQUANTIZE", str(int(profile != "disabled"))
+    )
+    monkeypatch.setenv(
+        "VLLM_HUMMING_MOE_GEMM_TYPE", "indexed" if profile == "indexed" else "grouped"
+    )
+    monkeypatch.setattr(
+        moe,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(is_dsv41_full_prefill_pcp_mooncake=profile != "decode"),
+    )
+    monkeypatch.setattr(
+        moe,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True, is_device_capability=lambda sm: sm == 120
+        ),
+    )
+    if profile == "bf16":
+        from dataclasses import replace
+
+        mx_config.w1_humming_config = replace(
+            mx_config.w1_humming_config,
+            a_dtype=dtypes.bfloat16,
+            as_dtype=None,
+            input_quant_mode="none",
+            input_scale_group_size=0,
+        )
+    assert moe._use_pcp_mx_dispatch(conf, mx_config) == (profile == "producer")
+
+
+@pytest.mark.parametrize("rows", [0, 1, 33])
+def test_mx_gather_keeps_native_scale_words(rows, mx_config, monkeypatch):
+    import vllm.utils.humming as hm
+    from vllm.model_executor.layers.fused_moe.prepare_finalize import naive_dp_ep as pf
+
+    inputs = torch.empty(rows, 5120, dtype=torch.bfloat16)
+    values = torch.arange(rows, dtype=torch.uint8)[:, None].expand(rows, 2560)
+    scales = torch.arange(rows * 40, dtype=torch.int32).view(rows, 40)
+
+    def pack(config, *, inputs, layout):
+        assert rows and layout == "normal" and config is mx_config.w1_humming_config
+        return values, scales, None
+
+    monkeypatch.setattr(hm, "may_process_input", pack)
+    mx_config.pre_dispatch_mx = True
+    packed, gathered, _ = pf._quantize_and_setup_dispatch(inputs, mx_config)
+    assert torch.equal(packed, values) and packed.is_contiguous()
+    assert torch.equal(
+        pf._unwrap_scale_and_prepare_for_moe(gathered, mx_config), scales
+    )
+    deferred, extras, scale = pf._quantize_and_setup_dispatch(inputs, mx_config, True)
+    assert deferred is inputs and extras is None and scale is None
+    if rows:
+        monkeypatch.setattr(
+            hm,
+            "may_process_input",
+            lambda *a, **kw: (values, scales.view(torch.uint8), None),
+        )
+        with pytest.raises(ValueError, match="dispatch pack"):
+            pf._quantize_and_setup_dispatch(inputs, mx_config)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(120), reason="needs SM120"
+)
+def test_mx_dispatch_permutation_matches_quantizing_expert_rows(mx_config):
+    from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import moe_permute
+
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    x = torch.randn(33, 5120, device="cuda", dtype=torch.bfloat16, generator=gen)
+    ids = torch.arange(66, device="cuda", dtype=torch.int32).view(33, 2) % 3
+    values, scales = mx_config.quantize_mx_for_dispatch(x)
+    permuted, words, _, _, indices = moe_permute(values, scales, ids, 3)
+    expected, expected_words = mx_config.quantize_mx_for_dispatch(x[indices // 2])
+    assert torch.equal(permuted, expected)
+    assert torch.equal(words, expected_words)
 
 
 def test_block_fp8_activation_quant_config_is_block_quantized():

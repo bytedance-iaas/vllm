@@ -996,6 +996,16 @@ class HummingIndexedExperts(HummingExpertsBase):
 
 
 class HummingGroupedExperts(HummingExpertsBase):
+    def _prequantizes_dispatch_activation(self) -> bool:
+        return (
+            self.quant_config.pre_dispatch_mx
+            or super()._prequantizes_dispatch_activation()
+        )
+
+    def output_hidden_dim(self, hidden_dim: int) -> int:
+        # Empty dispatches also return BF16 rows, not packed MXFP4 byte rows.
+        return self._hidden_dim if self.quant_config.pre_dispatch_mx else hidden_dim
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
