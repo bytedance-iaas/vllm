@@ -468,3 +468,59 @@ def test_parent_caps_eic_cascades_before_pinning_and_reserving(
     finally:
         resume.set()
         manager.shutdown()
+
+
+@pytest.mark.parametrize("completion", ["full", "gap", "cancel", "batch_error"])
+def test_parallel_read_window_drains_siblings_and_never_publishes_across_gap(
+    factory_tier, completion
+):
+    first, tail, release = threading.Event(), threading.Event(), threading.Event()
+    keys = [make_offload_key(bytes([i]), 3) for i in range(3)]
+    ctx = ReqContext("parallel")
+
+    def get(names, option, buffers):
+        i = int(names[0].rsplit(":", 1)[1], 16)
+        if i == 0:
+            first.set()
+            assert release.wait(5)
+            if completion == "gap":
+                return 2, None, SimpleNamespace(status_codes=[2])
+        elif i == 1 and completion == "batch_error":
+            tail.set()
+            raise RuntimeError("read failed")
+        elif i == 2:
+            tail.set()
+        ptr, size, _ = buffers.rows[0]
+        ctypes.memset(ptr, i + 7, size)
+        return 0, None, SimpleNamespace(status_codes=[0])
+
+    with factory_tier(batch_chunks=1, read_lanes=2) as (tier, storage, host):
+        storage.mget.side_effect = get
+        event = None
+        try:
+            tier.submit_load(TransferJob(1, keys, np.arange(3), True, ctx))
+            assert first.wait(5) and tail.wait(5)
+            assert not list(tier.get_finished_jobs())
+            if completion == "cancel":
+                tier.on_request_finished(ctx)
+                (retired,) = tier.get_finished_jobs()
+                event = retired.deferred_release
+                assert event is not None and not event.is_set()
+                assert retired.successful_keys == ()
+        finally:
+            release.set()
+        tier.drain_jobs()
+        if event is not None:
+            assert event.is_set() and not list(tier.get_finished_jobs())
+        else:
+            (result,) = tier.get_finished_jobs()
+            assert result.success == (completion == "full")
+            expected = (
+                keys
+                if completion == "full"
+                else keys[: int(completion == "batch_error")]
+            )
+            assert result.successful_keys == tuple(expected)
+            assert result.transfer_bytes == 113920 * len(expected)
+        assert host[0] == (99 if completion == "gap" else 7)
+        assert not tier.has_pending_work()
