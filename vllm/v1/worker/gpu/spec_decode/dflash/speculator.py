@@ -67,6 +67,10 @@ class DFlashSpeculator(DraftModelSpeculator):
             prefill_context_parallel_size=1,
             decode_context_parallel_size=speculative_config.draft_decode_context_parallel_size,
         )
+        if vllm_config.engram_config and vllm_config.engram_config.pcp_shared_memory:
+            vllm_config.engram_config = replace(
+                vllm_config.engram_config, pcp_shared_memory=False
+            )
         super().__init__(vllm_config, device)
 
         # See SpeculativeConfig.prefill_context_kv_only.

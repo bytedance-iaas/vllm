@@ -2374,6 +2374,42 @@ def test_engram_rejects_elastic_cross_dp(option):
         EngramConfig(**{option: True}).verify_parallel_config(parallel)
 
 
+@pytest.mark.parametrize("pcp,dp,pp", [(8, 1, 1), (1, 1, 1), (2, 2, 1), (2, 1, 2)])
+def test_engram_pcp_shared_topology(pcp, dp, pp):
+    parallel = ParallelConfig(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=pcp,
+        data_parallel_size=dp,
+        pipeline_parallel_size=pp,
+        distributed_executor_backend="mp",
+    )
+    config = EngramConfig(pcp_shared_memory=True)
+    config.resolve_dp_shared_memory(parallel)
+    assert config.dp_shared_memory is False
+    if (pcp, dp, pp) == (8, 1, 1):
+        config.verify_parallel_config(parallel)
+        assert config.get_parallel_size(parallel) == 2
+    else:
+        with pytest.raises(ValueError, match="PCP>1 and DP=PP=1"):
+            config.verify_parallel_config(parallel)
+
+
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {"cpu_offload": False},
+        {"dp_shared_memory": True},
+        {"use_thp": True},
+        {"embedding_across_dp": True},
+        {"disk_offload": True},
+        {"peer_group_size": 8, "peer_group_store": "peer-store"},
+    ],
+)
+def test_engram_pcp_shared_storage_conflicts(opts):
+    with pytest.raises(ValueError, match="pcp_shared_memory requires cpu_offload"):
+        EngramConfig(pcp_shared_memory=True, **opts)
+
+
 def test_engram_dp_shared_memory_requires_cpu_offload():
     with pytest.raises(ValueError, match="requires cpu_offload"):
         EngramConfig(cpu_offload=False, dp_shared_memory=True)
