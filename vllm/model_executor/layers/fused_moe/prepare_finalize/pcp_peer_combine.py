@@ -108,6 +108,18 @@ class PeerLayout:
     early: bool = False
     split_gate: bool = False
 
+    @property
+    def dispatch_min_rows(self) -> int:
+        return 128 if self.early else 512
+
+    @property
+    def unpermute_min_rows(self) -> int:
+        return 128 if self.early else 320
+
+    @property
+    def combine_min_rows(self) -> int:
+        return 128 if self.early else 256
+
 
 def agree_layout(group, layout: PeerLayout | None) -> None:
     """Fail on every rank before choosing different collectives or bank strides."""

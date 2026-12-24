@@ -391,7 +391,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         deferred = (
             layout is not None
             and layout.fuse
-            and 320 <= a1.size(0) <= layout.capacity
+            and layout.unpermute_min_rows <= a1.size(0) <= layout.capacity
             and not apply_router_weight_on_input
             and scales is not None
             and topk_weights.dtype == torch.float32
@@ -404,7 +404,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         if (
             layout is not None
             and layout.dispatch
-            and 512 <= a1.size(0) <= layout.capacity
+            and layout.dispatch_min_rows <= a1.size(0) <= layout.capacity
         ):
             from .pcp_peer_combine import get_peer
             from .pcp_peer_dispatch import DispatchRelayCombine
@@ -513,7 +513,9 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
 
         if (
             self._peer_layout is not None
-            and 256 <= output.shape[0] <= self._peer_layout.capacity
+            and self._peer_layout.combine_min_rows
+            <= output.shape[0]
+            <= self._peer_layout.capacity
             and isinstance(weight_and_reduce_impl, TopKWeightAndReduceNoOP)
         ):
             from .pcp_peer_combine import combine_routed

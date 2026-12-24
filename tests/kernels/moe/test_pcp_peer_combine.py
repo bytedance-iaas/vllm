@@ -39,8 +39,29 @@ def _check_layout(rank, init_method):
         ):
             with pytest.raises(RuntimeError, match="across ranks"):
                 agree_layout(dist.group.WORLD, other if rank else same)
+        fast = PeerLayout(1024, 50, relay=True, dispatch=True, fuse=True, priority=True)
+        for flag in ("early", "split_gate", "priority"):
+            from dataclasses import replace
+
+            other = replace(fast, **{flag: not getattr(fast, flag)})
+            with pytest.raises(RuntimeError, match="across ranks"):
+                agree_layout(dist.group.WORLD, other if rank else fast)
     finally:
         dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "early,minimum", [(True, (128, 128, 128)), (False, (512, 320, 256))]
+)
+def test_grouped_relay_crossovers(early, minimum):
+    layout = PeerLayout(
+        1024, 50, relay=True, dispatch=True, fuse=True, priority=True, early=early
+    )
+    assert (
+        layout.dispatch_min_rows,
+        layout.unpermute_min_rows,
+        layout.combine_min_rows,
+    ) == minimum
 
 
 def test_peers_agree_before_selecting_transport(tmp_path):
