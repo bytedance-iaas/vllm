@@ -1,16 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ctypes
+import sys
+import threading
+import time
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
 from tests.v1.kv_offload.conftest import make_offloading_config
-from vllm.v1.kv_offload.base import make_offload_key
+from vllm.v1.kv_offload.base import (
+    LookupResult,
+    ReqContext,
+    ScheduleEndContext,
+    make_offload_key,
+)
 from vllm.v1.kv_offload.config import OffloadingGroupConfig
+from vllm.v1.kv_offload.tiering.base import TransferJob
 from vllm.v1.kv_offload.tiering.eic.pages import DirectPages
 from vllm.v1.kv_offload.tiering.eic.transport import EicClient, RegisteredLane
+from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 
 def mixed_config():
@@ -160,3 +174,152 @@ def test_v5_expired_probe_submits_no_io(sdk_client):
     with pytest.raises(TimeoutError, match="deadline"):
         sdk_client.request("exist", ["page"], 0.0, retry_transient=True)
     sdk_client.storage.mexist.assert_not_called()
+
+
+@pytest.fixture
+def factory_tier(sdk_client, monkeypatch):
+    sdk = sdk_client.sdk
+    storage = sdk_client.storage
+    sdk.__version__ = "1.7.3"
+    sdk.InitOption = SimpleNamespace
+    sdk.TransportType = SimpleNamespace(TRANSPORT_RDMA=0)
+    sdk.LogLevel = int
+    sdk.Client = lambda: storage
+    monkeypatch.setitem(sys.modules, "eic", sdk)
+    storage.init.return_value = storage.deinit.return_value = 0
+    stride = 114688
+    host = bytearray([99]) * (3 * stride)
+    primary = memoryview(host).cast("B", shape=(3, stride))
+    spec = TieringOffloadingSpec(mixed_config())
+    config = dict(
+        type="eic",
+        endpoint="test",
+        instance="test",
+        namespace="test",
+        domain="test",
+        model_digest="1" * 64,
+        layout_digest="2" * 64,
+        flags_file="",
+        log_dir="",
+        ttl_seconds=60,
+        protocol_version="v5",
+        atomic_page_publish=True,
+        canonical_replicated_pages=True,
+        batch_chunks=2,
+    )
+
+    @contextmanager
+    def open_tier(**changes):
+        tier = SecondaryTierFactory.create_secondary_tier(
+            config | changes, primary, spec
+        )
+        try:
+            yield tier, storage, host
+        finally:
+            tier.shutdown()
+
+    yield open_tier
+    primary.release()
+
+
+def test_factory_store_lookup_and_partial_load(factory_tier):
+    context = ReqContext("test")
+    keys = [make_offload_key(bytes([i]), 3) for i in range(3)]
+    step = ScheduleEndContext([], [])
+    stride = 114688
+    objects = {}
+
+    def store(names, buffers, option):
+        for name, (ptr, size, _) in zip(names, buffers.rows, strict=True):
+            objects[name] = ctypes.string_at(ptr, size)
+        return 0, SimpleNamespace(status_codes=[0] * len(names))
+
+    def get(names, option, buffers):
+        codes = []
+        for name, (ptr, size, _) in zip(names, buffers.rows, strict=True):
+            payload = objects.get(name)
+            codes.append(2 if payload is None else 0)
+            if payload is not None:
+                ctypes.memmove(ptr, payload, size)
+        return 1, None, SimpleNamespace(status_codes=codes)
+
+    with factory_tier() as (tier, storage, host):
+        storage.mset.side_effect, storage.mget.side_effect = store, get
+        for i in range(3):
+            host[i * stride : i * stride + 113920] = bytes([i + 1]) * 113920
+            context.set_offload_key_position(keys[i], 128 * (i + 1))
+        tier.submit_store(TransferJob(1, keys, np.arange(3), False, context))
+        tier.drain_jobs()
+        (stored,) = tier.get_finished_jobs()
+        assert stored.success and stored.transfer_bytes == 3 * 113920
+        storage.mexist.side_effect = lambda names, opt: (
+            0,
+            SimpleNamespace(status_codes=[0 if n in objects else 2 for n in names]),
+        )
+        assert all(tier.lookup(k, context) is LookupResult.RETRY for k in keys)
+        limit = time.monotonic() + 5
+        while tier.lookup(keys[-1], context) is LookupResult.RETRY:
+            assert time.monotonic() < limit
+            tier.on_schedule_end(step)
+        assert all(tier.lookup(k, context) is LookupResult.HIT for k in keys)
+        del objects[next(k for k in objects if k.endswith(":01"))]
+        host[:] = bytes([7]) * len(host)
+        tier.submit_load(TransferJob(2, keys[::-1], np.arange(3), True, context))
+        tier.drain_jobs()
+        (loaded,) = tier.get_finished_jobs()
+        assert not loaded.success and loaded.successful_keys == (keys[0],)
+        assert loaded.transfer_bytes == 113920
+        assert (
+            host == bytes([7]) * (2 * stride) + bytes([1]) * 113920 + bytes([7]) * 768
+        )
+        assert tier.lookup(keys[1], context) is LookupResult.MISS
+        assert tier.lookup(keys[2], context) is LookupResult.MISS
+        tier.on_request_finished(context)
+        assert not tier.has_pending_work()
+    assert storage.unregister_memory.call_count == 2
+    assert storage.deinit.call_count == 3
+
+
+def test_cancelled_reader_keeps_slot_and_lane_until_io_exits(factory_tier):
+    entered, finish = threading.Event(), threading.Event()
+    first, second = ReqContext("first"), ReqContext("second")
+    key = make_offload_key(b"x", 3)
+
+    def get(names, option, buffers):
+        entered.set()
+        assert finish.wait(5)
+        ptr, size, _ = buffers.rows[0]
+        ctypes.memset(ptr, 42, size)
+        return 0, None, SimpleNamespace(status_codes=[0])
+
+    with factory_tier(max_pending_reads=2) as (tier, storage, host):
+        storage.mget.side_effect = get
+        try:
+            tier.submit_load(TransferJob(1, [key], np.array([0]), True, first))
+            assert entered.wait(5)
+            tier.submit_load(TransferJob(2, [key], np.array([1]), True, second))
+            tier.on_request_finished(first)
+            tier.on_request_finished(second)
+            active, queued = sorted(tier.get_finished_jobs(), key=lambda r: r.job_id)
+            assert not active.success and not queued.success
+            assert (
+                active.deferred_release is not None
+                and not active.deferred_release.is_set()
+            )
+            assert queued.deferred_release is None and host[114688] == 99
+            assert tier.has_pending_work() and storage.unregister_memory.call_count == 0
+        finally:
+            finish.set()
+        tier.drain_jobs()
+        assert active.deferred_release.is_set() and host[0] == 42
+        assert host[114688] == 99 and not list(tier.get_finished_jobs())
+        assert storage.mget.call_count == 1 and not tier.has_pending_work()
+    assert storage.unregister_memory.call_count == 2
+
+
+def test_factory_partial_registration_unwinds_sdk_clients(factory_tier, sdk_client):
+    storage = sdk_client.storage
+    storage.register_memory.side_effect = [True, False]
+    with pytest.raises(RuntimeError, match="registration failed"), factory_tier():
+        pytest.fail("tier admitted after registration failed")
+    assert storage.unregister_memory.call_count == 1 and storage.deinit.call_count == 2

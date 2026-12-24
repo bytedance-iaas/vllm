@@ -1,0 +1,404 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Scheduler-side secondary tier for complete PCP EIC v5 pages."""
+
+import threading
+import time
+from collections.abc import Iterable
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from queue import SimpleQueue
+from typing import ClassVar
+
+from vllm.logger import init_logger
+from vllm.v1.kv_offload.async_lookup import AsyncLookupManager
+from vllm.v1.kv_offload.base import (
+    Locality,
+    LookupResult,
+    Medium,
+    OffloadingSpec,
+    OffloadKey,
+    ReqContext,
+    ScheduleEndContext,
+)
+from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
+from vllm.v1.kv_offload.tiering.base import (
+    JobResult,
+    SecondaryTierManager,
+    SecondaryTierRequestContext,
+    TransferJob,
+)
+from vllm.v1.kv_offload.tiering.eic.pages import DirectPages
+from vllm.v1.kv_offload.tiering.eic.transport import EicClient, RegisteredLane
+
+logger = init_logger(__name__)
+
+
+def _deadline(timeout_ms: int) -> float | None:
+    return time.monotonic() + timeout_ms / 1000 if timeout_ms else None
+
+
+class _Lookup(AsyncLookupManager):
+    def __init__(self, tier: "EicTierManager", client: EicClient, limit: int):
+        self.tier = tier
+        self.client = client
+        self.limit = limit
+        self.quota_deadlines: dict[str, float] = {}
+        super().__init__(tier.tier_type)
+
+    def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
+        if key not in self._lookup_state and len(self._lookup_state) >= self.limit:
+            self.drain_results()
+            if len(self._lookup_state) >= self.limit:
+                until = self.quota_deadlines.setdefault(
+                    req_context.req_id,
+                    time.monotonic() + (self.tier.read_ms or 60_000) / 1000,
+                )
+                return False if time.monotonic() >= until else None
+        return super().lookup(key, req_context)
+
+    def cleanup(self, req_id: str) -> None:
+        self.quota_deadlines.pop(req_id, None)
+        super().cleanup(req_id)
+
+    def batch_lookup(
+        self, keys: list[OffloadKey], req_context: ReqContext
+    ) -> Iterable[bool]:
+        deadline = _deadline(self.tier.read_ms)
+        width = self.tier.lookup_batch
+        for start in range(0, len(keys), width):
+            yield from self.client.request(
+                "exist",
+                [self.tier.pages.key(k) for k in keys[start : start + width]],
+                deadline,
+                retry_transient=True,
+            )
+
+
+@dataclass
+class _Transfer:
+    job: TransferJob
+    deadline: float | None
+    accepted: list[OffloadKey] = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    abandoned: bool = False
+
+
+class EicTierManager(SecondaryTierManager):
+    medium: ClassVar[Medium] = Medium.STORAGE
+    tolerates_off_thread_polling: ClassVar[bool] = True
+
+    def __init__(
+        self,
+        offloading_spec: OffloadingSpec,
+        primary_kv_view: memoryview,
+        tier_type: str,
+        *,
+        endpoint: str,
+        instance: str,
+        namespace: str,
+        domain: str,
+        model_digest: str,
+        layout_digest: str,
+        flags_file: str,
+        log_dir: str,
+        ttl_seconds: int,
+        protocol_version: str,
+        atomic_page_publish: bool,
+        canonical_replicated_pages: bool,
+        checksum_mode: str = "none",
+        batch_chunks: int = 8,
+        max_queued_jobs: int = 64,
+        read_lanes: int = 1,
+        max_pending_reads: int | None = None,
+        max_lookup_keys: int = 32768,
+        lookup_batch_keys: int = 1024,
+        read_timeout_ms: int = 0,
+        write_timeout_ms: int = 0,
+        read_min_prompt_tokens: int = 0,
+        store_min_prompt_tokens: int = 0,
+        max_store_pages_per_job: int = 0,
+        backpressure_detector: BackpressureDetector | None = None,
+        access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+    ) -> None:
+        super().__init__(
+            offloading_spec,
+            primary_kv_view,
+            tier_type,
+            backpressure_detector,
+            access_mode,
+        )
+        self.locality = Locality.REMOTE
+        config = offloading_spec.config
+        if not (
+            protocol_version == "v5"
+            and atomic_page_publish
+            and canonical_replicated_pages
+            and config.parallel.pcp_size == config.parallel.world_size == 8
+            and config.parallel.data_parallel_size == 1
+        ):
+            raise ValueError("EIC requires atomic replicated PCP8 v5 pages")
+        self.pages = DirectPages.from_config(
+            config, domain, model_digest, layout_digest, checksum_mode
+        )
+        if not (
+            primary_kv_view.c_contiguous
+            and not primary_kv_view.readonly
+            and self.block_size_bytes >= self.pages.payload_bytes
+            and primary_kv_view.nbytes % self.block_size_bytes == 0
+        ):
+            raise ValueError("EIC needs contiguous writable primary slots")
+        self.read_limit = read_lanes if max_pending_reads is None else max_pending_reads
+        if not (
+            0 < ttl_seconds <= 259200
+            and 1 <= batch_chunks <= 256
+            and 0 <= max_store_pages_per_job <= 256
+            and 1 <= read_lanes <= 8
+            and read_lanes <= self.read_limit <= max_queued_jobs
+            and max_lookup_keys > 0
+            and 1 <= lookup_batch_keys <= 4096
+            and min(store_min_prompt_tokens, read_min_prompt_tokens) >= 0
+            and all(0 <= ms <= 60_000 for ms in (read_timeout_ms, write_timeout_ms))
+        ):
+            raise ValueError("Invalid EIC v5 transfer limits")
+        self.batch = batch_chunks
+        self.store_batch = min(batch_chunks, max_store_pages_per_job or batch_chunks)
+        self.write_limit = max_queued_jobs
+        self.lookup_batch = lookup_batch_keys
+        self.read_ms, self.write_ms = read_timeout_ms, write_timeout_ms
+        self.read_min, self.store_min = read_min_prompt_tokens, store_min_prompt_tokens
+        self._pending: dict[int, tuple[_Transfer, Future[JobResult]]] = {}
+        self._retired: dict[Future[JobResult], threading.Event] = {}
+        self._results: list[JobResult] = []
+        self._missing: dict[str, set[OffloadKey]] = {}
+        self._read_lanes: SimpleQueue[RegisteredLane] = SimpleQueue()
+        with ExitStack() as stack:
+            self.data = stack.enter_context(primary_kv_view.cast("B"))
+
+            def client() -> EicClient:
+                return stack.enter_context(
+                    EicClient.open(
+                        endpoint=endpoint,
+                        instance=instance,
+                        namespace=namespace,
+                        flags_file=flags_file,
+                        log_dir=log_dir,
+                        ttl_seconds=ttl_seconds,
+                    )
+                )
+
+            def lane() -> RegisteredLane:
+                return stack.enter_context(
+                    RegisteredLane.open(client(), self.pages, self.batch)
+                )
+
+            self._writer = lane() if self.access_mode.can_write else None
+            if self.access_mode.can_read:
+                for _ in range(read_lanes):
+                    self._read_lanes.put(lane())
+            self._writes = stack.enter_context(ThreadPoolExecutor(1, "eic_write"))
+            self._reads = stack.enter_context(
+                ThreadPoolExecutor(read_lanes, "eic_read")
+            )
+            self._lookup = (
+                _Lookup(self, client(), max_lookup_keys)
+                if self.access_mode.can_read
+                else None
+            )
+            if self._lookup is not None:
+                stack.callback(self._lookup.shutdown)
+            self._resources = stack.pop_all()
+
+    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
+        return SecondaryTierRequestContext(
+            receives_stores=self.access_mode.can_write
+            and (
+                not self.store_min
+                or (req_context.num_prompt_tokens or 0) >= self.store_min
+            )
+        )
+
+    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+        if (
+            self._lookup is None
+            or key in self._missing.get(req_context.req_id, ())
+            or (
+                req_context.num_prompt_tokens is not None
+                and req_context.num_prompt_tokens < self.read_min
+            )
+        ):
+            return LookupResult.MISS
+        hit = self._lookup.lookup(key, req_context)
+        if hit is None:
+            return LookupResult.RETRY
+        return LookupResult.HIT if hit else LookupResult.MISS
+
+    def on_schedule_end(self, context: ScheduleEndContext) -> None:
+        if self._lookup is not None:
+            self._lookup.flush()
+
+    def on_request_finished(self, req_context: ReqContext) -> None:
+        if self._lookup is not None:
+            self._lookup.cleanup(req_context.req_id)
+        self._missing.pop(req_context.req_id, None)
+        for transfer, _ in self._pending.values():
+            if (
+                transfer.job.is_promotion
+                and transfer.job.req_context.req_id == req_context.req_id
+            ):
+                transfer.abandoned = True
+
+    def _run(self, transfer: _Transfer) -> JobResult:
+        job = transfer.job
+        load = job.is_promotion
+        started = time.monotonic()
+        lane = self._read_lanes.get() if load else self._writer
+        assert lane is not None
+        width = self.batch if load else self.store_batch
+        try:
+            pairs = list(zip(job.keys, map(int, job.chunk_ids), strict=True))
+            if load:
+                if len(set(job.keys)) != len(pairs) or len(set(job.chunk_ids)) != len(
+                    pairs
+                ):
+                    raise ValueError("EIC reads require disjoint keys and slots")
+                positions = [
+                    job.req_context.get_offload_key_position(k) for k, _ in pairs
+                ]
+                if all(p is not None for p in positions):
+                    pairs = [
+                        pair
+                        for _, pair in sorted(
+                            zip(positions, pairs), key=lambda x: x[0] or 0
+                        )
+                    ]
+            for start in range(0, len(pairs), width):
+                batch = pairs[start : start + width]
+                keys = [k for k, _ in batch]
+                hits = lane.transfer(
+                    self.data,
+                    self.block_size_bytes,
+                    keys,
+                    [s for _, s in batch],
+                    load=load,
+                    deadline=transfer.deadline,
+                )
+                count = hits.index(False) if load and False in hits else len(keys)
+                with transfer.lock:
+                    transfer.accepted.extend(
+                        k
+                        for k, hit in zip(keys[:count], hits[:count], strict=True)
+                        if hit
+                    )
+                if load and count < len(keys):
+                    break
+        except Exception as exc:
+            logger.warning(
+                "EIC %s failed on job %d: %s",
+                "load" if load else "store",
+                job.job_id,
+                type(exc).__name__,
+            )
+        finally:
+            if load:
+                self._read_lanes.put(lane)
+        return JobResult(
+            job.job_id,
+            len(transfer.accepted) == len(job.keys),
+            successful_keys=tuple(transfer.accepted) if load else None,
+            transfer_time=time.monotonic() - started,
+            transfer_bytes=len(transfer.accepted) * self.pages.payload_bytes,
+        )
+
+    def submit_load(self, job_metadata: TransferJob) -> None:
+        self._submit(job_metadata, True)
+
+    def submit_store(self, job_metadata: TransferJob) -> None:
+        self._submit(job_metadata, False)
+
+    def _submit(self, job: TransferJob, load: bool) -> None:
+        assert load == job.is_promotion
+        reads = sum(t.job.is_promotion for t, _ in self._pending.values())
+        full = (
+            reads + len(self._retired) >= self.read_limit
+            if load
+            else len(self._pending) - reads >= self.write_limit
+        )
+        if full or not (
+            self.access_mode.can_read
+            if load
+            else self.on_new_request(job.req_context).receives_stores
+        ):
+            if load:
+                self._missing.setdefault(job.req_context.req_id, set()).update(job.keys)
+            self._results.append(JobResult(job.job_id, False))
+            return
+        transfer = _Transfer(job, _deadline(self.read_ms if load else self.write_ms))
+        future = (self._reads if load else self._writes).submit(self._run, transfer)
+        self._pending[job.job_id] = transfer, future
+
+    def _poll(self) -> None:
+        for future, releasable in list(self._retired.items()):
+            if future.done():
+                releasable.set()
+                del self._retired[future]
+        for job_id, (transfer, future) in list(self._pending.items()):
+            job = transfer.job
+            expired = (
+                transfer.deadline is not None and time.monotonic() >= transfer.deadline
+            )
+            if job.is_promotion and (
+                transfer.abandoned or (expired and not future.done())
+            ):
+                with transfer.lock:
+                    keys = () if transfer.abandoned else tuple(transfer.accepted)
+                if keys and len(keys) == len(job.keys):
+                    # All slots are ready. Let normal completion return the metrics;
+                    # a full success must not carry a deferred-release event.
+                    continue
+                event = None
+                if not future.cancel() and not future.done():
+                    event = threading.Event()
+                    self._retired[future] = event
+                result = JobResult(
+                    job_id,
+                    False,
+                    successful_keys=keys,
+                    deferred_release=event,
+                )
+            elif future.done():
+                result = future.result()
+            elif expired and future.cancel():
+                result = JobResult(job_id, False)
+            else:
+                continue
+            if job.is_promotion and not result.success and not transfer.abandoned:
+                missing = self._missing.setdefault(job.req_context.req_id, set())
+                missing.update(set(job.keys).difference(result.successful_keys or ()))
+            elif (
+                not job.is_promotion
+                and self._lookup is not None
+                and future.done()
+                and not future.cancelled()
+            ):
+                self._lookup.mark_present(transfer.accepted)
+            self._results.append(result)
+            del self._pending[job_id]
+
+    def get_finished_jobs(self) -> Iterable[JobResult]:
+        self._poll()
+        results, self._results = self._results, []
+        return results
+
+    def has_pending_work(self) -> bool:
+        return bool(self._pending or self._retired or self._results)
+
+    def drain_jobs(self) -> None:
+        wait([future for _, future in self._pending.values()] + list(self._retired))
+        self._poll()
+
+    def shutdown(self) -> None:
+        self.drain_jobs()
+        self._resources.close()
