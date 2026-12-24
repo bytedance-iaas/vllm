@@ -53,6 +53,8 @@ def _select_swap_blocks_fn(
     layer_refs_per_group: list[list[CanonicalKVCacheRef]],
     gpu_to_cpu: bool,
     host_memory_is_pinned: bool = True,
+    *,
+    mixed_page_views: Sequence[torch.Tensor] = (),
 ):
     """Resolve the swap_blocks function for a handler at init time."""
     # GPU->CPU is bandwidth-bound; the dedicated copy engine beats Triton.
@@ -67,6 +69,22 @@ def _select_swap_blocks_fn(
     if not HAS_TRITON or current_platform.is_xpu() or current_platform.is_rocm():
         return ops.swap_blocks_batch
     page_sizes = [r.page_size_bytes for g in layer_refs_per_group for r in g]
+    if mixed_page_views:
+        # Each descriptor names one field, not the whole packed host page.
+        # Every row of every source and destination view must be word aligned.
+        if (
+            not current_platform.is_cuda()
+            or not page_sizes
+            or any(size % 8 for size in page_sizes)
+            or any((v.data_ptr() | v.stride(0)) % 8 for v in mixed_page_views)
+        ):
+            return ops.swap_blocks_batch
+        programs = current_platform.num_compute_units(
+            torch.accelerator.current_device_index()
+        )
+        return functools.partial(
+            swap_blocks_batch, bytes_per_chunk=8192, num_programs=programs
+        )
     # Triton wins only on small, 8-byte-aligned payloads.
     if (
         not page_sizes
@@ -326,6 +344,7 @@ class SingleDirectionOffloadingHandler:
         gpu_to_cpu: bool,
         canonical_layout: bool = False,
         host_memory_is_pinned: bool = True,
+        mixed_page_views: Sequence[torch.Tensor] = (),
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -339,6 +358,7 @@ class SingleDirectionOffloadingHandler:
                 described by the refs' mappings.
             host_memory_is_pinned: whether the CPU tensors are pinned, so GPU
                 kernels may dereference them directly.
+            mixed_page_views: byte views on both sides of a certified mixed page.
 
         """
         assert len(cpu_tensors) > 0
@@ -352,7 +372,10 @@ class SingleDirectionOffloadingHandler:
         self.gpu_to_cpu: bool = gpu_to_cpu
         self.layer_refs_per_group = layer_refs_per_group
         self._swap_blocks_batch = _select_swap_blocks_fn(
-            layer_refs_per_group, gpu_to_cpu, host_memory_is_pinned
+            layer_refs_per_group,
+            gpu_to_cpu,
+            host_memory_is_pinned,
+            mixed_page_views=mixed_page_views,
         )
         self.blocks_per_chunk = blocks_per_chunk
 
@@ -900,6 +923,11 @@ class CPUOffloadingWorker(OffloadingWorker):
             layer_refs_per_group=kv_caches.group_data_refs,
             canonical_layout=canonical_layout,
             host_memory_is_pinned=host_memory_is_pinned,
+            mixed_page_views=(
+                [*cpu_tensors, *(entry.tensor for entry in kv_caches.tensors)]
+                if kv_caches.mixed_page
+                else ()
+            ),
         )
         self._store_handler = make_handler(gpu_to_cpu=True)
         self._load_handler = make_handler(gpu_to_cpu=False)

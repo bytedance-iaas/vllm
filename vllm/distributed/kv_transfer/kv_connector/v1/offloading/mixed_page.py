@@ -76,7 +76,7 @@ def register_mixed_page(
             raise ValueError(f"Unexpected mixed PCP cache stride or payload for {name}")
         refs.append(CanonicalKVCacheRef(len(tensors), size))
         tensors.append(CanonicalKVCacheTensor(view, size))
-    return CanonicalKVCaches(tensors, [refs])
+    return CanonicalKVCaches(tensors, [refs], mixed_page=True)
 
 
 def mixed_page_pointers(
