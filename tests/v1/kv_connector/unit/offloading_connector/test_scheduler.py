@@ -721,6 +721,26 @@ def test_mixed_pcp_load_skips_local_prefix_and_requires_private_halves(
     sched._release_step()
 
 
+@pytest.mark.parametrize("num_tokens", [0, 16])
+def test_mixed_load_hint_requires_independent_compute(num_tokens):
+    sched, req = _mixed_pcp_request()
+    _as_mock(sched.manager.lookup).return_value = LookupResult.HIT
+    assert sched.get_num_new_matched_tokens(req, 128, max_num_new_tokens=192) == (
+        128,
+        True,
+    )
+    blocks = KVCacheBlocks(
+        tuple(
+            [KVCacheBlock(i, ref_cnt=1) for i in ids] for ids in ([2, 4, 9, 1], [3, 6])
+        )
+    )
+    sched.update_state_after_alloc(req, blocks, 128)
+    out = SchedulerOutput.make_empty()
+    out.total_num_scheduled_tokens = num_tokens
+    meta = sched.build_connector_meta(out)
+    assert meta.load_jobs and meta.has_concurrent_compute == bool(num_tokens)
+
+
 def _reduce_kv_connector_stats(runner):
     reduced: dict[str, int | float] = {}
     for payload in runner.kv_connector_stats:

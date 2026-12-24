@@ -387,19 +387,24 @@ def test_start_kv_transfers_non_writer_still_submits_load():
 
 
 @pytest.mark.parametrize("sync", [False, True])
-def test_load_completion(sync: bool):
+@pytest.mark.parametrize("compute", [False, True])
+def test_load_completion(sync: bool, compute: bool):
     """Sync loads are submitted expedited and waited on, skip
     finished_recving, and count as loads."""
     worker, _ = _make_worker(
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
     )
 
-    worker.start_kv_transfers(_load_metadata(11, sync=sync))
+    metadata = _load_metadata(11, sync=sync)
+    metadata.has_concurrent_compute = compute
+    worker.start_kv_transfers(metadata)
 
     assert worker.worker is not None
     worker.worker.submit_load.assert_called_once()
     expedited = worker.worker.submit_load.call_args.kwargs.get("expedited", False)
     assert expedited == sync
+    pointers = worker.worker.submit_load.call_args.args[2]
+    assert pointers.has_concurrent_compute is (compute and not sync)
     if sync:
         worker.worker.wait.assert_called_once_with({11})
     else:

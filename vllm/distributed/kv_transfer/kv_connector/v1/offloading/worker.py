@@ -306,6 +306,7 @@ class OffloadingConnectorWorker:
                     job_id, entry.src_spec, device_ptrs, expedited=True
                 )
             else:
+                device_ptrs.has_concurrent_compute = metadata.has_concurrent_compute
                 self._load_jobs[job_id] = entry.req_id
                 success = self.worker.submit_load(job_id, entry.src_spec, device_ptrs)
             assert success

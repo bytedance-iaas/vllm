@@ -715,6 +715,8 @@ class DevicePointers:
     group_block_counts: tuple[int, ...]  # device blocks per group
     group_data_ref_counts: tuple[int, ...]  # data_refs per group
     block_indices: tuple[int, ...]  # logical block offset per group
+    # Load-side hint only: independent forward work can cover DMA staging.
+    has_concurrent_compute: bool = False
 
 
 class DevicePointerGroupInfo(NamedTuple):

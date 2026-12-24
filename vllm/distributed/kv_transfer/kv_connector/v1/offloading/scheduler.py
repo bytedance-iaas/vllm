@@ -1463,6 +1463,11 @@ class OffloadingConnectorScheduler:
                 store_jobs |= sink.jobs
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
+            has_concurrent_compute=(
+                self.config.mixed_indexer_group_id is not None
+                and bool(self._current_batch_load_jobs)
+                and scheduler_output.total_num_scheduled_tokens > 0
+            ),
             store_jobs=store_jobs,
             jobs_to_flush=self._current_batch_jobs_to_flush,
             offloading_enabled=self._offloading_enabled,
