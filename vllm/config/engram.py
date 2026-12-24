@@ -66,6 +66,10 @@ class EngramConfig:
     allow it; Flash uses private replicas. Falls back to per-replica tables when
     DP replicas are not co-located on one node or the host cannot hold them."""
 
+    pcp_shared_memory: bool = False
+    """Share each CPU-offloaded DeepSeek V4.1 TP shard among same-host PCP
+    replicas. Requires PCP>1 and DP=PP=1; lookup remains rank-local."""
+
     use_thp: bool = False
     """Back private CPU-offloaded tables with transparent huge pages (best
     effort, falls back to ordinary pinned pages). Prefaulting the tables at
@@ -113,6 +117,17 @@ class EngramConfig:
 
     @model_validator(mode="after")
     def _validate_shared_memory(self) -> Self:
+        if self.pcp_shared_memory and (
+            not self.cpu_offload
+            or self.dp_shared_memory
+            or self.use_thp
+            or self.peer_group_size
+            or self.disk_offload
+            or self.embedding_across_dp
+        ):
+            raise ValueError(
+                "pcp_shared_memory requires cpu_offload without other storage modes"
+            )
         if self.dp_shared_memory and not self.cpu_offload:
             raise ValueError("dp_shared_memory requires cpu_offload=True")
         if self.use_thp and (not self.cpu_offload or self.dp_shared_memory):
@@ -158,6 +173,14 @@ class EngramConfig:
                 "EngramConfig requires a model with supported Engram "
                 "embeddings and non-empty n-gram layer ids."
             )
+        if self.pcp_shared_memory:
+            from vllm.platforms import current_platform
+
+            if (
+                model_config.architecture != "DeepseekV41ForCausalLM"
+                or not current_platform.is_cuda()
+            ):
+                raise ValueError("pcp_shared_memory requires DeepSeek-V4.1 on CUDA")
         if model_config.architecture in _FLASH_ENGRAM_ARCHITECTURES:
             for option in ("dp_shared_memory", "embedding_across_dp", "disk_offload"):
                 if getattr(self, option):
@@ -192,6 +215,7 @@ class EngramConfig:
             self.dp_shared_memory = (
                 self.cpu_offload
                 and not self.use_thp
+                and not self.pcp_shared_memory
                 and not self.peer_group_size
                 and parallel_config.data_parallel_size > 1
                 and not parallel_config.enable_elastic_ep
@@ -203,6 +227,15 @@ class EngramConfig:
 
     def verify_parallel_config(self, parallel_config: "ParallelConfig") -> None:
         """Reject unsupported embedding parallel topologies."""
+        if self.pcp_shared_memory and (
+            parallel_config.prefill_context_parallel_size <= 1
+            or parallel_config.data_parallel_size != 1
+            or parallel_config.pipeline_parallel_size != 1
+            or parallel_config.enable_elastic_ep
+        ):
+            raise ValueError(
+                "pcp_shared_memory requires PCP>1 and DP=PP=1 without elastic EP."
+            )
         if self.dp_shared_memory:
             if parallel_config.data_parallel_size <= 1:
                 raise ValueError("dp_shared_memory requires data_parallel_size > 1.")
