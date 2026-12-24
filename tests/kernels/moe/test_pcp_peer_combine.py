@@ -35,6 +35,7 @@ def _check_layout(rank, init_method):
             PeerLayout(1024, 51),
             PeerLayout(1025, 50),
             PeerLayout(1024, 50, True),
+            PeerLayout(1024, 50, True, True),
         ):
             with pytest.raises(RuntimeError, match="across ranks"):
                 agree_layout(dist.group.WORLD, other if rank else same)

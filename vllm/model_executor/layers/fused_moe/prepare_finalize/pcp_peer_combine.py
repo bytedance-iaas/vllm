@@ -102,11 +102,16 @@ class PeerLayout:
     capacity: int
     slots: int
     relay: bool = False
+    dispatch: bool = False
 
 
 def agree_layout(group, layout: PeerLayout | None) -> None:
     """Fail on every rank before choosing different collectives or bank strides."""
-    cfg = [layout.capacity, layout.slots, int(layout.relay)] if layout else [0] * 3
+    cfg = (
+        [layout.capacity, layout.slots, int(layout.relay), int(layout.dispatch)]
+        if layout
+        else [0] * 4
+    )
     extrema = torch.tensor(cfg + [-x for x in cfg], dtype=torch.int64, device="cpu")
     torch.distributed.all_reduce(
         extrema, op=torch.distributed.ReduceOp.MAX, group=group
@@ -225,7 +230,11 @@ def get_peer(layout: PeerLayout, device: torch.device):
             raise RuntimeError(
                 "PCP INT8 combine needs eight local peer-connected GPUs and PyNCCL"
             )
-        if layout.relay:
+        if layout.dispatch:
+            from .pcp_peer_dispatch import DispatchRelayCombine
+
+            peer = DispatchRelayCombine(rank, layout.capacity, cpu, device)
+        elif layout.relay:
             from .pcp_peer_relay import RelayCombine
 
             peer = RelayCombine(rank, layout.capacity, cpu, device)
