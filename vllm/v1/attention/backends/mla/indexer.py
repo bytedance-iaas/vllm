@@ -116,11 +116,13 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
                 "index_head_dim=128 and 16, 32 or 64 index heads."
             )
         parallel = vllm_config.parallel_config
-        if (
+        if parallel.decode_context_parallel_size != 1 or (
             parallel.prefill_context_parallel_size != 1
-            or parallel.decode_context_parallel_size != 1
+            and not vllm_config.is_dsv41_sm120_packed_pcp_producer
         ):
-            raise ValueError("SM120 MXFP4 indexer requires PCP=DCP=1.")
+            raise ValueError(
+                "SM120 MXFP4 indexer requires PCP=DCP=1 or the packed PCP8 producer."
+            )
         if vllm_config.attention_config.indexer_sparse_logits:
             raise ValueError("SM120 MXFP4 indexer requires the dense DeepGEMM scorer.")
         if not has_deep_gemm_sm120_fp4_mqa():

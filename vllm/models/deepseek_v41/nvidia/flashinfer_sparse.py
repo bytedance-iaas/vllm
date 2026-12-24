@@ -61,6 +61,15 @@ def _cake_mixed_supported_heads() -> tuple[int, ...]:
     return tuple(cake_sparse_mla_sm120_dsv41_mixed_supported_heads())
 
 
+def _pcp_query_views(
+    q: torch.Tensor, output: torch.Tensor, num_tokens: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # KV publication is collective and already complete. Padded attention rows
+    # stay zero for the downstream projection even on a rank with no queries.
+    output[num_tokens:].zero_()
+    return q[:num_tokens], output[:num_tokens]
+
+
 def _cake_row_pages(pool: torch.Tensor, block_span: int) -> torch.Tensor:
     num_pages, page_size, record_bytes = pool.shape
     # Inline records and Cake's footer format agree for one-row pages.
@@ -204,6 +213,10 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
         return True
 
     @classmethod
+    def supports_pcp(cls) -> bool:
+        return current_platform.is_device_capability(120)
+
+    @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
         return capability.major in [10, 12]
 
@@ -338,6 +351,10 @@ class DeepseekSparseSWAFlashInferMetadataBuilder(DeepseekV41SparseSWAMetadataBui
 
 
 class DeepseekSparseSWAFlashInferBackend(DeepseekSparseSWABackend):
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return current_platform.is_device_capability(120)
+
     @staticmethod
     def get_builder_cls() -> type[DeepseekSparseSWAFlashInferMetadataBuilder]:
         return DeepseekSparseSWAFlashInferMetadataBuilder
@@ -850,7 +867,11 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         swa_only: bool,
     ) -> None:
         num_decode_tokens = swa_metadata.num_decode_tokens
-        if swa_metadata.num_prefills > 0:
+        if self.use_pcp:
+            q, output = _pcp_query_views(
+                q, output, num_decode_tokens + swa_metadata.num_prefill_tokens
+            )
+        if swa_metadata.num_prefill_tokens > 0:
             self._forward_prefill(
                 q=q[num_decode_tokens:],
                 compressed_k_cache=self_kv_cache,
@@ -859,7 +880,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 attn_metadata=flashmla_metadata,
                 swa_metadata=swa_metadata,
             )
-        if swa_metadata.num_decodes > 0:
+        if num_decode_tokens > 0:
             self._forward_decode(
                 q=q[:num_decode_tokens],
                 kv_cache=self_kv_cache,

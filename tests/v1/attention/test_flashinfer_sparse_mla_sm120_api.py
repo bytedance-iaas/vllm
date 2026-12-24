@@ -4,6 +4,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from vllm.config import set_current_vllm_config
@@ -24,6 +25,19 @@ def _fake_vllm_config(model_type: str) -> SimpleNamespace:
             hf_text_config=SimpleNamespace(model_type=model_type, index_topk=2048),
         ),
     )
+
+
+@pytest.mark.parametrize("num_tokens", [0, 2, 4])
+def test_sm120_pcp_padding_is_not_an_attention_query(num_tokens):
+    from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import _pcp_query_views
+
+    q = torch.arange(8).reshape(4, 2)
+    output = torch.full_like(q, -1)
+    queries, result = _pcp_query_views(q, output, num_tokens)
+    assert queries.shape == result.shape == (num_tokens, 2)
+    result.copy_(queries)
+    torch.testing.assert_close(output[:num_tokens], q[:num_tokens])
+    assert not torch.count_nonzero(output[num_tokens:])
 
 
 def test_sm120_backend_uses_dedicated_backend_name() -> None:

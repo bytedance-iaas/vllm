@@ -129,18 +129,12 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
     )
 
 
-@pytest.mark.parametrize(
-    "role,async_opt_in,copies,expected",
-    [
-        ("kv_producer", True, 1, True),
-        ("kv_consumer", True, 1, False),
-        ("kv_both", True, 1, False),
-        ("kv_producer", False, 1, False),
-        ("kv_producer", True, 2, False),
-    ],
-)
-def test_full_prefill_mooncake_child_gate(role, async_opt_in, copies, expected):
-    config = _make_config(CUDAGraphMode.NONE)
+def _full_prefill_config(role="kv_producer", async_opt_in=True, copies=1):
+    from vllm.config import AttentionConfig
+
+    config: Any = VllmConfig.__new__(VllmConfig)
+    config.lora_config = None
+    config.attention_config = AttentionConfig(indexer_kv_dtype="mxfp4")
     config.parallel_config = SimpleNamespace(
         prefill_context_parallel_size=8,
         tensor_parallel_size=1,
@@ -151,15 +145,24 @@ def test_full_prefill_mooncake_child_gate(role, async_opt_in, copies, expected):
         all2all_backend="allgather_reducescatter",
         use_ubatching=False,
     )
-    config.model_config.architecture = "DeepseekV41ForCausalLM"
-    config.model_config.enforce_eager = True
+    config.model_config = SimpleNamespace(
+        architecture="DeepseekV41ForCausalLM",
+        enforce_eager=True,
+        hf_text_config=SimpleNamespace(
+            model_type="deepseek_v41", index_head_dim=128, index_n_heads=64
+        ),
+    )
     config.speculative_config = SimpleNamespace(
         use_dspark=lambda: True,
         num_speculative_tokens=5,
         enable_adaptive_verification=False,
     )
-    config.cache_config = SimpleNamespace(swa_bounded_replay=True)
-    config.scheduler_config = SimpleNamespace(async_scheduling=True)
+    config.cache_config = SimpleNamespace(
+        swa_bounded_replay=True, cache_dtype="nvfp4_ds_mla", block_size=128
+    )
+    config.scheduler_config = SimpleNamespace(
+        async_scheduling=True, disable_hybrid_kv_cache_manager=False
+    )
     child = dict(
         kv_connector="MooncakeConnector",
         kv_role=role,
@@ -171,11 +174,73 @@ def test_full_prefill_mooncake_child_gate(role, async_opt_in, copies, expected):
         kv_role="kv_producer",
         kv_connector_extra_config={"connectors": [child] * copies},
     )
-    gate = vars(VllmConfig)["is_dsv41_full_prefill_pcp_mooncake"].fget
-    assert gate(config) is expected
+    return config
+
+
+@pytest.mark.parametrize(
+    "role,async_opt_in,copies,expected",
+    [
+        ("kv_producer", True, 1, True),
+        ("kv_consumer", True, 1, False),
+        ("kv_both", True, 1, False),
+        ("kv_producer", False, 1, False),
+        ("kv_producer", True, 2, False),
+    ],
+)
+def test_full_prefill_mooncake_child_gate(role, async_opt_in, copies, expected):
+    config = _full_prefill_config(role, async_opt_in, copies)
+    assert config.is_dsv41_full_prefill_pcp_mooncake is expected
     config.parallel_config.prefill_context_parallel_size = 1
     config.parallel_config.data_parallel_size = 32
-    assert not gate(config)
+    assert not config.is_dsv41_full_prefill_pcp_mooncake
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "case",
+    ["producer", "consumer", "dcp", "indexer", "page", "hybrid", "sm121", "decode"],
+)
+def test_sm120_packed_attention_selection(case, monkeypatch):
+    from vllm.models.deepseek_v41.nvidia.model import (
+        DeepseekV4FlashInferSM120Attention,
+        _select_dsv4_attn_cls,
+    )
+    from vllm.platforms import current_platform
+    from vllm.v1.attention.backends.mla import indexer
+
+    config = _full_prefill_config(
+        role="kv_consumer" if case in ("consumer", "decode") else "kv_producer"
+    )
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda c: c == 120
+    )
+    monkeypatch.setattr(
+        current_platform, "is_device_capability", lambda c: c == 120 and case != "sm121"
+    )
+    monkeypatch.setattr(indexer, "has_deep_gemm_sm120_fp4_mqa", lambda: True)
+    if case == "dcp":
+        config.parallel_config.decode_context_parallel_size = 2
+    elif case == "indexer":
+        config.attention_config.indexer_kv_dtype = "fp8"
+    elif case == "page":
+        config.cache_config.block_size = 64
+    elif case == "hybrid":
+        config.scheduler_config.disable_hybrid_kv_cache_manager = True
+    elif case == "decode":
+        config.parallel_config.prefill_context_parallel_size = 1
+        config.parallel_config.data_parallel_size = 32
+    assert config.is_dsv41_sm120_packed_pcp_producer is (case == "producer")
+    if case in ("decode", "producer"):
+        assert _select_dsv4_attn_cls(config) is DeepseekV4FlashInferSM120Attention
+        assert indexer.dsa_indexer_uses_fp4(config)
+    else:
+        with pytest.raises(ValueError, match="PCP"):
+            _select_dsv4_attn_cls(config)
+        if case == "indexer":
+            assert not indexer.dsa_indexer_uses_fp4(config)
+        else:
+            with pytest.raises(ValueError, match="PCP"):
+                indexer.dsa_indexer_uses_fp4(config)
 
 
 def _make_capture_manager(block_table: torch.Tensor):
