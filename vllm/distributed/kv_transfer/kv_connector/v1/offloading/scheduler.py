@@ -1039,14 +1039,26 @@ class OffloadingConnectorScheduler:
         events: list[tuple[int, int, CacheHitSource]] = [
             (end, 0, CacheHitSource.EXTERNAL_UNSPECIFIED)
         ]
+        # Adjacent pages from one tier need just the outer endpoints. Do not
+        # join overlapping ranges: other cache groups may cover either side.
+        get_source = self.manager.get_load_source
+        previous: CacheHitSource | None = None
+        right = start
         for lo, hi, key in req_status.load_key_ranges:
             lo, hi = max(start, lo), min(end, hi)
             if lo >= hi:
                 continue
-            source = CacheHitSource(
-                self.manager.get_load_source(key, req_status.req_context)
-            )
-            events.extend(((lo, 1, source), (hi, -1, source)))
+            source = get_source(key, req_status.req_context)
+            if lo == right and previous == source and previous is not None:
+                right = hi
+                continue
+            if previous is not None:
+                events.append((right, -1, previous))
+            previous = CacheHitSource(source)
+            events.append((lo, 1, previous))
+            right = hi
+        if previous is not None:
+            events.append((right, -1, previous))
 
         # Sweep endpoints instead of rescanning every range for each interval.
         active: Counter[CacheHitSource] = Counter()
