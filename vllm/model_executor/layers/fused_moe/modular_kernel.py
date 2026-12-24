@@ -316,6 +316,12 @@ class FusedMoEPrepareAndFinalize(ABC):
         """
         return False
 
+    def supports_async_finalize(self) -> bool:
+        """Whether finalize can overlap shared experts. A finalize-only backend
+        must return a single join callback, not a DBO hook/receiver pair.
+        """
+        return self.supports_async()
+
     def supports_dbo(self) -> bool:
         """Indicates whether or not this class can run under the
         `dispatch-combine-overlap` DBO schedule.
@@ -1369,7 +1375,7 @@ class FusedMoEKernelModularImpl:
         shared_experts_input: torch.Tensor | None,
     ):
         if shared_experts is not None:
-            assert self.prepare_finalize.supports_async()
+            assert self.prepare_finalize.supports_async_finalize()
             assert shared_experts_input is not None
             shared_experts(
                 shared_experts_input,
@@ -1585,7 +1591,17 @@ class FusedMoEKernelModularImpl:
                 dimension) needed by the shared expert MLP.
 
         """
-        if not self.prepare_finalize.supports_async():
+        pf = self.prepare_finalize
+        async_finalize = pf.supports_async_finalize()
+        finalize_only = async_finalize and not pf.supports_async()
+        if finalize_only and shared_experts is not None:
+            assert shared_experts_input is not None
+            # An in-place combine must not overwrite the shared MLP's input.
+            if torch._C._is_alias_of(output, shared_experts_input):
+                self._maybe_apply_shared_experts(shared_experts, shared_experts_input)
+                async_finalize = False
+
+        if not async_finalize or (finalize_only and shared_experts is None):
             assert (
                 not dbo_enabled("dispatch-combine-overlap")
                 or self.prepare_finalize.supports_dbo()
@@ -1608,6 +1624,16 @@ class FusedMoEKernelModularImpl:
                 apply_router_weight_on_input,
                 self.fused_experts.finalize_weight_and_reduce_impl(),
             )
+            if finalize_only:
+                assert not isinstance(finalize_ret, tuple)
+                try:
+                    self._maybe_apply_shared_experts(
+                        shared_experts, shared_experts_input
+                    )
+                finally:
+                    finalize_ret()
+                return output
+
             self._maybe_apply_shared_experts(shared_experts, shared_experts_input)
 
             # TODO(lucas): refactor this in the alternative schedules followup
@@ -1926,7 +1952,7 @@ class FusedMoEKernel:
     @property
     def can_overlap_shared_experts(self) -> bool:
         if isinstance(self.impl, FusedMoEKernelModularImpl):
-            return self.impl.prepare_finalize.supports_async()
+            return self.impl.prepare_finalize.supports_async_finalize()
         else:
             return False
 
