@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
+import multiprocessing
 import sys
 import threading
 import time
@@ -21,6 +22,8 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import OffloadingGroupConfig
 from vllm.v1.kv_offload.tiering.base import TransferJob
+from vllm.v1.kv_offload.tiering.eic import host_budget
+from vllm.v1.kv_offload.tiering.eic.host_budget import HostByteBudget
 from vllm.v1.kv_offload.tiering.eic.pages import DirectPages
 from vllm.v1.kv_offload.tiering.eic.transport import EicClient, RegisteredLane
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
@@ -323,3 +326,74 @@ def test_factory_partial_registration_unwinds_sdk_clients(factory_tier, sdk_clie
     with pytest.raises(RuntimeError, match="registration failed"), factory_tier():
         pytest.fail("tier admitted after registration failed")
     assert storage.unregister_memory.call_count == 1 and storage.deinit.call_count == 2
+
+
+def _hold_budget(root, ready, stop):
+    budget = HostByteBudget("shared", 100, root)
+    assert budget.reserve(60, reserve_bytes=40) is not None
+    ready.set()
+    assert stop.wait(15)
+    # No close: simulate an engine exit while a transfer still holds a lease.
+
+
+def test_shared_budget_reclaims_dead_engine_and_reserves_foreground(tmp_path):
+    ctx = multiprocessing.get_context("spawn")
+    ready, stop = ctx.Event(), ctx.Event()
+    peer = ctx.Process(target=_hold_budget, args=(tmp_path, ready, stop))
+    peer.start()
+    budget = HostByteBudget("shared", 100, tmp_path)
+    try:
+        assert ready.wait(15)
+        assert budget.reserve(1, reserve_bytes=40) is None
+        lease = budget.reserve(40)
+        assert lease is not None and budget.reserve(1) is None
+        lease.release()
+        with pytest.raises(ValueError, match="capacity cannot change"):
+            HostByteBudget("shared", 101, tmp_path)
+        stop.set()
+        peer.join(15)
+        assert peer.exitcode == 0
+        assert budget.reserve(100) is not None
+    finally:
+        stop.set()
+        if peer.is_alive():
+            peer.terminate()
+        peer.join(5)
+        budget.close()
+
+
+def test_factory_accounts_retired_bytes_until_reader_exits(
+    factory_tier, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(host_budget, "BUDGET_ROOT", tmp_path)
+    observer = HostByteBudget("test", 113920, tmp_path)
+    entered, released = threading.Event(), threading.Event()
+    context = ReqContext("test")
+    key = make_offload_key(b"x", 3)
+
+    def hold(*args):
+        entered.set()
+        assert released.wait(5)
+        return 0, None, SimpleNamespace(status_codes=[0])
+
+    try:
+        with factory_tier(host_byte_budget_bytes=113920) as (tier, storage, _):
+            storage.mget.side_effect = hold
+            try:
+                tier.submit_load(TransferJob(1, [key], np.array([0]), True, context))
+                assert entered.wait(5)
+                tier.submit_store(TransferJob(2, [key], np.array([1]), False, context))
+                (store,) = tier.get_finished_jobs()
+                assert store.job_id == 2 and not store.success
+                storage.mset.assert_not_called()
+                tier.on_request_finished(context)
+                (read,) = tier.get_finished_jobs()
+                assert read.deferred_release is not None and observer.reserve(1) is None
+            finally:
+                released.set()
+            tier.drain_jobs()
+            assert (
+                read.deferred_release.is_set() and observer.reserve(113920) is not None
+            )
+    finally:
+        observer.close()
