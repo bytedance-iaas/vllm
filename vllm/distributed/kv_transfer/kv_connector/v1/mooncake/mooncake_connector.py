@@ -790,6 +790,42 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             self.reqs_to_send[request_id] = (transfer_id, local_block_ids)
 
 
+class PCPMooncakeMetadata(MooncakeConnectorMetadata):
+    def __init__(self, output: SchedulerOutput):
+        super().__init__()
+        state = output.kv_connector_block_state
+        self.writer_step = state.writer_step if state is not None else 0
+        self.writers = tuple(output.num_scheduled_tokens)
+        self.terminal_steps: dict[ReqId, int] = {}
+
+    def committed_fence(
+        self,
+        history: deque[tuple[int, tuple[str, ...], torch.cuda.Event]],
+        *,
+        asynchronous: bool,
+    ) -> torch.cuda.Event | None:
+        retired = {req for req, (_, blocks) in self.reqs_to_send.items() if blocks}
+        if (
+            not retired
+            or retired != self.terminal_steps.keys()
+            or not retired.isdisjoint(self.writers)
+        ):
+            return None
+        if not asynchronous:
+            return history[-1][2] if history else None
+        newest = None
+        for step, writers, fence in reversed(history):
+            for req in retired.intersection(writers):
+                if not step or self.terminal_steps[req] != step:
+                    return None
+                if newest is None:
+                    newest = fence
+                retired.remove(req)
+            if not retired:
+                return newest
+        return None
+
+
 def _drain(items: set[ReqId]) -> set[ReqId]:
     """Empty a set that other threads may be adding to."""
     drained: set[ReqId] = set()
@@ -967,6 +1003,12 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         extra_config = kv_transfer_config.kv_connector_extra_config
         return extra_config.get("mooncake_protocol", "rdma") == "rdma"
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        if isinstance(connector_metadata, PCPMooncakeMetadata):
+            assert isinstance(self.connector_worker, PCPMooncakeConnectorWorker)
+            self.connector_worker.try_early_publish(connector_metadata)
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
@@ -1099,6 +1141,14 @@ class MooncakeConnectorScheduler:
         # Reqs to remove from processed set because they're not to send after
         # remote prefill or aborted.
         self._reqs_not_processed: set[TransferId] = set()
+        self._early_pcp_publish = vllm_config.kv_transfer_config.get_from_extra_config(
+            "early_pcp_terminal_publish", False
+        )
+        if type(self._early_pcp_publish) is not bool or (
+            self._early_pcp_publish
+            and not vllm_config.is_dsv41_full_prefill_pcp_mooncake
+        ):
+            raise ValueError("Early Mooncake publication requires a full PCP producer")
 
         # D side: requests whose KV P still holds under a lease, from arrival
         # until the pull settles. A request can wait in the queue for longer
@@ -1308,7 +1358,11 @@ class MooncakeConnectorScheduler:
         self,
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
-        meta = MooncakeConnectorMetadata()
+        meta = (
+            PCPMooncakeMetadata(scheduler_output)
+            if self._early_pcp_publish
+            else MooncakeConnectorMetadata()
+        )
 
         # Loop through scheduled reqs and convert to PullReqMeta.
         if not self.is_kv_producer:
@@ -1341,6 +1395,12 @@ class MooncakeConnectorScheduler:
         if not self.is_kv_consumer:
             for req_id, (req, block_ids) in self._reqs_need_send.items():
                 assert req.kv_transfer_params is not None
+                if (
+                    isinstance(meta, PCPMooncakeMetadata)
+                    and block_ids
+                    and req_id in scheduler_output.finished_req_ids
+                ):
+                    meta.terminal_steps[req_id] = req.last_sched_seq
                 meta.add_new_req(
                     request_id=req_id,
                     local_block_ids=block_ids,
@@ -3702,19 +3762,59 @@ class PCPMooncakeConnectorWorker(MooncakeConnectorWorker):
             raise ValueError("Replicated Mooncake PCP requires the rank0 sender policy")
         self._passive_pcp_replica = get_pcp_group().rank_in_group != 0
         self._publications: deque[Future[None]] = deque()
+        self._history: deque[tuple[int, tuple[str, ...], torch.cuda.Event]] = deque(
+            maxlen=vllm_config.max_concurrent_batches
+        )
+        self._published: PCPMooncakeMetadata | None = None
+        self._last_writer_step = 0
         super().__init__(vllm_config, engine_id, kv_cache_config)
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
         # This pure producer finalizes KV after the draft context writer.
         pass
 
+    def try_early_publish(self, metadata: PCPMooncakeMetadata) -> None:
+        if self._published is metadata:
+            return
+        event = metadata.committed_fence(
+            self._history,
+            asynchronous=self.vllm_config.scheduler_config.async_scheduling
+            is not False,
+        )
+        if event is not None:
+            self._submit(metadata, event)
+            self._published = metadata
+
     def publish_after_forward(self, metadata: MooncakeConnectorMetadata) -> None:
+        event = None
+        if isinstance(metadata, PCPMooncakeMetadata) and metadata.writers:
+            step = metadata.writer_step
+            if (
+                self.vllm_config.scheduler_config.async_scheduling is not False
+                and step <= self._last_writer_step
+            ):
+                self._history.clear()
+            else:
+                event = torch.cuda.Event()
+                event.record()
+                self._last_writer_step = step
+                self._history.append((step, metadata.writers, event))
+        if self._published is metadata:
+            self._published = None
+            return
         if not (metadata.reqs_to_send or metadata.reqs_not_processed):
             return
-        event = None
-        if any(blocks for _, blocks in metadata.reqs_to_send.values()):
+        if not any(blocks for _, blocks in metadata.reqs_to_send.values()):
+            self._submit(metadata, None)
+            return
+        if event is None:
             event = torch.cuda.Event()
             event.record()
+        self._submit(metadata, event)
+
+    def _submit(
+        self, metadata: MooncakeConnectorMetadata, event: torch.cuda.Event | None
+    ) -> None:
         self._publications.append(
             asyncio.run_coroutine_threadsafe(
                 self._publish(metadata, event), self.sender_loop

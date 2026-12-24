@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -43,6 +44,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     MooncakeXferResponse,
     MooncakeXferResponseStatus,
     PCPMooncakeConnectorWorker,
+    PCPMooncakeMetadata,
     PullReqMeta,
     SendBlockMeta,
     TransferRegion,
@@ -1508,6 +1510,56 @@ async def test_receive_kv_selects_remote_pp_workers(
         assert seen_addrs == expected_addrs
         assert pull_metas["d-req-1"].pull_tasks_count == 0
         decode_worker.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_pcp_early_publication_requires_all_retired_writers(asynchronous, monkeypatch):
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens = {"live": 8}
+    meta = PCPMooncakeMetadata(output)
+    meta.reqs_to_send = {
+        "retired": ("x1", [[3]]),
+        "other": ("x2", [[4]]),
+        "new": ("x3", []),
+    }
+    meta.terminal_steps = {"retired": 2, "other": 1}
+    worker = PCPMooncakeConnectorWorker.__new__(PCPMooncakeConnectorWorker)
+    worker._history = deque(
+        [
+            (1, ("other", "retired"), "first"),
+            (2, ("retired",), "second"),
+            (3, ("live",), "last"),
+        ]
+    )
+    worker._published = None
+    worker._last_writer_step = 3
+    submit = MagicMock()
+    monkeypatch.setattr(worker, "_submit", submit)
+    worker.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=asynchronous)
+    )
+    worker.try_early_publish(meta)
+    worker.try_early_publish(meta)
+    submit.assert_called_once_with(meta, "second" if asynchronous else "last")
+    # The live batch still records its own DSpark fence without submitting twice.
+    meta.writer_step = 4
+    with patch.object(torch.cuda, "Event") as event:
+        worker.publish_after_forward(meta)
+        event.return_value.record.assert_called_once_with()
+        assert worker._history[-1] == (4, ("live",), event.return_value)
+    assert submit.call_count == 1 and worker._published is None
+    if asynchronous:
+        meta.terminal_steps["retired"] = 1
+        assert meta.committed_fence(worker._history, asynchronous=True) is None
+        meta.terminal_steps["retired"] = 2
+    del meta.terminal_steps["other"]
+    assert meta.committed_fence(worker._history, asynchronous=asynchronous) is None
+    meta.terminal_steps["other"] = 1
+    meta.writers = ("other",)
+    assert meta.committed_fence(worker._history, asynchronous=asynchronous) is None
 
 
 @pytest.mark.cpu_test
