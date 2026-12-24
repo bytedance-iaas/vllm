@@ -10,6 +10,8 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+import torch
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 from vllm.platforms import current_platform
 from vllm.utils import import_utils
@@ -58,6 +60,69 @@ def _install_tilelang_stub(
     monkeypatch.delitem(sys.modules, "vllm.tilelang_utils", raising=False)
 
     return calls
+
+
+def test_cached_post_reuses_only_compatible_dynamic_calls(monkeypatch):
+    calls = _install_tilelang_stub(monkeypatch)
+    module_name = "vllm.model_executor.kernels.mhc.tilelang_kernels"
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
+    module = importlib.import_module(module_name)
+    jit = module.mhc_post_tilelang
+    compiled, launched = [], []
+    device, capturing = 0, False
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: device)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda cap, i: i < 2)
+
+    def compile_executor(*args):
+        compiled.append(device)
+        compiled_device = device
+
+        def run(*tensors):
+            launched.append((compiled_device, tensors[0].shape[0]))
+
+        return run
+
+    monkeypatch.setattr(jit, "compile", compile_executor)
+    kernel = module.CachedMhcPostTileLangKernel()
+    mode = FakeTensorMode()
+
+    def inputs(n):
+        return [
+            FakeTensor(
+                mode,
+                torch.empty(shape, dtype=dtype, device="meta"),
+                torch.device("cuda", device),
+            )
+            for shape, dtype in (
+                ((n, 4, 4), torch.float32),
+                ((n, 4, 5120), torch.bfloat16),
+                ((n, 4), torch.float32),
+                ((n, 5120), torch.bfloat16),
+                ((n, 4, 5120), torch.bfloat16),
+            )
+        ]
+
+    kernel.compile(kernel.dispatch(hidden_size=5120, hc_mult=4))
+    assert compiled == [0] and not launched
+    for n in (64, 237):
+        kernel(*inputs(n), 4, 5120)
+    device = 1
+    capturing = True
+    kernel(*inputs(128), 4, 5120)  # Miss during capture: use TileLang's normal path.
+    capturing = False
+    kernel(*inputs(128), 4, 5120)
+    capturing = True
+    kernel(*inputs(192), 4, 5120)
+    bad = inputs(32)
+    bad[2] = bad[3]
+    kernel(*bad, 4, 5120)
+    kernel(*inputs(64), 4, 4096)
+    device, capturing = 2, False
+    kernel(*inputs(64), 4, 5120)
+    assert compiled == [0, 1]
+    assert launched == [(0, 64), (0, 237), (1, 128), (1, 192)]
+    assert calls["compiled_call"] == 4
 
 
 def test_tilelang_jit_decorator_is_lazy_only_on_rocm(

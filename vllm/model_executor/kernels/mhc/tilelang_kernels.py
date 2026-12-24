@@ -4,16 +4,19 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
 from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.model_executor.warmup.jit_warmup import WarmupIntRange, zip_inputs
 from vllm.model_executor.warmup.jit_warmup_tilelang_helper import (
     TileLangLaunchSpec,
     VllmTileLangJitKernel,
+    compile_tilelang,
     kernel_launcher,
     make_tilelang_warmup_tensor,
 )
@@ -1690,6 +1693,50 @@ class MhcPostTileLangKernel(VllmTileLangJitKernel["MhcPostTileLangKernel.Compile
         )
 
 
+class CachedMhcPostTileLangKernel(MhcPostTileLangKernel):
+    """Reuse the stock dynamic-row executor, never tensors or streams."""
+
+    def launch(
+        self,
+        jit_impl: Any,
+        args: tuple[Any, ...],
+        kwargs: Mapping[str, Any] | None = None,
+    ) -> Any:
+        if kwargs or args[5:] != (4, 5120):
+            return super().launch(jit_impl, args, kwargs)
+        device = torch.accelerator.current_device_index()
+        warming = self._warming_key is not None
+        if not warming:
+            mix, residual, post, x, out = args[:5]
+            n = x.shape[0]
+            if not all(
+                t.device.type == "cuda"
+                and t.device.index == device
+                and t.is_contiguous()
+                and t.shape == shape
+                and t.dtype == dtype
+                for t, shape, dtype in (
+                    (mix, (n, 4, 4), torch.float32),
+                    (residual, (n, 4, 5120), torch.bfloat16),
+                    (post, (n, 4), torch.float32),
+                    (x, (n, 5120), torch.bfloat16),
+                    (out, (n, 4, 5120), torch.bfloat16),
+                )
+            ):
+                return super().launch(jit_impl, args, kwargs)
+        executor = self._compiled_cache.get(device)
+        if executor is None:
+            if not current_platform.is_device_capability(120, device) or (
+                not warming and torch.cuda.is_current_stream_capturing()
+            ):
+                return super().launch(jit_impl, args, kwargs)
+            executor = compile_tilelang(jit_impl, *args)
+            self._compiled_cache[device] = executor
+        if not warming:
+            return executor(*args[:5])
+        return None
+
+
 class Sm120MhcPostTileLangKernel(MhcPostTileLangKernel):
     @staticmethod
     def kernel() -> Any:
@@ -1939,7 +1986,11 @@ class HcHeadFusedTileLangKernel(
 
 _HC_PRENORM_GEMM_TILELANG_KERNEL = HcPrenormGemmTileLangKernel()
 _MHC_PRE_BIG_FUSE_TILELANG_KERNEL = MhcPreBigFuseTileLangKernel()
-_MHC_POST_TILELANG_KERNEL = MhcPostTileLangKernel()
+_MHC_POST_TILELANG_KERNEL = (
+    CachedMhcPostTileLangKernel()
+    if envs.VLLM_DSV41_PCP_MHC_CACHED_POST and current_platform.is_cuda()
+    else MhcPostTileLangKernel()
+)
 _SM120_MHC_POST_TILELANG_KERNEL = Sm120MhcPostTileLangKernel()
 _MHC_FUSED_TILELANG_KERNEL = MhcFusedTileLangKernel()
 _HC_HEAD_FUSED_TILELANG_KERNEL = HcHeadFusedTileLangKernel()

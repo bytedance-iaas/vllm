@@ -470,6 +470,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             from vllm.model_executor.kernels.mhc.tilelang import sm120_mhc_tuning
             from vllm.model_executor.kernels.mhc.tilelang_kernels import (
                 _MHC_FUSED_TILELANG_KERNEL,
+                _MHC_POST_TILELANG_KERNEL,
                 _SM120_MHC_POST_TILELANG_KERNEL,
                 mhc_fused_post_pre_splits,
             )
@@ -486,6 +487,13 @@ class DeepseekV4DecoderLayer(nn.Module):
                 max_tokens = (max_tokens + tp_size - 1) // tp_size
             hc_dim = self.hc_mult * self.hidden_size
             tuning = sm120_mhc_tuning(self.hidden_size, self.hc_mult)
+            if envs.VLLM_DSV41_PCP_MHC_CACHED_POST and (
+                self.hidden_size,
+                self.hc_mult,
+            ) == (5120, 4):
+                _MHC_POST_TILELANG_KERNEL.register_warmup(
+                    hidden_size=self.hidden_size, hc_mult=self.hc_mult
+                )
             tuned_splits: tuple[int, ...] = ()
             dg_splits: tuple[int, ...] = ()
             use_deep_gemm = is_deep_gemm_supported()
