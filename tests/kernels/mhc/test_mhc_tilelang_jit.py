@@ -62,6 +62,100 @@ def _install_tilelang_stub(
     return calls
 
 
+def test_post_collapse_requires_three_sm120_waves(monkeypatch):
+    from vllm.model_executor.kernels.mhc import tilelang as mhc
+
+    flag = "VLLM_DSV41_PCP_MHC_FUSED_INPUT"
+    use = mhc.use_mhc_post_collapse
+    device = torch.device("cuda", 1)
+    monkeypatch.setenv(flag, "1")
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "is_device_capability", lambda cap, i: (cap, i) == (120, 1)
+    )
+    monkeypatch.setattr(mhc, "num_compute_units", lambda i: 64)
+    assert use(device, 5120, 4, 192)
+    assert not use(device, 5120, 4, 191)
+    assert not use(torch.device("cuda", 0), 5120, 4, 192)
+    assert not use(torch.device("cpu"), 5120, 4, 192)
+    assert not use(device, 4096, 4, 192)
+    assert not use(device, 5120, 2, 192)
+    monkeypatch.setenv(flag, "0")
+    assert not use(device, 5120, 4, 192)
+
+
+@pytest.mark.parametrize(
+    ("carried", "aux", "cache_hit", "expected"),
+    [
+        (True, False, True, ("collapse", "stats")),
+        (True, False, False, ("collapse", "post", "fused")),
+        (True, True, True, ("post", "fused")),
+        (False, False, True, ("post", "fused")),
+    ],
+)
+def test_delayed_projection_keeps_bucket_and_only_skips_completed_input(
+    monkeypatch, carried, aux, cache_hit, expected
+):
+    from vllm.model_executor.kernels.mhc import tilelang as mhc
+    from vllm.utils import deep_gemm
+
+    _install_tilelang_stub(monkeypatch)
+    from vllm.model_executor.kernels.mhc import tilelang_kernels as kernels
+    from vllm.model_executor.kernels.mhc import warmup
+
+    events = []
+
+    def launch(*args, **kw):
+        events.append("collapse")
+        return cache_hit
+
+    projection = []
+    monkeypatch.setattr(mhc, "use_mhc_post_collapse", lambda *args: True)
+    monkeypatch.setattr(warmup.MHC_POST_COLLAPSE_KERNEL, "try_launch", launch)
+    monkeypatch.setattr(
+        kernels, "_MHC_POST_TILELANG_KERNEL", lambda *args: events.append("post")
+    )
+    monkeypatch.setattr(
+        warmup, "MHC_PRE_NORM_KERNEL", lambda *a, **kw: events.append(kw["split_mode"])
+    )
+    monkeypatch.setattr(warmup, "compute_mhc_pre_num_splits", lambda *args: 4)
+    monkeypatch.setattr(deep_gemm, "is_deep_gemm_supported", lambda: True)
+    monkeypatch.setattr(
+        deep_gemm,
+        "tf32_hc_prenorm_gemm",
+        lambda x, fn, mix, ss, splits: projection.append(
+            (x.shape, mix.shape, ss.shape, splits)
+        ),
+    )
+    n, h = 192, 5120
+
+    def t(*dims, dtype=torch.float32):
+        return torch.empty(dims, device="meta", dtype=dtype)
+
+    bf = torch.bfloat16
+    outputs = mhc.mhc_fused_post_pre_delayed_tilelang(
+        t(n, h, dtype=bf),
+        t(n, 4, h, dtype=bf),
+        t(n, 4, 1),
+        t(n, 4, 4),
+        t(24, 4 * h),
+        t(3),
+        t(24),
+        1e-20,
+        1e-6,
+        1e-6,
+        2.0,
+        20,
+        t(n, 4) if carried else None,
+        t(h, dtype=bf),
+        1e-6,
+        aux,
+    )
+    assert tuple(events) == expected
+    assert projection == [((n, 4 * h), (4, n, 24), (4, n), 4)]
+    assert outputs[-1].shape == (n if aux else 0, h)
+
+
 def test_cached_post_reuses_only_compatible_dynamic_calls(monkeypatch):
     calls = _install_tilelang_stub(monkeypatch)
     module_name = "vllm.model_executor.kernels.mhc.tilelang_kernels"

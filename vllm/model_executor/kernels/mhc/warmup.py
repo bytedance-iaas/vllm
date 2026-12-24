@@ -9,6 +9,7 @@ import torch
 
 from vllm.model_executor.kernels.mhc.tilelang_kernels import (
     compute_num_split,
+    mhc_post_collapse_sm120,
     mhc_pre_big_fuse_with_norm_tilelang,
 )
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
@@ -25,6 +26,46 @@ def compute_mhc_pre_num_splits(input_size: int, num_tokens: int) -> int:
     splits = compute_mhc_num_splits(input_size, num_tokens)
     # Bound both GEMM and fused-normalization specializations during startup.
     return 1 if splits == 1 else 4 if splits <= 4 else 16
+
+
+class MHCPostCollapseKernel(VllmJitKernel["MHCPostCollapseKernel.CompileKey"]):
+    """HC4/H5120 on SM120. The number of rows stays dynamic."""
+
+    kernel: Any = staticmethod(mhc_post_collapse_sm120)
+
+    @dataclass(frozen=True, slots=True)
+    class CompileKey:
+        device_index: int
+        norm_eps: float
+
+    def dispatch(self, *, device_index: int, norm_eps: float) -> CompileKey:
+        return self.CompileKey(device_index=device_index, norm_eps=norm_eps)
+
+    def get_warmup_keys(self, *, norm_eps: float) -> list[CompileKey]:
+        return [
+            self.dispatch(
+                device_index=torch.accelerator.current_device_index(), norm_eps=norm_eps
+            )
+        ]
+
+    def compile(self, compile_key: CompileKey) -> None:
+        if compile_key not in self._compiled_cache:
+            with torch.accelerator.device_index(compile_key.device_index):
+                self._compiled_cache[compile_key] = self.kernel.compile(
+                    norm_eps=compile_key.norm_eps
+                )
+
+    def try_launch(self, *tensors: Any, norm_eps: float) -> bool:
+        key = self.dispatch(
+            device_index=torch.accelerator.current_device_index(), norm_eps=norm_eps
+        )
+        if key not in self._compiled_cache and torch.cuda.is_current_stream_capturing():
+            return False
+        self._get_or_compile(key)(*tensors)
+        return True
+
+
+MHC_POST_COLLAPSE_KERNEL = MHCPostCollapseKernel()
 
 
 class MHCPreNormKernel(VllmJitKernel["MHCPreNormKernel.CompileKey"]):
