@@ -8,7 +8,6 @@ from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from queue import SimpleQueue
 from typing import ClassVar
 
 from vllm.logger import init_logger
@@ -32,6 +31,7 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 from vllm.v1.kv_offload.tiering.eic.host_budget import HostByteBudget, HostByteLease
 from vllm.v1.kv_offload.tiering.eic.pages import DirectPages
+from vllm.v1.kv_offload.tiering.eic.read_window import ReadWindow
 from vllm.v1.kv_offload.tiering.eic.transport import EicClient, RegisteredLane
 
 logger = init_logger(__name__)
@@ -85,6 +85,20 @@ class _Transfer:
     accepted: list[OffloadKey] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
     abandoned: bool = False
+    ready: dict[int, list[OffloadKey]] = field(default_factory=dict)
+    first_gap: int | None = None
+
+    def record_read(self, start: int, keys: list[OffloadKey], hits: list[bool]) -> None:
+        with self.lock:
+            count = hits.index(False) if False in hits else len(keys)
+            if count < len(keys):
+                gap = start + count
+                self.first_gap = (
+                    gap if self.first_gap is None else min(self.first_gap, gap)
+                )
+            self.ready[start] = keys[:count]
+            while (batch := self.ready.pop(len(self.accepted), None)) is not None:
+                self.accepted.extend(batch)
 
 
 class EicTierManager(SecondaryTierManager):
@@ -177,7 +191,6 @@ class EicTierManager(SecondaryTierManager):
         self._retired: dict[Future[JobResult], tuple[int, threading.Event]] = {}
         self._results: list[JobResult] = []
         self._missing: dict[str, set[OffloadKey]] = {}
-        self._read_lanes: SimpleQueue[RegisteredLane] = SimpleQueue()
         self._leases: dict[int, HostByteLease] = {}
         with ExitStack() as stack:
             self._budget = (
@@ -207,9 +220,12 @@ class EicTierManager(SecondaryTierManager):
                 )
 
             self._writer = lane() if self.access_mode.can_write else None
+            self._window = None
             if self.access_mode.can_read:
-                for _ in range(read_lanes):
-                    self._read_lanes.put(lane())
+                self._window = ReadWindow(
+                    [lane() for _ in range(read_lanes)],
+                    stack.enter_context(ThreadPoolExecutor(read_lanes, "eic_batch")),
+                )
             self._writes = stack.enter_context(ThreadPoolExecutor(1, "eic_write"))
             self._reads = stack.enter_context(
                 ThreadPoolExecutor(read_lanes, "eic_read")
@@ -266,8 +282,6 @@ class EicTierManager(SecondaryTierManager):
         job = transfer.job
         load = job.is_promotion
         started = time.monotonic()
-        lane = self._read_lanes.get() if load else self._writer
-        assert lane is not None
         width = self.batch
         try:
             pairs = list(zip(job.keys, map(int, job.chunk_ids), strict=True))
@@ -286,7 +300,15 @@ class EicTierManager(SecondaryTierManager):
                             zip(positions, pairs), key=lambda x: x[0] or 0
                         )
                     ]
-            for start in range(0, len(pairs), width):
+
+            def copy(lane: RegisteredLane, start: int) -> None:
+                if load:
+                    with transfer.lock:
+                        if (
+                            transfer.first_gap is not None
+                            and start >= transfer.first_gap
+                        ):
+                            return
                 batch = pairs[start : start + width]
                 keys = [k for k, _ in batch]
                 hits = lane.transfer(
@@ -297,15 +319,20 @@ class EicTierManager(SecondaryTierManager):
                     load=load,
                     deadline=transfer.deadline,
                 )
-                count = hits.index(False) if load and False in hits else len(keys)
-                with transfer.lock:
+                if load:
+                    transfer.record_read(start, keys, hits)
+                else:
                     transfer.accepted.extend(
-                        k
-                        for k, hit in zip(keys[:count], hits[:count], strict=True)
-                        if hit
+                        k for k, hit in zip(keys, hits, strict=True) if hit
                     )
-                if load and count < len(keys):
-                    break
+
+            if load:
+                assert self._window is not None
+                self._window.run(len(pairs), width, transfer.deadline, copy)
+            else:
+                assert self._writer is not None
+                for start in range(0, len(pairs), width):
+                    copy(self._writer, start)
         except Exception as exc:
             logger.warning(
                 "EIC %s failed on job %d: %s",
@@ -313,9 +340,6 @@ class EicTierManager(SecondaryTierManager):
                 job.job_id,
                 type(exc).__name__,
             )
-        finally:
-            if load:
-                self._read_lanes.put(lane)
         return JobResult(
             job.job_id,
             len(transfer.accepted) == len(job.keys),
@@ -355,11 +379,18 @@ class EicTierManager(SecondaryTierManager):
             self._results.append(JobResult(job.job_id, False))
             return
         transfer = _Transfer(job, _deadline(self.read_ms if load else self.write_ms))
+        window = self._window if load else None
+        if window is not None:
+            window.reserve()
         try:
             future = (self._reads if load else self._writes).submit(self._run, transfer)
         except BaseException:
+            if window is not None:
+                window.release()
             self._release_lease(job.job_id)
             raise
+        if window is not None:
+            future.add_done_callback(lambda _: window.release())
         self._pending[job.job_id] = transfer, future
 
     def _release_lease(self, job_id: int) -> None:
