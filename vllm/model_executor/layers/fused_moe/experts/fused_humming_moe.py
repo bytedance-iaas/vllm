@@ -34,6 +34,7 @@ from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
     MoEPermuteScratch,
     get_moe_permute_scratch,
     moe_permute,
+    moe_permute_mxfp4,
     moe_permute_unpermute_supported,
     moe_prepare_scatter,
     moe_unpermute,
@@ -996,6 +997,12 @@ class HummingIndexedExperts(HummingExpertsBase):
 
 
 class HummingGroupedExperts(HummingExpertsBase):
+    def init_humming_moe(self):
+        super().init_humming_moe()
+        self._pack_mxfp4 = (
+            self.quant_config.pre_dispatch_mx and envs.VLLM_DSV41_PCP_AGRS_PACK_MX
+        )
+
     def _prequantizes_dispatch_activation(self) -> bool:
         return (
             self.quant_config.pre_dispatch_mx
@@ -1074,16 +1081,33 @@ class HummingGroupedExperts(HummingExpertsBase):
             # to hold the permuted hidden states.
             permuted_hidden_states = buffers["quanted_gate_up_input"]
             assert permuted_hidden_states.dtype == hidden_states.dtype
-            hidden_states, a1q_scale, expert_offsets, inv_perm, _ = moe_permute(
-                hidden_states=hidden_states,
-                a1q_scale=a1q_scale,
-                topk_ids=topk_ids,
-                n_expert=global_num_experts,
-                n_local_expert=self.num_experts,
-                expert_map=expert_map,
-                permuted_hidden_states=permuted_hidden_states,
-                scratch=scratch,
-            )
+            if (
+                self._pack_mxfp4
+                and scratch is not None
+                and expert_map is not None
+                and topk_ids.shape == (hidden_states.size(0), 6)
+                and hidden_states.size(0) > 0
+                and hidden_states.size(1) == 2560
+            ):
+                hidden_states, a1q_scale, expert_offsets, inv_perm = moe_permute_mxfp4(
+                    hidden_states,
+                    a1q_scale,
+                    topk_ids,
+                    expert_map,
+                    permuted_hidden_states,
+                    scratch,
+                )
+            else:
+                hidden_states, a1q_scale, expert_offsets, inv_perm, _ = moe_permute(
+                    hidden_states=hidden_states,
+                    a1q_scale=a1q_scale,
+                    topk_ids=topk_ids,
+                    n_expert=global_num_experts,
+                    n_local_expert=self.num_experts,
+                    expert_map=expert_map,
+                    permuted_hidden_states=permuted_hidden_states,
+                    scratch=scratch,
+                )
             scatter_idx = None
             num_valid_tokens = None
 

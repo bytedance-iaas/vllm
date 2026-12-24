@@ -343,6 +343,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_PCP_INPLACE_Q_ROPE: bool = False
     VLLM_DSV41_PCP_MHC_FUSED_INPUT: bool = False
     VLLM_DSV41_PCP_MHC_CACHED_POST: bool = False
+    VLLM_DSV41_PCP_AGRS_PACK_MX: bool = False
     VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE: bool = False
     VLLM_DSV41_PCP_ALIGN_REPLAY: bool = False
     VLLM_DSV41_PCP_REPLAY_OWNER_MOE: bool = False
@@ -2320,6 +2321,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_DSV41_PCP_MHC_CACHED_POST": lambda: (
         os.getenv("VLLM_DSV41_PCP_MHC_CACHED_POST") == "1"
+    ),
+    "VLLM_DSV41_PCP_AGRS_PACK_MX": lambda: (
+        os.getenv("VLLM_DSV41_PCP_AGRS_PACK_MX") == "1"
     ),
     "VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE": lambda: (
         os.getenv("VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE") == "1"
