@@ -100,6 +100,17 @@ logger = init_logger(__name__)
 MXFP4_BLOCK_SIZE = 32
 
 
+@cache
+def _sm120_ragged_indexer():
+    try:
+        from flashinfer.experimental import sm120_dsa_indexer
+    except ImportError:
+        return None
+    if not hasattr(sm120_dsa_indexer, "ragged_scratch_bytes"):
+        return None
+    return sm120_dsa_indexer
+
+
 def _assert_cutedsl_dcp_merge_supported(
     logits: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -859,6 +870,36 @@ def sparse_attn_indexer(
         prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None
         prefill_chunks = prefill_metadata.chunks
+        ragged = None
+        budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+        if (
+            use_fp4_cache
+            and topk_backend == "flashinfer"
+            and dcp_world_size == 1
+            and prefill_metadata.shardq_split is None
+            and candidate_blocks is None
+            and not candidate_write
+            and q_quant.shape[1:] in ((32, 64), (64, 64))
+            and weights.dtype == torch.float32
+            and 0 < topk_tokens <= 4096
+            and topk_indices_buffer[:, :topk_tokens].is_contiguous()
+            and current_platform.is_device_capability_family(120)
+        ):
+            ragged = _sm120_ragged_indexer()
+            full = prefill_metadata.whole_ragged_chunks
+            if (
+                ragged is not None
+                and full
+                and all(c.ragged_queries is not None for c in full)
+            ):
+                max_rows = max(c.token_end - c.token_start for c in full)
+                if (
+                    ragged.ragged_scratch_bytes(
+                        max_rows, topk_tokens, q_quant.shape[1], q_quant.device
+                    )
+                    <= budget
+                ):
+                    prefill_chunks = full
         prefill_kv_cache = kv_cache
         prefill_dcp_world_size = dcp_world_size
         indices = prefill_metadata.shardq_gather_indices
@@ -974,6 +1015,32 @@ def sparse_attn_indexer(
             if chunk.local_total_seq_lens == 0 or q_slice.shape[0] == 0:
                 logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
                 topk_indices.fill_(-1)
+            elif (
+                ragged is not None
+                and chunk.ragged_queries is not None
+                and ragged.ragged_scratch_bytes(
+                    q_slice.shape[0], topk_tokens, q_slice.shape[1], q_slice.device
+                )
+                <= budget
+            ):
+                bounds, offsets, ratio = chunk.ragged_queries
+                ragged.dsa_indexer_det_topk(
+                    q_slice.view(torch.int8),
+                    k_quant.view(torch.int8),
+                    prefill_weights[row_start:row_end],
+                    bounds,
+                    chunk.cu_seq_lens,
+                    q_scale=q_scale_slice,
+                    k_scale=k_scale,
+                    q_causal_offsets=offsets,
+                    ratio=ratio,
+                    max_seqlen_k=chunk.max_seqlen_k,
+                    top_k=topk_tokens,
+                    indices=topk_indices,
+                    return_scores=False,
+                )
+                # Full-context top-k is final (no DCP merge or logits to retain).
+                continue
             elif fused_mqa_topk and fused_mqa_topk_chunk(
                 chunk.max_seqlen_k,
                 k_quant.shape[0],

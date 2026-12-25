@@ -1368,3 +1368,96 @@ def test_prefill_query_subchunks_share_kv_and_clip_tail():
         assert part.token_to_seq is chunk.token_to_seq
         assert part.block_table is chunk.block_table
     assert slice_prefill_chunk_query(None, slice(0, 1)) is None
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(120), reason="SM120 MXFP4"
+)
+def test_ragged_prefill_causal_segments_and_slices():
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadata,
+        DeepseekV32IndexerPrefillMetadata,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
+    # Two requests sharing a batch; request 1's context and local Q start
+    # both fall between compression boundaries. Host lengths are upper bounds.
+    starts = torch.tensor([0, 3, 8], dtype=torch.int32)
+    lengths = starts.new_tensor([14, 21]).cuda()
+    table = starts.new_tensor([[1], [0]]).cuda()
+    args = (
+        starts.cuda(),
+        starts,
+        lengths,
+        lengths // 4,
+        starts.new_tensor([4, 6]),
+        table,
+        4,
+    )
+    whole = build_prefill_chunk_metadata(0, 2, *args, plan_ragged=True)
+    single = build_prefill_chunk_metadata(1, 2, *args, plan_ragged=True)
+    assert whole is not None and single is not None
+    window = slice_prefill_chunk_query(single, slice(2, 5))
+    assert window is not None and window.ragged_queries is not None
+    assert window.ragged_queries[0].tolist() == [0, 3]
+    assert window.ragged_queries[1].tolist() == [18]
+    partial = slice_prefill_chunk_query(whole, slice(2, 5))
+    assert partial is not None and partial.ragged_queries is None
+    positioned = build_prefill_chunk_metadata(
+        0,
+        2,
+        *args,
+        positions=starts.new_tensor([9, 12, 13, 12, 14, 16, 18, 20]).cuda(),
+        plan_ragged=True,
+    )
+    assert positioned is not None and positioned.ragged_queries is None
+
+    cfg = VllmConfig()
+    batch = DeepseekV32IndexerMetadata(
+        seq_lens=lengths,
+        max_seq_len=21,
+        slot_mapping=starts.new_zeros(8).cuda(),
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_prefills=2,
+        num_prefill_tokens=8,
+        prefill=DeepseekV32IndexerPrefillMetadata([whole]),
+    )
+    cache = torch.zeros(2, 64, 68, dtype=torch.uint8, device="cuda")
+    cache.view(2, -1)[:, 64 * 64 :] = 127
+    q = cache.new_full((8, 32, 64), 0x22)
+    scale = table.new_full((8, 32), 0x7F7F7F7F)
+    weights = torch.ones((8, 32), device="cuda")
+    out = table.new_full((8, 512), -2)
+    init_workspace_manager(q.device)
+    try:
+        with set_current_vllm_config(cfg), set_forward_context({"indexer": batch}, cfg):
+            result = sparse_indexer.sparse_attn_indexer(
+                q,
+                "indexer",
+                cache,
+                q,
+                scale,
+                None,
+                weights,
+                128,
+                None,
+                512,
+                128,
+                128,
+                10,
+                out,
+                True,
+                False,
+                False,
+                "",
+                use_fp4_cache=True,
+                topk_backend="flashinfer",
+            )
+        assert result is out
+        for row, visible in zip(out.tolist(), [3, 3, 3, 4, 4, 4, 5, 5], strict=True):
+            assert sorted(row) == [-1] * (512 - visible) + list(range(visible))
+    finally:
+        reset_workspace_manager()
