@@ -62,8 +62,23 @@ class DFlashSpeculator(DraftModelSpeculator):
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
         vllm_config = copy.copy(vllm_config)
+        # Attention is replicated, but the draft MoE still loads on the
+        # physical target EP group. Only drop EPLB from this execution view.
+        enable_eplb = parallel_config.enable_eplb
+        eplb_config = parallel_config.eplb_config
+        if (
+            enable_eplb
+            and parallel_config.prefill_context_parallel_size > 1
+            and parallel_config.tensor_parallel_size == 1
+            and parallel_config.data_parallel_size == 1
+            and speculative_config.use_dspark()
+        ):
+            enable_eplb = False
+            eplb_config = replace(eplb_config, num_redundant_experts=0)
         vllm_config.parallel_config = replace(
             parallel_config,
+            enable_eplb=enable_eplb,
+            eplb_config=eplb_config,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=speculative_config.draft_decode_context_parallel_size,
         )
