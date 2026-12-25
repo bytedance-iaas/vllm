@@ -322,6 +322,7 @@ def test_sm120_packed_attention_selection(case, monkeypatch):
     elif case == "decode":
         config.parallel_config.prefill_context_parallel_size = 1
         config.parallel_config.data_parallel_size = 32
+    assert config.supports_dsv41_sm120_packed_pcp is (case in ("producer", "page"))
     assert config.is_dsv41_sm120_packed_pcp_producer is (case == "producer")
     if case in ("decode", "producer"):
         assert _select_dsv4_attn_cls(config) is DeepseekV4FlashInferSM120Attention
