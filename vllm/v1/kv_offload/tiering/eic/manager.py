@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Scheduler-side secondary tier for complete PCP EIC v5 pages."""
 
+import os
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -261,7 +262,101 @@ class EicTierManager(SecondaryTierManager):
             )
             if self._lookup is not None:
                 stack.callback(self._lookup.shutdown)
+            self._probes: dict[Future[list[OffloadKey]], ReqContext] = {}
+            self._probe_limit = min(max_lookup_keys, max(16, 2 * read_lanes))
+            self._max_lookup_keys = max_lookup_keys
+            self._probe_client = None
+            self.reclaim_idle = os.getenv("EIC_ADMISSION_RECLAIM_IDLE") == "1"
+            if (
+                self._cost
+                and self._window
+                and read_lanes > 1
+                and os.getenv("EIC_ADMISSION_PROMOTION") == "1"
+            ):
+                self._probe_client = client()
+                self._prober = stack.enter_context(ThreadPoolExecutor(1, "eic_prefix"))
             self._resources = stack.pop_all()
+
+    def accepts_admission(self, length: int) -> bool:
+        pages = (length - 1) // 128
+        return (
+            self._probe_client is not None
+            and length >= self.read_min
+            and 0 < pages <= self._max_lookup_keys
+            and (
+                self._budget is None
+                or pages * self.pages.payload_bytes <= self._budget.capacity_bytes // 2
+            )
+        )
+
+    def offer_admission(self, context: ReqContext, keys: list[OffloadKey]) -> None:
+        if (
+            not self.accepts_admission(context.num_prompt_tokens or 0)
+            or len(self._probes) >= self._probe_limit
+        ):
+            return
+        client = self._probe_client
+        assert client is not None
+
+        def prefix() -> list[OffloadKey]:
+            deadline = time.monotonic() + 0.25
+            for start in range(0, len(keys), self.lookup_batch):
+                batch = keys[start : start + self.lookup_batch]
+                hits = client.request(
+                    "exist",
+                    [self.pages.key(k) for k in batch],
+                    deadline,
+                    retry_transient=True,
+                )
+                if False in hits:
+                    return keys[: start + hits.index(False)]
+            return keys
+
+        self._probes[self._prober.submit(prefix)] = context
+
+    def promote_ready(
+        self,
+        staged: int,
+        allocate: Callable[[ReqContext, list[OffloadKey]], TransferJob | None],
+    ) -> None:
+        if not self._probes:
+            return
+        reads = sum(t.job.is_promotion for t, _ in self._pending.values()) + len(
+            self._retired
+        )
+        if reads + staged >= self.read_limit - 1:
+            return
+        assert self._window is not None and self._cost is not None
+        for future, context in list(self._probes.items()):
+            if not future.done():
+                continue
+            with self._window.admission_slot() as granted:
+                if not granted:
+                    return
+                del self._probes[future]
+                if future.cancelled():
+                    continue
+                try:
+                    keys = future.result()
+                except Exception as exc:
+                    logger.debug(
+                        "EIC admission lookup unavailable: %s", type(exc).__name__
+                    )
+                    continue
+                if (
+                    not keys
+                    or self._missing.get(context.req_id)
+                    or any(
+                        t.job.is_promotion and t.job.req_context is context
+                        for t, _ in self._pending.values()
+                    )
+                    or not self._cost.budgets(len(keys), 128 * len(keys), reads)[1]
+                ):
+                    continue
+                job = allocate(context, keys)
+                if job is not None:
+                    self.submit_load(job)
+                    return
 
     def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
         return SecondaryTierRequestContext(
@@ -294,6 +389,9 @@ class EicTierManager(SecondaryTierManager):
     def on_request_finished(self, req_context: ReqContext) -> None:
         if self._lookup is not None:
             self._lookup.cleanup(req_context.req_id)
+        for future, context in tuple(self._probes.items()):
+            if context is req_context and future.cancel():
+                del self._probes[future]
         self._missing.pop(req_context.req_id, None)
         for transfer, _ in self._pending.values():
             if (
@@ -358,7 +456,13 @@ class EicTierManager(SecondaryTierManager):
 
             if load:
                 assert self._window is not None
-                self._window.run(len(pairs), width, transfer.deadline, copy)
+                self._window.run(
+                    len(pairs),
+                    width,
+                    transfer.deadline,
+                    copy,
+                    speculative=job.speculative,
+                )
             else:
                 assert self._writer is not None
                 for start in range(0, len(pairs), width):
@@ -420,13 +524,17 @@ class EicTierManager(SecondaryTierManager):
                 else None,
             )
         if allowed and self._budget is not None:
-            lease = self._budget.reserve(len(job.keys) * self.pages.payload_bytes)
+            size = len(job.keys) * self.pages.payload_bytes
+            reserve = (
+                max(size, self._budget.capacity_bytes // 4) if job.speculative else 0
+            )
+            lease = self._budget.reserve(size, reserve_bytes=reserve)
             if lease is None:
                 allowed = False
             else:
                 self._leases[job.job_id] = lease
         if not allowed:
-            if load:
+            if load and not job.speculative:
                 self._missing.setdefault(job.req_context.req_id, set()).update(job.keys)
             self._results.append(JobResult(job.job_id, False))
             return
@@ -508,7 +616,12 @@ class EicTierManager(SecondaryTierManager):
                 self._cost.observe(
                     result.transfer_bytes or 0, result.transfer_time or 0.0
                 )
-            if job.is_promotion and not result.success and not transfer.abandoned:
+            if (
+                job.is_promotion
+                and not job.speculative
+                and not result.success
+                and not transfer.abandoned
+            ):
                 missing = self._missing.setdefault(job.req_context.req_id, set())
                 missing.update(set(job.keys).difference(result.successful_keys or ()))
             elif (
@@ -529,9 +642,13 @@ class EicTierManager(SecondaryTierManager):
         return results
 
     def has_pending_work(self) -> bool:
-        return bool(self._pending or self._retired or self._results)
+        return bool(self._probes or self._pending or self._retired or self._results)
 
     def drain_jobs(self) -> None:
+        for probe in self._probes:
+            probe.cancel()
+        wait(self._probes)
+        self._probes.clear()
         wait([future for _, future in self._pending.values()] + list(self._retired))
         self._poll()
 

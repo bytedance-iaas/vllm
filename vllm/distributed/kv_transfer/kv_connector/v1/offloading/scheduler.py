@@ -900,7 +900,7 @@ class OffloadingConnectorScheduler:
         if boundary > request.shared_prefix_boundary:
             request.shared_prefix_boundary = boundary
 
-    def on_new_request(self, request: Request) -> None:
+    def on_new_request(self, request: Request) -> RequestOffloadState:
         """Called when a new request is added to the scheduler."""
         req_context = _create_req_context(request, self)
         req_status = RequestOffloadState(
@@ -919,6 +919,7 @@ class OffloadingConnectorScheduler:
         self._events_tracker.on_new_request(
             req_context, request, self.config.kv_group_configs
         )
+        return req_status
 
     def get_num_new_matched_tokens(
         self,

@@ -91,6 +91,7 @@ class TransferJob:
     is_promotion: bool
     req_context: ReqContext
     submit_time: float = field(default_factory=time.monotonic)
+    speculative: bool = False
 
 
 @dataclass(slots=True)

@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from queue import Empty, Queue
 
 from vllm.v1.kv_offload.tiering.eic.transport import RegisteredLane
@@ -30,9 +31,20 @@ class ReadWindow:
         with self._lock:
             self._jobs -= 1
 
-    def _borrow(self) -> RegisteredLane | None:
+    @contextmanager
+    def admission_slot(self) -> Iterator[bool]:
         with self._lock:
-            if self._jobs + self._borrowed >= self._count:
+            available = self._jobs + self._borrowed < self._count - 1
+            self._jobs += int(available)
+        try:
+            yield available
+        finally:
+            if available:
+                self.release()
+
+    def _borrow(self, spare: int = 0) -> RegisteredLane | None:
+        with self._lock:
+            if self._jobs + self._borrowed >= self._count - spare:
                 return None
             try:
                 lane = self._free.get_nowait()
@@ -52,6 +64,8 @@ class ReadWindow:
         width: int,
         deadline: float | None,
         copy: Callable[[RegisteredLane, int], None],
+        *,
+        speculative: bool = False,
     ) -> None:
         timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
         main = self._free.get(timeout=timeout)
@@ -61,7 +75,7 @@ class ReadWindow:
                 for start in starts:
                     copy(main, start)
                 return
-            self._run_parallel(main, starts, deadline, copy)
+            self._run_parallel(main, starts, deadline, copy, int(speculative))
         finally:
             self._free.put(main)
 
@@ -71,6 +85,7 @@ class ReadWindow:
         starts: Iterator[int],
         deadline: float | None,
         copy: Callable[[RegisteredLane, int], None],
+        spare: int,
     ) -> None:
         pending: dict[Future[None], RegisteredLane] = {}
         main_free = True
@@ -80,7 +95,7 @@ class ReadWindow:
                 while start is not None and (
                     deadline is None or time.monotonic() < deadline
                 ):
-                    lane = main if main_free else self._borrow()
+                    lane = main if main_free else self._borrow(spare)
                     if lane is None:
                         break
                     try:
