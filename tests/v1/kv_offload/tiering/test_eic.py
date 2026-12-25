@@ -613,3 +613,75 @@ def test_factory_stalled_window_falls_back_before_sdk_returns(
             release.set()
         tier.drain_jobs()
         assert event.is_set() and not list(tier.get_finished_jobs())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_admission_verified_prefix_between_steps(
+    eic_config, sdk_client, monkeypatch, cancel
+):
+    monkeypatch.setenv("EIC_ADMISSION_PROMOTION", "1")
+    keys = [make_offload_key(bytes([i]), 3) for i in range(7)]
+    context = _Prompt("early")
+    started, resume = threading.Event(), threading.Event()
+
+    def exist(names, opt):
+        started.set()
+        assert resume.wait(5)
+        return 1, SimpleNamespace(status_codes=[0, 0, 0, 0, 2, 0, 0])
+
+    def load(names, opt, buffers):
+        for ptr, size, _ in buffers.rows:
+            ctypes.memset(ptr, 37, size)
+        return 0, None, SimpleNamespace(status_codes=[0] * len(names))
+
+    sdk_client.storage.mexist.side_effect = exist
+    sdk_client.storage.mget.side_effect = load
+    spec = TieringOffloadingSpec(
+        replace(
+            mixed_config(),
+            engine_id=uuid.uuid4().hex,
+            extra_config=dict(
+                cpu_bytes_to_use=12 * 114688,
+                tier_poll_interval_s=0,
+                secondary_tiers=[
+                    eic_config
+                    | dict(
+                        read_lanes=2,
+                        batch_chunks=8,
+                        read_recompute_tokens_per_second=100,
+                    )
+                ],
+            ),
+        )
+    )
+    manager = spec.get_manager()
+    assert isinstance(manager, TieringOffloadingManager)
+    try:
+        manager.on_new_request(context)
+        manager.offer_admission(context, keys)
+        assert started.wait(5)
+        if cancel:
+            manager.on_request_finished(context)
+        resume.set()
+        if cancel:
+            manager.reset_cache()
+            manager.poll_tiers()
+            assert sdk_client.storage.mget.call_count == 0
+        else:
+            until = time.monotonic() + 5
+            while manager.primary_tier.lookup(keys[3], context) is not LookupResult.HIT:
+                assert time.monotonic() < until
+                manager.poll_tiers()
+            assert all(
+                manager.primary_tier.lookup(k, context) is LookupResult.HIT
+                for k in keys[:4]
+            )
+            assert all(
+                manager.primary_tier.lookup(k, context) is LookupResult.MISS
+                for k in keys[4:]
+            )
+            assert sdk_client.storage.mget.call_count == 1
+            manager.on_request_finished(context)
+    finally:
+        resume.set()
+        manager.shutdown()
