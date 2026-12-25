@@ -660,6 +660,7 @@ def test_admission_verified_prefix_between_steps(
         manager.on_new_request(context)
         manager.offer_admission(context, keys)
         assert started.wait(5)
+        assert not manager.admission_is_resident(context)
         if cancel:
             manager.on_request_finished(context)
         resume.set()
@@ -672,6 +673,7 @@ def test_admission_verified_prefix_between_steps(
             while manager.primary_tier.lookup(keys[3], context) is not LookupResult.HIT:
                 assert time.monotonic() < until
                 manager.poll_tiers()
+            assert manager.admission_is_resident(context)
             assert all(
                 manager.primary_tier.lookup(k, context) is LookupResult.HIT
                 for k in keys[:4]

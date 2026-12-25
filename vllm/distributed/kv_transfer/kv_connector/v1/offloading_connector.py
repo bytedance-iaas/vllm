@@ -208,14 +208,52 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
                 state.req_context, state.group_states[0].offload_keys[:pages]
             )
 
+    @cached_property
+    def _uses_admission_tier(self) -> bool:
+        manager = self.scheduler.manager
+        return (
+            isinstance(manager, TieringOffloadingManager)
+            and manager.admission_tier is not None
+        )
+
+    def fits_fresh_sync_load(self, request: Request, num_external_tokens: int) -> bool:
+        if not self._uses_admission_tier:
+            return False
+        config = self.scheduler.config
+        return (
+            0
+            < num_external_tokens * config.kv_bytes_per_token
+            <= config.sync_load_budget_bytes
+        )
+
+    def has_ready_serial_eic_load(
+        self, request: Request, *, selected_only: bool = False
+    ) -> bool:
+        return self._uses_admission_tier and self.scheduler.has_ready_serial_eic_load(
+            request
+        )
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
+    ) -> tuple[int | None, bool]:
+        return self.get_num_new_matched_tokens_for_step(
+            request, num_computed_tokens, None
+        )
+
+    def get_num_new_matched_tokens_for_step(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        max_sync_compute_tokens: int | None,
     ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(
             request,
             num_computed_tokens,
             max_num_new_tokens=self._max_loadable_tokens(request, num_computed_tokens),
+            max_sync_compute_tokens=(
+                max_sync_compute_tokens if self._uses_admission_tier else None
+            ),
         )
 
     def _max_loadable_tokens(
