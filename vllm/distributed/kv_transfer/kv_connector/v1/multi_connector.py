@@ -208,7 +208,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     temp_config,
                     role,
                     kv_cache_config,
-                    packed_pcp_producer=vllm_config.is_dsv41_sm120_packed_pcp_producer,
+                    # EngineCore projects block_size to the smallest cacheable
+                    # group. Offloading certifies the actual 128/64 groups.
+                    packed_pcp_producer=vllm_config.supports_dsv41_sm120_packed_pcp,
                 )
             else:
                 connector = connector_cls(temp_config, role, kv_cache_config)
