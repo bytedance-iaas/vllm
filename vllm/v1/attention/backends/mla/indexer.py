@@ -469,6 +469,8 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     max_local_total_seq_lens: int = 0
 
     pcp_deinterleave_idx: torch.Tensor | None = None
+    # (query boundaries, uncompressed causal offsets, compression ratio).
+    ragged_queries: tuple[torch.Tensor, torch.Tensor, int] | None = None
 
 
 class BuildPrefillChunkMetadataKernel(
@@ -737,6 +739,7 @@ class DeepseekV32IndexerPrefillMetadata:
     shardq_query_start_loc_cpu: torch.Tensor | None = None
     # The tokens' rows on the device, uploaded by the first layer to exchange.
     shardq_rows: torch.Tensor | None = None
+    whole_ragged_chunks: list[DeepseekV32IndexerPrefillChunkMetadata] | None = None
 
 
 @dataclass(slots=True)
@@ -1732,6 +1735,18 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             num_subchunks = Counter((r.start, r.stop) for r, _ in chunk_specs)
             whole: dict[tuple[int, int], DeepseekV32IndexerPrefillChunkMetadata | None]
             whole = {}
+            plan_ragged = (
+                self.indexer_uses_fp4
+                and self.dcp_world_size == 1
+                and split is None
+                and self.vllm_config.kernel_config.sparse_indexer_topk_backend
+                == "flashinfer"
+                and current_platform.is_device_capability_family(120)
+            )
+            whole_ragged_chunks: list[DeepseekV32IndexerPrefillChunkMetadata] | None
+            whole_ragged_chunks = (
+                [] if plan_ragged and len(num_subchunks) < len(chunk_specs) else None
+            )
             for req_slice, query_slice in chunk_specs:
                 pcp_plan = None
                 if req_idx is not None:
@@ -1765,7 +1780,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                         cp_kv_cache_interleave_size=self.compressed_cp_interleave_size,
                         pcp_plan=pcp_plan,
                         positions=positions,
+                        plan_ragged=plan_ragged,
                     )
+                    if whole_ragged_chunks is not None and metadata is not None:
+                        whole_ragged_chunks.append(metadata)
                     if shared:
                         whole[key] = metadata
                         metadata = slice_prefill_chunk_query(metadata, query_slice)
@@ -1779,6 +1797,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     if num_prefills > 0
                     else 0
                 ),
+                whole_ragged_chunks=whole_ragged_chunks,
                 shardq_gather_indices=shardq_gather_indices,
                 shardq_split=split,
                 shardq_query_start_loc_cpu=query_start_loc_cpu
@@ -2072,6 +2091,7 @@ def build_prefill_chunk_metadata(
     cp_kv_cache_interleave_size: int = 1,
     pcp_plan: PCPGlobalChunkPlan | None = None,
     positions: torch.Tensor | None = None,
+    plan_ragged: bool = False,
 ) -> DeepseekV32IndexerPrefillChunkMetadata | None:
     if pcp_plan is not None:
         total_seq_lens = pcp_plan.total
@@ -2182,6 +2202,21 @@ def build_prefill_chunk_metadata(
 
     pcp_deinterleave_idx = pcp_plan.deinterleave_idx if pcp_plan is not None else None
 
+    ragged_queries = None
+    if plan_ragged and positions is None and dcp_world_size == 1:
+        # Device lengths are exact; the CPU lengths can be upper bounds.
+        if qs_start == 0 and qs_stop == total_query_len:
+            offsets = uncompressed_seq_lens[start_idx:end_idx].to(torch.int64) - (
+                query_start_loc[1:] - query_start_loc[:-1]
+            )
+            ragged_queries = (query_start_loc, offsets, compress_ratio)
+        elif num_reqs == 1:
+            bounds = async_tensor_h2d([0, output_query_len], device, torch.int32)
+            offsets = uncompressed_seq_lens[start_idx:end_idx].to(torch.int64) - (
+                total_query_len - qs_start
+            )
+            ragged_queries = (bounds, offsets, compress_ratio)
+
     token_start = query_start_loc_cpu[start_idx].item()
     if query_slice is not None:
         token_end = token_start + qs_stop
@@ -2192,6 +2227,7 @@ def build_prefill_chunk_metadata(
 
     return DeepseekV32IndexerPrefillChunkMetadata(
         pcp_deinterleave_idx=pcp_deinterleave_idx,
+        ragged_queries=ragged_queries,
         cu_seqlen_ks=cu_seq_len_ks,
         cu_seqlen_ke=cu_seq_len_ke,
         cu_seq_lens=cu_seq_lens,
@@ -2220,8 +2256,16 @@ def slice_prefill_chunk_query(
     num_rows = chunk.token_end - chunk.token_start
     start = min(query_slice.start, num_rows)
     stop = min(query_slice.stop, num_rows)
+    ragged = chunk.ragged_queries
+    if ragged is not None and (start != 0 or stop != num_rows):
+        _, offsets, ratio = ragged
+        ragged = None
+        if chunk.num_reqs == 1:
+            bounds = async_tensor_h2d([0, stop - start], offsets.device, torch.int32)
+            ragged = (bounds, offsets + start, ratio)
     return replace(
         chunk,
+        ragged_queries=ragged,
         cu_seqlen_ks=chunk.cu_seqlen_ks[start:stop],
         cu_seqlen_ke=chunk.cu_seqlen_ke[start:stop],
         token_start=chunk.token_start + start,
