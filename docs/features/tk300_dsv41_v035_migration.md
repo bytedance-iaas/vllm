@@ -51,6 +51,8 @@ Humming、DeepGEMM 和 FlashInfer 的运行时分别来自固定的算子版本�
 | --- | --- |
 | `VLLM_TK300_IAAS_MEGA_MOE=1` | 允许满足 wheel 能力、EP32 拓扑和图准入的主模型及 DSpark 批次走 IAAS。IAAS 图直接用 EP 的 NCCL 进程组；`--all2all-backend` 可省略，显式配置时仍用于常规 MoE 路径。同步和异步 EPLB 均可启用。 |
 | `VLLM_TK300_HUMMING_PROJECTIONS=1` | 启用 patched Humming 的 MXFP8 projections；非目标布局和 shape 使用原 backend。 |
+| `VLLM_DSV41_WOA_MX=mxfp4` | 只在 Prefill 池选择 grouped WO-A：加载时将 checkpoint MXFP8 权重转为 MXFP4，运行时对 BF16 输入做 group-32 MXFP4 量化。需要提供 `GroupedProjection.prepare_mxfp4` 的 Humming 源码版本；原 Decode wheel 不含该入口。 |
+| `VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED=1` | 与上述 MXFP4 选项同开时，SM120 的八组 WO-A 直接写出 WO-B 所需的 token-major 布局，包括不满整块的尾段。两项均不需要在 Decode 池设置。 |
 | `VLLM_TK300_MHC_TUNING=1` | 启用 HC4/H5120 的 T32/T40 专用路径，缺相应能力走原 mHC。 |
 | `FLASHINFER_TK300_CAKE_TUNING=1` | 允许 FlashInfer 选择 Cake T32/T40 专用 kernel；混合 NVFP4 本身不依赖此开关。 |
 | `VLLM_TK300_FLASHINFER_CANDIDATE=1` | 启用满足 ABI 和形状要求的原生 candidate scorer。 |

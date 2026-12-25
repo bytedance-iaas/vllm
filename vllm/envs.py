@@ -332,6 +332,8 @@ if TYPE_CHECKING:
     VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION: bool = False
     VLLM_TK300_IAAS_MEGA_MOE: bool = False
     VLLM_TK300_HUMMING_PROJECTIONS: bool = False
+    VLLM_DSV41_WOA_MX: str = ""
+    VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED: bool = False
     VLLM_TK300_MHC_TUNING: bool = False
     VLLM_TK300_PEER_LM_HEAD: bool = False
     VLLM_TK300_FLASHINFER_CANDIDATE: bool = False
@@ -2299,6 +2301,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TK300_IAAS_MEGA_MOE": lambda: os.getenv("VLLM_TK300_IAAS_MEGA_MOE") == "1",
     "VLLM_TK300_HUMMING_PROJECTIONS": lambda: (
         os.getenv("VLLM_TK300_HUMMING_PROJECTIONS") == "1"
+    ),
+    "VLLM_DSV41_WOA_MX": env_with_choices("VLLM_DSV41_WOA_MX", "", ["", "mxfp4"]),
+    "VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED": lambda: (
+        os.getenv("VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED") == "1"
     ),
     "VLLM_TK300_MHC_TUNING": lambda: os.getenv("VLLM_TK300_MHC_TUNING") == "1",
     "VLLM_TK300_PEER_LM_HEAD": lambda: os.getenv("VLLM_TK300_PEER_LM_HEAD") == "1",
