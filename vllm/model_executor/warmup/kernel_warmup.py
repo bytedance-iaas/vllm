@@ -59,6 +59,7 @@ from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 if TYPE_CHECKING:
     from vllm.config import MultiModalConfig
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.gpu_worker import Worker
 
 logger = init_logger(__name__)
@@ -525,6 +526,21 @@ def _run_flashinfer_autotune_mm_encoder(runner: "GPUModelRunner") -> None:
         del outputs
 
 
+def _pcp_tuning_rows(
+    manager: "PCPManager",
+    num_tokens: int,
+    max_num_reqs: int,
+    decode_query_len: int,
+    context_window: int | None,
+) -> int:
+    """Cover both the rank-local target forward and the global draft projection."""
+    if not context_window:
+        return num_tokens
+    target = manager.get_profile_num_tokens(num_tokens, max_num_reqs, decode_query_len)
+    draft = min(num_tokens, max_num_reqs * context_window)
+    return (max(target, draft) + 127) // 128 * 128
+
+
 def _run_flashinfer_autotune_dummy_runs(
     runner: "GPUModelRunner", *, skip_attn: bool = False
 ) -> None:
@@ -537,6 +553,18 @@ def _run_flashinfer_autotune_dummy_runs(
         # Include its max M when building the autotune buckets.
         max_tuning_tokens = num_tokens
         speculator = runner.speculator
+        manager = getattr(runner, "pcp_manager", None)
+        if (
+            manager is not None
+            and runner.vllm_config.is_dsv41_full_prefill_pcp_mooncake
+        ):
+            max_tuning_tokens = _pcp_tuning_rows(
+                manager,
+                num_tokens,
+                runner.max_num_reqs,
+                runner.decode_query_len,
+                getattr(speculator, "context_window", None),
+            )
         if speculator is not None:
             num_query_per_req = speculator.num_query_per_req
             num_draft_reqs = min(
