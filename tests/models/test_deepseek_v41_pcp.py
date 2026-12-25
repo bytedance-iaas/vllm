@@ -61,8 +61,12 @@ def test_cache_specs_declare_tp_replication(cache_cls):
     not current_platform.is_cuda() or current_platform.device_count() < 8,
     reason="Requires eight CUDA GPUs",
 )
-@pytest.mark.parametrize("pp_size,dp_size", [(2, 1), (1, 2)], ids=["pp-pcp", "dp-pcp"])
-def test_pcp_generates_with_pipeline_or_data_parallelism(pp_size, dp_size):
+@pytest.mark.parametrize(
+    "pp_size,dp_size,dspark",
+    [(2, 1, False), (1, 2, False), (1, 2, True)],
+    ids=["pp-pcp", "dp-pcp", "dp-pcp-replicated-dspark"],
+)
+def test_pcp_generates_with_pipeline_or_data_parallelism(pp_size, dp_size, dspark):
     """PCP composes with PP or DP through real-weight serving and generation."""
     from tests.utils import RemoteOpenAIServer
 
@@ -79,6 +83,11 @@ def test_pcp_generates_with_pipeline_or_data_parallelism(pp_size, dp_size):
         --enable-chunked-prefill --no-enable-prefix-caching --no-swa-bounded-replay
         --enforce-eager --no-async-scheduling
     """.split()
+    if dspark:
+        args += [
+            "--speculative-config",
+            '{"method":"dspark","num_speculative_tokens":5}',
+        ]
     env: dict[str, str] = {}
     if pp_size > 1:
         env["VLLM_PP_LAYER_PARTITION"] = "14,26"

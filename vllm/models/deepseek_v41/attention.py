@@ -391,7 +391,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.layer_id = layer_id
 
         self.prefix = prefix  # Alias for compatibility with compressor
-        self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         self.hidden_size = config.hidden_size
         self.n_heads = config.num_attention_heads
         assert self.n_heads % tp_size == 0
@@ -434,6 +433,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.candidate_block_size = getattr(config, "candidate_block_size", 0)
 
         is_backbone = layer_id < config.num_hidden_layers
+        # DSpark attention is replicated even when its MoE uses the target EP group.
+        self.use_pcp = (
+            is_backbone
+            and vllm_config.parallel_config.prefill_context_parallel_size > 1
+        )
         self.is_kv_source = is_backbone and layer_id in self.kv_source_layers
         self.always_gathers_compressed_kv = self.is_kv_source
         self.is_index_source = is_backbone and layer_id in self.index_source_layers
@@ -677,7 +681,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         swa_bounded_replay = cache_config.swa_bounded_replay
         if (
             swa_bounded_replay
-            and vllm_config.parallel_config.prefill_context_parallel_size > 1
+            and self.use_pcp
             and not cache_config.enable_prefix_caching
         ):
             logger.warning_once("SWA bounded replay with PCP requires prefix caching.")
