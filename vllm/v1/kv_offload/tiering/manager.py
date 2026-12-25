@@ -100,6 +100,7 @@ class PendingPromotion:
 @dataclass(slots=True)
 class RequestState:
     req_context: ReqContext
+    admission_endpoints: tuple[OffloadKey, OffloadKey] | None = None
     pending_primary_stores: int = 0
     is_finished: bool = False
     request_level_tiers: set[int] | None = None
@@ -554,6 +555,19 @@ class TieringOffloadingManager(OffloadingManager):
         ):
             tier.offer_admission(context, keys)
 
+    def admission_is_resident(self, context: ReqContext) -> bool:
+        state = self._req_state.get(context.req_id)
+        return bool(
+            state is not None
+            and state.req_context is context
+            and not state.is_finished
+            and state.admission_endpoints is not None
+            and all(
+                self.primary_tier.lookup(k, context) is LookupResult.HIT
+                for k in state.admission_endpoints
+            )
+        )
+
     def _allocate_admission(
         self, context: ReqContext, keys: list[OffloadKey]
     ) -> TransferJob | None:
@@ -595,6 +609,7 @@ class TieringOffloadingManager(OffloadingManager):
             context,
             speculative=True,
         )
+        state.admission_endpoints = (keys[0], keys[-1])
         self._register_job(job, 0)
         self._request_load_sources.setdefault(context.req_id, {}).update(
             dict.fromkeys(missing, tier.cache_hit_source)
