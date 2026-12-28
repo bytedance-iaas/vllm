@@ -44,7 +44,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -72,6 +72,29 @@ def _trailing_context_rows(
     window_start = query_start_loc[1:] - keep
     kept_start = np.cumsum(keep) - keep
     return np.repeat(window_start - kept_start, keep) + np.arange(int(keep.sum()))
+
+
+def _pcp_draft_window(groups: list[KVCacheGroup], num_steps: int) -> int | None:
+    """Keep complete tail blocks for every DSpark layer on the producer."""
+    widths = []
+    for group in groups:
+        params = group.manager_config.params
+        if isinstance(params, DFlashSlidingWindowManager.Params):
+            tail = params.tail_tokens
+        elif (
+            type(params) is SlidingWindowManager.Params
+            and params.bounded_replay
+            and not group.prefix_cacheable
+            and params.sliding_window >= num_steps + 1
+        ):
+            # DeepseekV4SWACache uses the ordinary SWA manager. Each chunk
+            # writes the full live window, including pages sent to Decode.
+            # Retain a full verify as well for potentially rejected rows.
+            tail = params.sliding_window + num_steps
+        else:
+            return None
+        widths.append(tail + params.extra_retained_tokens + group.block_size - 1)
+    return max(widths, default=None)
 
 
 class DSparkSpeculator(DFlashSpeculator):
@@ -290,23 +313,11 @@ class DSparkSpeculator(DFlashSpeculator):
                 elif isinstance(params, SlidingWindowManager.Params):
                     tails.append(window + params.extra_retained_tokens)
             self.context_window = max(tails)
-        self._producer_window: int | None = None
-        if self._pcp_producer and draft_groups:
-            # DFlash does not back blocks before the scheduled tail. Preserve
-            # every row of its first (possibly partial) physical block too.
-            widths = []
-            for group in draft_groups:
-                params = group.manager_config.params
-                if not isinstance(params, DFlashSlidingWindowManager.Params):
-                    break
-                widths.append(
-                    params.tail_tokens
-                    + params.extra_retained_tokens
-                    + group.block_size
-                    - 1
-                )
-            else:
-                self._producer_window = max(widths)
+        self._producer_window = (
+            _pcp_draft_window(draft_groups, self.num_speculative_steps)
+            if self._pcp_producer
+            else None
+        )
         if self.context_window is not None or self._producer_window is not None:
             self._context_row_pool = UvaBufferPool(self.max_num_tokens, torch.int64)
 
