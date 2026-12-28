@@ -1229,3 +1229,30 @@ def test_parallel_config_manages_decode_sharding(
     )
 
     assert parallel_config.pcp_shard_decode_requests is expected
+
+
+@pytest.mark.cpu_test
+def test_pcp_tail_gather_preserves_order_with_empty_ranks():
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import _trailing_context_rows
+
+    starts = np.array([0, 2, 37, 50])
+    rows = _trailing_context_rows(starts, 4)
+    assert rows is not None
+    np.testing.assert_array_equal(rows, [0, 1, 33, 34, 35, 36, 46, 47, 48, 49])
+    restore = np.arange(50) * 3 % 64
+    shards = np.arange(64).reshape(8, 8)
+    parts = []
+    for rank in range(8):
+        plan = pcp_manager_module._compact_restore_indices(restore, rows, 8, 8, rank)
+        assert plan is not None
+        selection, positions = plan
+        parts.append(shards[rank, selection])
+    gathered = np.stack(parts)
+    assert gathered.shape[1] < 8
+    np.testing.assert_array_equal(gathered.ravel()[positions], restore[rows])
+    assert (
+        pcp_manager_module._compact_restore_indices(
+            np.arange(64), np.arange(8), 8, 8, 0
+        )
+        is None
+    )
