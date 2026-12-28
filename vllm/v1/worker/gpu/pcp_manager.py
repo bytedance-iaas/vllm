@@ -66,6 +66,29 @@ class RankSegment:
         return self.global_batch_slice.stop - self.global_batch_slice.start
 
 
+def _compact_restore_indices(
+    restore_idx: np.ndarray,
+    rows: np.ndarray,
+    local_width: int,
+    world_size: int,
+    rank: int,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Pack each rank to the same width and invert the rank grouping."""
+    owners, local_rows = np.divmod(restore_idx[rows], local_width)
+    counts = np.bincount(owners, minlength=world_size)
+    width = int(counts.max())
+    if not 0 < width < local_width:
+        return None
+    order = np.argsort(owners, kind="stable")
+    offsets = np.arange(len(rows)) - np.repeat(np.cumsum(counts) - counts, counts)
+    positions = np.empty_like(owners)
+    positions[order] = owners[order] * width + offsets
+    selection = np.zeros(width, dtype=np.int64)
+    owned = local_rows[owners == rank]
+    selection[: len(owned)] = owned
+    return selection, positions
+
+
 class PCPManager:
     """MRV2 PC batch manager.
 
@@ -108,6 +131,7 @@ class PCPManager:
         self._local_gather_idx: torch.Tensor | None = None
         self.draft_prefill_batch: InputBatch | None = None
         self._hidden_restore_idx: torch.Tensor | None = None
+        self._hidden_restore_idx_cpu: np.ndarray | None = None
         self._padded_gather_idx: torch.Tensor | None = None
         self._gathered_kv_write_mask: torch.Tensor | None = None
         self._pad_slot_id = torch.tensor(PAD_SLOT_ID, dtype=torch.int64, device=device)
@@ -442,6 +466,7 @@ class PCPManager:
                     dtype=np.int64,
                 )
 
+        self._hidden_restore_idx_cpu = hidden_restore_idx
         self._hidden_restore_idx = async_tensor_h2d(
             hidden_restore_idx, device=self.device
         )
@@ -972,9 +997,52 @@ class PCPManager:
             draft_logits.values[idx_mapping] = logits
 
     def restore_for_sampling(
-        self, hidden_states: torch.Tensor, aux_hidden_states: list[torch.Tensor] | None
+        self,
+        hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        *,
+        rows: np.ndarray | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor] | None, InputBatch]:
         assert self._global_batch is not None
+        restore_idx = self._hidden_restore_idx_cpu
+        local_width = hidden_states.shape[0]
+        if rows is not None and restore_idx is not None and local_width:
+            plan = _compact_restore_indices(
+                restore_idx, rows, local_width, self.pcp_world_size, self.pcp_rank
+            )
+            if plan is not None:
+                local_selection, packed_positions = plan
+                width = len(local_selection)
+                selection = async_tensor_h2d(local_selection, device=self.device)
+                positions = async_tensor_h2d(packed_positions, device=self.device)
+                targets = async_tensor_h2d(rows, device=self.device)
+                group = get_pcp_group()
+
+                def restore_selected(states: torch.Tensor) -> torch.Tensor:
+                    packed = states.index_select(0, selection)
+                    gathered = group.all_gather(packed, dim=0)
+                    restored = states.new_zeros((len(restore_idx), *states.shape[1:]))
+                    restored.index_copy_(
+                        0, targets, gathered.index_select(0, positions)
+                    )
+                    return restored
+
+                hidden_states = restore_selected(hidden_states)
+                if aux_hidden_states is not None:
+                    aux_hidden_states = [
+                        restore_selected(states) for states in aux_hidden_states
+                    ]
+                if self.pcp_rank == 0:
+                    logger.info_once(
+                        "PCP sampling restore used %d/%d logical rows and "
+                        "%d/%d rows per rank in the collective.",
+                        len(rows),
+                        len(restore_idx),
+                        width,
+                        local_width,
+                    )
+                return hidden_states, aux_hidden_states, self._global_batch
+
         hidden_states = self.restore_hidden_states(hidden_states)
         if aux_hidden_states is not None:
             aux_hidden_states = [

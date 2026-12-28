@@ -175,6 +175,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
 )
@@ -2463,8 +2464,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if local_window and not skip_restore:
             raise RuntimeError("PCP replay output requested after a write-only step")
         if self.pcp_manager is not None and not skip_restore:
+            sampling_rows = None
+            logprobs = self.prompt_logprobs_worker
+            if (
+                self._pcp_full_prefill
+                and type(self.speculator) is DSparkSpeculator
+                and num_spec_tokens == 0
+                and not input_batch.num_draft_tokens
+                and input_batch.logits_indices.numel() == input_batch.num_reqs
+                and self.batch_sharder is None
+                and self.aux_output_connector is None
+                and logprobs is not None
+                and not np.any(
+                    logprobs.uses_prompt_logprobs[input_batch.idx_mapping_np]
+                )
+                and not any(
+                    req_id in logprobs.token_id_scores for req_id in input_batch.req_ids
+                )
+            ):
+                sampling_rows = self.speculator.bounded_context_rows(input_batch)
             hidden_states, aux_hidden_states, input_batch = (
-                self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
+                self.pcp_manager.restore_for_sampling(
+                    hidden_states, aux_hidden_states, rows=sampling_rows
+                )
             )
 
         if can_skip:
