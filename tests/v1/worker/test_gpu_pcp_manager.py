@@ -1255,3 +1255,37 @@ def test_pcp_tail_gather_preserves_order_with_empty_ranks():
         )
         is None
     )
+
+
+@pytest.mark.cpu_test
+def test_pcp_tail_gather_dspark_mla_replay_blocks():
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashSlidingWindowManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import _pcp_draft_window
+
+    def group(params: Any, cacheable: bool = False) -> Any:
+        return SimpleNamespace(
+            manager_config=SimpleNamespace(params=params),
+            block_size=32,
+            prefix_cacheable=cacheable,
+        )
+
+    params = SlidingWindowManager.Params(sliding_window=128, bounded_replay=True)
+    mla = group(params)
+    assert _pcp_draft_window([mla], 5) == 128 + 5 + 31
+    assert _pcp_draft_window([group(params, True)], 5) is None
+    ordinary = group(SlidingWindowManager.Params(sliding_window=128))
+    assert _pcp_draft_window([mla, ordinary], 5) is None
+    assert _pcp_draft_window([mla], 128) is None
+    assert _pcp_draft_window([], 5) is None
+    dflash = group(
+        DFlashSlidingWindowManager.Params(
+            sliding_window=128,
+            num_speculative_tokens=5,
+            max_in_flight_steps=2,
+            extra_retained_tokens=1,
+        )
+    )
+    assert _pcp_draft_window([dflash, mla], 5) == 128 + 10 + 1 + 31
