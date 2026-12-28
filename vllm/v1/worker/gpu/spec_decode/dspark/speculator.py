@@ -318,23 +318,30 @@ class DSparkSpeculator(DFlashSpeculator):
             if self._pcp_producer
             else None
         )
+        self._discard_producer_window = (
+            self._producer_window
+            if all(not group.prefix_cacheable for group in draft_groups)
+            else None
+        )
         if self.context_window is not None or self._producer_window is not None:
             self._context_row_pool = UvaBufferPool(self.max_num_tokens, torch.int64)
 
     def can_discard_prefill_context(self, batch: InputBatch) -> bool:
         """Called on the global batch after ruling out observable target logits."""
+        # On a full PCP producer the runner invalidates all K=0 draft IDs.
+        # Stored logits have no consumer until a fresh proposal overwrites them.
+        window = self._discard_producer_window or self.context_window
         if (
             type(self) is not DSparkSpeculator
-            or self.context_window is None
-            or self.draft_logits is not None
+            or window is None
+            or (self.draft_logits is not None and not self._discard_producer_window)
             or self.acceptance_estimator is not None
             or self.draft_watermarker is not None
         ):
             return False
-        # set_attn includes the allocator rejection margin and excludes draft
-        # groups that must survive for prefix caching or producer transfer.
+        # Later chunks must rebuild even the oldest partial transfer block.
         end = batch.seq_lens_cpu_upper_bound.numpy()[: batch.num_reqs]
-        return bool(np.all(batch.prefill_len_np - end >= self.context_window))
+        return bool(np.all(batch.prefill_len_np - end >= window))
 
     def bounded_context_rows(self, input_batch: InputBatch) -> np.ndarray | None:
         """Keep only scheduled rows within each request's draft context window.
