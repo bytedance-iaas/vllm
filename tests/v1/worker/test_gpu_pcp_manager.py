@@ -127,6 +127,7 @@ def test_pcp_discard_dspark_context(lens, window, observer, expected):
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
     spec: Any = DSparkSpeculator.__new__(DSparkSpeculator)
+    spec._discard_producer_window = None
     spec.context_window = window
     spec.draft_logits = spec.acceptance_estimator = spec.draft_watermarker = None
     if observer:
@@ -134,6 +135,35 @@ def test_pcp_discard_dspark_context(lens, window, observer, expected):
     batch = SimpleNamespace(
         num_reqs=2,
         prefill_len_np=np.array(lens),
+        seq_lens_cpu_upper_bound=torch.tensor([16, 32, 999]),
+    )
+    assert spec.can_discard_prefill_context(batch) is expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "remaining,observer,expected",
+    [
+        (164, None, True),
+        (163, None, False),
+        (0, None, False),
+        (164, "acceptance_estimator", False),
+        (164, "draft_watermarker", False),
+    ],
+)
+def test_pcp_discard_dspark_producer(remaining, observer, expected):
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    spec: Any = DSparkSpeculator.__new__(DSparkSpeculator)
+    spec.context_window = None
+    spec._discard_producer_window = 164
+    spec.draft_logits = object()
+    spec.acceptance_estimator = spec.draft_watermarker = None
+    if observer:
+        setattr(spec, observer, object())
+    batch = SimpleNamespace(
+        num_reqs=2,
+        prefill_len_np=np.array([1024, 32 + remaining]),
         seq_lens_cpu_upper_bound=torch.tensor([16, 32, 999]),
     )
     assert spec.can_discard_prefill_context(batch) is expected
