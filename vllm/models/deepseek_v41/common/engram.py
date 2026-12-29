@@ -38,8 +38,10 @@ from vllm.distributed import (
     get_dp_group,
     get_engram_dp_group,
     get_engram_dp_size,
+    get_pcp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
 )
 from vllm.distributed.device_communicators.shm_broadcast import (
@@ -950,9 +952,14 @@ class DPSharedEngramStorage:
         return self._views
 
 
-def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
-    """Whether co-located DP replicas exist and can hold the full tables."""
-    if get_engram_dp_size() == 1:
+def can_share_engram_tables(
+    layout: EngramLayout, block_size: int = 32, *, pcp: bool = False
+) -> bool:
+    """Check co-location and capacity; explicit PCP sharing cannot fall back."""
+    group = get_pcp_group() if pcp else get_engram_dp_group()
+    if pcp and (group is None or group.world_size <= 1):
+        raise ValueError("PCP Engram sharing requires multiple replicas")
+    if not pcp and get_engram_dp_size() == 1:
         logger.warning_once(
             "Engram DP replicas are not co-located on one node; "
             "storing the offloaded tables per rank instead of sharing them."
@@ -961,12 +968,18 @@ def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
     num_bytes = sum(layout.num_embeddings) * (
         layout.row_bytes + layout.head_dim // block_size
     )
-    group = get_engram_dp_group()
     assert group is not None
     # Only the leader allocates, so every replica follows its check. /dev/shm
     # must fit even where cuMem will, since it is the fallback.
     error = _shm_shortfall(num_bytes) if group.rank_in_group == 0 else None
     error = group.broadcast_object(error)
+    if pcp:
+        # All TP shards must agree before any shared table is allocated.
+        if failures := gather_errors(get_tp_group(), error):
+            raise RuntimeError("Insufficient shared memory for Engram PCP: " + failures)
+        same_host = all(in_the_same_node_as(group.cpu_group, source_rank=0))
+        if gather_errors(get_tp_group(), None if same_host else "not co-located"):
+            raise ValueError("Engram PCP sharing requires same-host PCP replicas")
     if error is not None:
         logger.warning_once(
             "Sharding the offloaded Engram tables across DP replicas: %s", error
@@ -1038,6 +1051,7 @@ class ParallelEngramEmbedding(nn.Module):
         dp_shared_memory: bool = False,
         use_thp: bool = False,
         packed_fp4: bool = False,
+        pcp_shared_memory: bool = False,
     ) -> None:
         super().__init__()
         assert head_sizes and all(size > 0 for size in head_sizes)
@@ -1047,8 +1061,13 @@ class ParallelEngramEmbedding(nn.Module):
         self.row_bytes = dim // 2 if packed_fp4 else dim
         self.cpu_offload = cpu_offload
         self.dp_shared_memory = dp_shared_memory
+        self.pcp_shared_memory = pcp_shared_memory
         self.use_thp = use_thp
         self.dp_size = get_engram_dp_size()
+        if pcp_shared_memory and (
+            not cpu_offload or dp_shared_memory or use_thp or self.dp_size != 1
+        ):
+            raise ValueError("PCP shared storage requires private-DP CPU tables")
         if dp_shared_memory:
             if not cpu_offload:
                 raise ValueError("dp_shared_memory requires cpu_offload=True")
@@ -1143,7 +1162,7 @@ class ParallelEngramEmbedding(nn.Module):
                 / 1024**3,
                 "per rank"
                 if self._shared_memory is None
-                else "shared across DP replicas via "
+                else f"shared via {'PCP' if pcp_shared_memory else 'DP'} "
                 + (
                     ("HIP VMM" if current_platform.is_rocm() else "cuMem")
                     if self._shared_memory.huge_pages
@@ -1191,8 +1210,8 @@ class ParallelEngramEmbedding(nn.Module):
                 .view(rows, self.row_bytes),
                 buffer[values : values + rows * scale_dim].view(rows, scale_dim),
             )
-        if self.dp_shared_memory:
-            group = get_engram_dp_group()
+        if self.pcp_shared_memory or self.dp_shared_memory:
+            group = get_pcp_group() if self.pcp_shared_memory else get_engram_dp_group()
             assert group is not None
             storage = DPSharedEngramStorage(
                 self.part_num_embeddings,
@@ -1787,6 +1806,7 @@ class Engram(nn.Module):
             tuple(size for order in layout.primes[layer_hash_index] for size in order),
             cpu_offload=engram_config.cpu_offload,
             dp_shared_memory=bool(engram_config.dp_shared_memory),
+            pcp_shared_memory=engram_config.pcp_shared_memory,
             use_thp=engram_config.use_thp,
             packed_fp4=layout.packed_fp4,
         )
