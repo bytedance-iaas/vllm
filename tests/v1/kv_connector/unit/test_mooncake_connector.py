@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -42,6 +43,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     MooncakeXferMetadata,
     MooncakeXferResponse,
     MooncakeXferResponseStatus,
+    PCPMooncakeConnectorWorker,
+    PCPMooncakeMetadata,
     PullReqMeta,
     SendBlockMeta,
     TransferRegion,
@@ -1507,6 +1510,153 @@ async def test_receive_kv_selects_remote_pp_workers(
         assert seen_addrs == expected_addrs
         assert pull_metas["d-req-1"].pull_tasks_count == 0
         decode_worker.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_pcp_early_publication_requires_all_retired_writers(asynchronous, monkeypatch):
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens = {"live": 8}
+    meta = PCPMooncakeMetadata(output)
+    meta.reqs_to_send = {
+        "retired": ("x1", [[3]]),
+        "other": ("x2", [[4]]),
+        "new": ("x3", []),
+    }
+    meta.terminal_steps = {"retired": 2, "other": 1}
+    worker = PCPMooncakeConnectorWorker.__new__(PCPMooncakeConnectorWorker)
+    worker._history = deque(
+        [
+            (1, ("other", "retired"), "first"),
+            (2, ("retired",), "second"),
+            (3, ("live",), "last"),
+        ]
+    )
+    worker._published = None
+    worker._last_writer_step = 3
+    worker._history_lock = threading.Lock()
+    worker._reserved = {}
+    submit = MagicMock()
+    monkeypatch.setattr(worker, "_submit", submit)
+    worker.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=asynchronous)
+    )
+    worker.try_early_publish(meta)
+    worker.try_early_publish(meta)
+    submit.assert_called_once_with(meta, "second" if asynchronous else "last")
+    # The live batch still records its own DSpark fence without submitting twice.
+    meta.writer_step = 4
+    with patch.object(torch.cuda, "Event") as event:
+        worker.publish_after_forward(meta)
+        event.return_value.record.assert_called_once_with()
+        assert worker._history[-1] == (4, ("live",), event.return_value)
+    assert submit.call_count == 1 and worker._published is None
+    if asynchronous:
+        meta.terminal_steps["retired"] = 1
+        assert meta.committed_fence(worker._history, asynchronous=True) is None
+        meta.terminal_steps["retired"] = 2
+    del meta.terminal_steps["other"]
+    assert meta.committed_fence(worker._history, asynchronous=asynchronous) is None
+    meta.terminal_steps["other"] = 1
+    meta.writers = ("other",)
+    assert meta.committed_fence(worker._history, asynchronous=asynchronous) is None
+
+
+@pytest.mark.cpu_test
+def test_pcp_read_ahead_holds_receipt_until_exact_bind(monkeypatch):
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    meta = PCPMooncakeMetadata(SchedulerOutput.make_empty())
+    meta.reqs_to_send = {"done": ("x", [[1, 2]]), "new": ("y", [])}
+    meta.terminal_steps = {"done": 8}
+    worker = PCPMooncakeConnectorWorker.__new__(PCPMooncakeConnectorWorker)
+    worker._history_lock = threading.Lock()
+    worker._history = deque([(8, ("done",), "fence")])
+    worker._reserved = {}
+    worker._held = set()
+    worker._published = None
+    worker._publications = deque()
+    worker.tp_rank = 0
+    worker.finished_sending_reqs = set()
+    worker.finished_recving_reqs = set()
+    worker.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True)
+    )
+    submit = MagicMock()
+    monkeypatch.setattr(worker, "_submit", submit)
+    meta.reqs_not_processed = {"aborted"}
+    worker.stage_committed(meta)
+    submit.assert_not_called()
+    meta.reqs_not_processed.clear()
+    worker.stage_committed(meta)
+    worker.stage_committed(meta)
+    sends, fence = submit.call_args.args
+    assert fence == "fence" and sends.reqs_to_send == {"done": ("x", [[1, 2]])}
+    assert "new" in meta.reqs_to_send
+    worker.finished_sending_reqs.update(("done", "unrelated"))
+    assert worker.get_finished() == ({"unrelated"}, None)
+    # Eviction between read-ahead and binding must not publish twice.
+    worker._history.clear()
+    worker.try_early_publish(PCPMooncakeMetadata(SchedulerOutput.make_empty()))
+    assert worker.get_finished() == (None, None)
+    worker.try_early_publish(meta)
+    assert worker.get_finished() == ({"done"}, None)
+    assert worker.get_finished() == (None, None)
+    assert meta.reqs_to_send == {"new": ("y", [])}
+    worker.publish_after_forward(meta)
+    assert submit.call_count == 2 and submit.call_args.args == (meta, None)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.asyncio
+@pytest.mark.parametrize("passive", [False, True])
+async def test_pcp_publication_waits_for_local_writes(passive):
+    worker = PCPMooncakeConnectorWorker.__new__(PCPMooncakeConnectorWorker)
+    worker._passive_pcp_replica = passive
+    worker._kv_lease_duration = 30
+    worker.finished_sending_reqs = set()
+    # Simulate a decoder-first pull for one of two retired producers.
+    record = SendBlockMeta("", "x1", [], asyncio.Event(), expire_time=0)
+    worker.reqs_need_send = {"x1": record}
+    retired = MooncakeConnectorMetadata()
+    retired.reqs_to_send = {"p1": ("x1", [[3]]), "p2": ("x2", [[4]])}
+    waiting = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def wait_for_writes():
+        loop.call_soon_threadsafe(waiting.set)
+        assert release.wait(5)
+
+    task = asyncio.create_task(
+        worker._publish(retired, SimpleNamespace(synchronize=wait_for_writes))
+    )
+    try:
+        await asyncio.wait_for(waiting.wait(), 5)
+        assert record.p_req_id == "p1" and record.expire_time == float("inf")
+        assert not record.ready.is_set()
+        assert not worker.finished_sending_reqs
+        aborted_record = worker.reqs_need_send["x2"]
+        abort = MooncakeConnectorMetadata()
+        abort.reqs_not_processed = {"x2"}
+        await worker._publish(abort, None)
+        assert aborted_record.ready.is_set() and "x2" not in worker.reqs_need_send
+        replacement = SendBlockMeta("p3", "x2", [], asyncio.Event())
+        worker.reqs_need_send["x2"] = replacement
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 5)
+
+    assert worker.reqs_need_send["x2"] is replacement and not replacement.ready.is_set()
+    if passive:
+        assert "x1" not in worker.reqs_need_send
+        assert worker.finished_sending_reqs == {"p1"}
+    else:
+        assert worker.finished_sending_reqs == set()
+        assert record.ready.is_set() and record.local_block_ids == [[3]]
+        assert time.perf_counter() < record.expire_time < float("inf")
 
 
 @pytest.mark.cpu_test

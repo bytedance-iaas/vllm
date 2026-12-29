@@ -312,9 +312,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         ret: list[tuple[type[KVConnectorBaseType], VllmConfig]] = []
         for ktc in ktcs:
             temp_config = copy.copy(vllm_config)
-            engine_id = ktc.get("engine_id", vllm_config.kv_transfer_config.engine_id)
             temp_config.kv_transfer_config = KVTransferConfig(
-                **ktc, engine_id=engine_id
+                **{"engine_id": vllm_config.kv_transfer_config.engine_id, **ktc}
             )
             ret.append(
                 (
@@ -409,6 +408,24 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def finish_forward(self) -> None:
         for c in self._connectors:
             c.finish_forward()
+
+    def get_committed_send_handler(
+        self,
+    ) -> Callable[[KVConnectorMetadata], None] | None:
+        handlers = [
+            (i, h)
+            for i, c in enumerate(self._connectors)
+            if (h := c.get_committed_send_handler()) is not None
+        ]
+        if len(handlers) != 1:
+            return None
+        index, handler = handlers[0]
+
+        def submit(metadata: KVConnectorMetadata) -> None:
+            assert isinstance(metadata, MultiKVConnectorMetadata)
+            handler(metadata.metadata[index])
+
+        return submit
 
     def reset_capture_state(self) -> None:
         for c in self._connectors:

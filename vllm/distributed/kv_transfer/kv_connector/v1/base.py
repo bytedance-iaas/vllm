@@ -383,6 +383,15 @@ class KVConnectorBase_V1(ABC):
         """Notify the connector that the model no longer reads this step's KV."""
         return
 
+    def get_committed_send_handler(
+        self,
+    ) -> Callable[[KVConnectorMetadata], None] | None:
+        """Optionally submit retired sends from a local MP input reader.
+
+        No loads or model work may run here. Hold receipts until normal binding.
+        """
+        return None
+
     def reset_capture_state(self) -> None:
         """Reset worker state mutated while capturing CUDA graphs."""
         return
