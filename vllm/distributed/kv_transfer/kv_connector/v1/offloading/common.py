@@ -97,6 +97,7 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
     jobs_to_flush: set[int] | None = None
     # False until every worker reported ready under async_init.
     offloading_enabled: bool = True
+    has_concurrent_compute: bool = False
 
 
 @dataclass

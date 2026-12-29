@@ -857,6 +857,11 @@ def test_segmented_region_maps_files_back_to_back(iid, monkeypatch):
     segments = regions[0]._segments
     try:
         assert [length // PAGE_SIZE for _, _, length in segments] == [4, 4, 2]
+        assert regions[0].mapped_segments == regions[1].mapped_segments
+        assert regions[0].mapped_segments == [
+            (os.stat(path).st_dev, os.stat(path).st_ino, offset, length)
+            for path, offset, length in segments
+        ]
         for rank, region in enumerate(regions):
             ranges = list(region.iter_worker_slot_ranges())
             first_row = rank * 5 // 2

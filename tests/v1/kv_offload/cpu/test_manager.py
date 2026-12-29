@@ -82,6 +82,32 @@ def to_keys(int_hashes: list[int]) -> list[OffloadKey]:
     return [to_key(i) for i in int_hashes]
 
 
+def test_lru_bulk_release_preserves_pin_counts_and_tail_order():
+    manager = make_cpu_manager(num_chunks=128)
+    store = partial(manager.prepare_store, trigger=StoreTrigger.ON_COMPUTE)
+    keys = to_keys(list(range(128)))
+    ctx = make_req_context("prefix")
+    for i, key in enumerate(keys):
+        ctx.set_offload_key_position(key, 128 * (i + 1))
+    assert store(keys, ctx) is not None
+    manager.complete_store(keys[::-1], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_load(keys, ctx)
+    manager.prepare_load(keys[1::2], ctx)
+    manager.on_request_finished(ctx)
+    manager.complete_load(keys, ctx)
+
+    # v0.35 partially admits stores. Only the 64 rows without a second
+    # reader may be evicted, in logical tail order rather than release order.
+    extra = to_keys(list(range(128, 193)))
+    result = store(extra, make_req_context("first"))
+    assert result is not None
+    assert result.evicted_keys == keys[::2][::-1]
+    assert result.keys_to_retry == extra[-1:]
+    manager.complete_load(keys[1::2], ctx)
+    result = store(extra[-1:], make_req_context("second"))
+    assert result is not None and result.evicted_keys == keys[-1:]
+
+
 def reuse_keys(manager: CPUOffloadingManager, keys: list[OffloadKey]) -> None:
     """Load ready keys in one finished request, recording a single access."""
     ctx = make_req_context("reuse")

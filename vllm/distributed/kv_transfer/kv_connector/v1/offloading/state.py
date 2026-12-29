@@ -110,6 +110,7 @@ class SchedulerOffloadConfig(NamedTuple):
     # Lookahead block hashes already cover positions past the computed tokens.
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
+    mixed_indexer_group_id: int | None = None
 
     @property
     def supports_handoff(self) -> bool:
@@ -237,7 +238,10 @@ class SchedulerOffloadConfig(NamedTuple):
             sync_load_budget_bytes=int(
                 spec.extra_config.get("sync_load_budget_bytes", 0)
             ),
-            kv_bytes_per_token=sum(
+            mixed_indexer_group_id=spec.config.mixed_indexer_group_id,
+            kv_bytes_per_token=spec.config.worker_kv_bytes_per_block // 128
+            if spec.config.mixed_indexer_group_id is not None
+            else sum(
                 kv_cache_config.kv_cache_groups[g.group_id].page_size_bytes
                 // g.tokens_per_block
                 for g in spec.config.groups
@@ -257,6 +261,15 @@ class RequestGroupState:
     # End (exclusive) of the chunks that the current complete-chunk lookup
     # confirmed as ready hits.
     lookup_hit_end_chunk_idx: int = 0
+    indexer_ids: list[int] = field(default_factory=list)
+
+    def indexer_pair(self, block_index: int) -> list[int]:
+        pair = self.indexer_ids[2 * block_index : 2 * block_index + 2]
+        return pair if len(pair) == 2 and all(pair) else []
+
+    def clear_blocks(self) -> None:
+        self.block_ids.clear()
+        self.indexer_ids.clear()
 
 
 @dataclass(slots=True)
@@ -344,6 +357,8 @@ class RequestOffloadState:
             self.config.kv_group_configs, self.group_states
         ):
             group_state.block_ids.extend(new_block_id_groups[group_config.group_idx])
+            if (idx := self.config.mixed_indexer_group_id) is not None:
+                group_state.indexer_ids.extend(new_block_id_groups[idx])
 
     def storable_chunks(
         self,
@@ -356,6 +371,10 @@ class RequestOffloadState:
         num_allocated_chunks = (
             len(group_state.block_ids) // self.config.blocks_per_chunk
         )
+        if self.config.mixed_indexer_group_id is not None:
+            num_allocated_chunks = min(
+                num_allocated_chunks, len(group_state.indexer_ids) // 2
+            )
         num_keyed_chunks = len(group_state.offload_keys)
         return min(num_chunks, num_allocated_chunks, num_keyed_chunks)
 

@@ -193,7 +193,28 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for connector_cls, temp_config in self._get_connector_classes_and_configs(
             vllm_config
         ):
-            self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
+            connector: KVConnectorBase_V1
+            child = temp_config.kv_transfer_config
+            if child is not None and child.get_from_extra_config(
+                "packed_pcp_single_copy_host", False
+            ):
+                from .offloading_connector import OffloadingConnector
+
+                if connector_cls is not OffloadingConnector:
+                    raise ValueError(
+                        "packed_pcp_single_copy_host requires OffloadingConnector"
+                    )
+                connector = OffloadingConnector(
+                    temp_config,
+                    role,
+                    kv_cache_config,
+                    # EngineCore projects block_size to the smallest cacheable
+                    # group. Offloading certifies the actual 128/64 groups.
+                    packed_pcp_producer=vllm_config.supports_dsv41_sm120_packed_pcp,
+                )
+            else:
+                connector = connector_cls(temp_config, role, kv_cache_config)
+            self._connectors.append(connector)
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
         assert vllm_config.kv_transfer_config is not None

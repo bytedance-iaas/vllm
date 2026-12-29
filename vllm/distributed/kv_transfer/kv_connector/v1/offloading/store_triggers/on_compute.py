@@ -196,6 +196,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             group_sizes: list[int] = []
             block_indices: list[int] = []
             src_block_ids: list[int] = []
+            indexer_ids: list[int] = []
             fenced_block_ids: list[int] = []
             deferred_fence_block_ids: list[int] = []
             for group_config, group_state, store_range in zip(
@@ -232,6 +233,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                         # chunk. The null GPU block is zeroed and can be copied
                         # safely; it must not be fenced as a live allocation.
                         src_block_ids.append(block_id)
+                        if self._config.mixed_indexer_group_id is not None:
+                            pair = group_state.indexer_pair(gpu_block_idx + i)
+                            assert len(pair) == 2
+                            indexer_ids.extend(pair)
+                            deferred_fence_block_ids.extend(pair)
                         num_group_blocks += 1
                         if block_id == 0:
                             continue
@@ -250,14 +256,15 @@ class OnComputeStoreHandler(StoreTriggerHandler):
 
             # the non-sliding window blocks will be watched only
             # when the request finishes
+            src_spec = GPULoadStoreSpec(
+                src_block_ids, group_sizes=group_sizes, block_indices=block_indices
+            )
+            if indexer_ids:
+                src_spec.set_indexer_blocks(indexer_ids)
             sink.add_job(
                 req_id,
                 ordered_keys_to_store,
-                GPULoadStoreSpec(
-                    src_block_ids,
-                    group_sizes=group_sizes,
-                    block_indices=block_indices,
-                ),
+                src_spec,
                 store_output.store_spec,
                 fenced_block_ids=fenced_block_ids or None,
                 deferred_fence_block_ids=deferred_fence_block_ids,

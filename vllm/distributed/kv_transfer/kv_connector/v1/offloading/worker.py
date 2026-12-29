@@ -17,6 +17,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.mixed_page import (
+    mixed_page_pointers,
+    register_mixed_page,
+)
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -28,6 +32,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    DevicePointers,
     GPULoadStoreSpec,
     LoadStoreSpec,
     OffloadingSpec,
@@ -81,6 +86,11 @@ class OffloadingConnectorWorker:
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         kv_cache_config = self.kv_cache_config
+        if self.spec.config.mixed_indexer_group_id is not None:
+            self._init_worker(
+                register_mixed_page(kv_caches, kv_cache_config.num_blocks)
+            )
+            return
         selected_group_ids = get_offloading_group_ids(kv_cache_config)
         selected_groups = tuple(
             kv_cache_config.kv_cache_groups[group_id] for group_id in selected_group_ids
@@ -240,6 +250,11 @@ class OffloadingConnectorWorker:
 
         self._init_worker(canonical_kv_caches)
 
+    def _resolve_pointers(self, spec: GPULoadStoreSpec) -> DevicePointers:
+        if self.spec.config.mixed_indexer_group_id is not None:
+            return mixed_page_pointers(spec, self._kv_caches)
+        return resolve_device_pointers(spec, self._kv_caches)
+
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
 
@@ -260,7 +275,7 @@ class OffloadingConnectorWorker:
         # Submit deferred stores from previous step (and jobs_to_flush above).
         for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
             assert isinstance(src_spec, GPULoadStoreSpec)
-            device_ptrs = resolve_device_pointers(src_spec, self._kv_caches)
+            device_ptrs = self._resolve_pointers(src_spec)
             success = self.worker.submit_store(job_id, device_ptrs, dst_spec)
             assert success
         self._unsubmitted_store_jobs.clear()
@@ -274,7 +289,7 @@ class OffloadingConnectorWorker:
             assert not metadata.store_jobs and not metadata.load_jobs
         for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
             assert isinstance(src_spec, GPULoadStoreSpec)
-            device_ptrs = resolve_device_pointers(src_spec, self._kv_caches)
+            device_ptrs = self._resolve_pointers(src_spec)
             success = self.worker.submit_store(job_id, device_ptrs, dst_spec)
             assert success
         self._unsubmitted_store_jobs.clear()
@@ -282,7 +297,7 @@ class OffloadingConnectorWorker:
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
-            device_ptrs = resolve_device_pointers(entry.dst_spec, self._kv_caches)
+            device_ptrs = self._resolve_pointers(entry.dst_spec)
             if entry.sync:
                 # Its request already runs this step: no finished_recving.
                 sync_job_ids.add(job_id)
@@ -291,6 +306,7 @@ class OffloadingConnectorWorker:
                     job_id, entry.src_spec, device_ptrs, expedited=True
                 )
             else:
+                device_ptrs.has_concurrent_compute = metadata.has_concurrent_compute
                 self._load_jobs[job_id] = entry.req_id
                 success = self.worker.submit_load(job_id, entry.src_spec, device_ptrs)
             assert success

@@ -69,7 +69,8 @@ def test_unpinned_cpu_to_gpu_uses_dma(monkeypatch: pytest.MonkeyPatch) -> None:
     ) is (ops.swap_blocks_batch)
 
 
-def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:
+@pytest.mark.parametrize("peer_state", ["disabled", "ready", "failed"])
+def test_worker_shutdown_releases_region_and_runs_both_handlers(peer_state) -> None:
     """Both directions drain before the worker releases its shared region."""
     worker = CPUOffloadingWorker.__new__(CPUOffloadingWorker)
     calls: list[str] = []
@@ -104,9 +105,24 @@ def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:
     worker._expedited_load_handler = expedited_load_handler
     worker._mmap_region = mmap_region
 
+    if peer_state != "disabled":
+        worker._peer = MagicMock(failed=peer_state == "failed")
+        worker._peer.close.side_effect = lambda: calls.append("ipc")
+    if peer_state == "failed":
+        with pytest.raises(RuntimeError, match="unretired"):
+            worker.shutdown()
+        assert calls == ["store", "load", "expedited_load"]
+        assert worker._mmap_region is mmap_region
+        return
     worker.shutdown()
 
-    assert calls == ["store", "load", "expedited_load", "region"]
+    assert calls == [
+        "store",
+        "load",
+        "expedited_load",
+        *(["ipc"] if peer_state == "ready" else []),
+        "region",
+    ]
     store_handler.shutdown.assert_called_once_with()
     load_handler.shutdown.assert_called_once_with()
     mmap_region.cleanup.assert_called_once_with()
@@ -237,7 +253,7 @@ def _submittable_handler(monkeypatch: pytest.MonkeyPatch, gpu_to_cpu: bool = Tru
     return handler
 
 
-def _submit(handler, job_id: int) -> bool:
+def _submit(handler, job_id: int, *, concurrent=False, **options) -> bool:
     device_ptrs = DevicePointers(
         ptrs=np.zeros(1, dtype=np.uint64),
         sizes=np.zeros(1, dtype=np.uint64),
@@ -246,7 +262,44 @@ def _submit(handler, job_id: int) -> bool:
         block_indices=(0,),
     )
     cpu_spec = CPULoadStoreSpec(block_ids=[0])
-    return handler.transfer_async(job_id, device_ptrs, cpu_spec)
+    device_ptrs.has_concurrent_compute = concurrent
+    return handler.transfer_async(job_id, device_ptrs, cpu_spec, **options)
+
+
+@pytest.mark.parametrize("mode", ["busy", "idle", "small", "rejected", "no-peer"])
+def test_expedited_restore_borrows_only_idle_peer_scratch(monkeypatch, mode):
+    regular = _submittable_handler(monkeypatch, gpu_to_cpu=False)
+    required = _submittable_handler(monkeypatch, gpu_to_cpu=False)
+    previous = MagicMock()
+    previous.end_event.query.return_value = mode != "busy"
+    regular._transfers.append(previous)
+    stage = regular._stager = MagicMock()
+    stage.large_enough.return_value = mode != "small"
+    stage.try_load.return_value = mode == "idle"
+    if mode == "no-peer":
+        stage.peer = None
+    required_stream, next_stream = MagicMock(), MagicMock()
+    required._stream_pool = [required_stream]
+    required._event_pool = [MagicMock(), MagicMock()]
+    _submit(required, 7, borrow_from=regular)
+    borrowed = mode in ("idle", "rejected")
+    assert stage.try_load.called is borrowed
+    assert required._swap_blocks_batch.called is (mode != "idle")
+    if stage.peer is not None:
+        assert stage.peer.agree.called is (mode == "busy")
+    assert previous.end_event.query.called is (mode not in ("small", "no-peer"))
+    required_stream.wait_event.assert_not_called()
+    previous.end_event.synchronize.assert_not_called()
+
+    # Even a rejected borrow may have staged a local stripe. The next
+    # regular DMA waits on the required end event and its own preceding job.
+    regular._stream_pool = [next_stream]
+    regular._event_pool = [MagicMock(), MagicMock()]
+    _submit(regular, 8, concurrent=True, priority=required)
+    assert [c.args[0] for c in next_stream.wait_event.call_args_list] == [
+        required._transfer_events[7],
+        previous.end_event,
+    ]
 
 
 def test_submit_failure_is_not_reported_until_stream_drains(
@@ -341,11 +394,15 @@ def test_submit_failure_propagates_when_the_end_event_cannot_be_recorded(
         _submit(handler, 7)
 
 
-def test_get_finished_reports_failure_when_event_query_raises() -> None:
+@pytest.mark.parametrize("peer_job", [False, True])
+def test_get_finished_reports_failure_when_event_query_raises(peer_job) -> None:
     """A device error latched after submit surfaces at poll time, not as a raise."""
     handler = _bare_handler()
     failing = MagicMock()
     failing.end_event.query.side_effect = RuntimeError("device lost")
+    from vllm.v1.kv_offload.cpu.peer_staging import PeerPageExchange
+
+    failing.peer = PeerPageExchange(None, 0, (0, 1), None) if peer_job else None
     failing.job_id = 3
     ready = MagicMock()
     ready.job_id = 4
@@ -356,6 +413,11 @@ def test_get_finished_reports_failure_when_event_query_raises() -> None:
     handler._transfers.extend([failing, ready])
     handler._transfer_events = {3: failing.end_event, 4: ready.end_event}
 
+    if peer_job:
+        with pytest.raises(RuntimeError, match="restart required"):
+            handler.get_finished()
+        assert failing.peer.failed and handler._transfers[0] is failing
+        return
     results = handler.get_finished()
 
     assert [(r.job_id, r.success) for r in results] == [(3, False), (4, True)]
