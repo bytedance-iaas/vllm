@@ -29,6 +29,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kNvfp4Dynamic,
 )
+from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_humming
 
 # make_humming_moe_quant_config stores per-sublayer humming LayerConfigs but the
@@ -85,6 +86,210 @@ def test_humming_bf16_input_schema_is_unquantized():
         input_schema_to_quant_key(HummingInputSchema(), param_dtype=torch.bfloat16)
         is None
     )
+
+
+@pytest.fixture
+def mx_config():
+    pytest.importorskip("humming")
+    from vllm.model_executor.layers.quantization.utils.humming import (
+        make_humming_moe_quant_config,
+    )
+    from vllm.utils.humming import LayerConfig, dtypes
+
+    layer = LayerConfig(
+        sm_version=120,
+        shape_k=5120,
+        shape_n=4608,
+        a_dtype=dtypes.float4e2m1,
+        b_dtype=dtypes.float4e2m1,
+        c_dtype=dtypes.bfloat16,
+        as_dtype=dtypes.float8e8m0,
+        bs_dtype=dtypes.float8e8m0,
+        input_quant_mode="dynamic_group",
+        input_scale_group_size=32,
+        weight_scale_type="group",
+        weight_scale_group_size=32,
+    )
+    return make_humming_moe_quant_config(
+        quant_dtype="float4e2m1",
+        weight_dtype="float4e2m1",
+        humming_configs={"w13": layer, "w2": layer},
+    )
+
+
+@pytest.mark.parametrize(
+    "profile", ["producer", "decode", "disabled", "indexed", "bf16"]
+)
+def test_mx_dispatch_is_only_enabled_for_grouped_pcp(profile, mx_config, monkeypatch):
+    from types import SimpleNamespace
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.quantization.utils.humming import moe
+    from vllm.utils.humming import dtypes
+
+    conf = make_dummy_moe_config(hidden_dim=5120)
+    parallel = conf.moe_parallel_config
+    parallel.pcp_size = parallel.ep_size = 8
+    parallel.use_ep = True
+    parallel.all2all_backend = "allgather_reducescatter"
+    monkeypatch.setenv(
+        "VLLM_HUMMING_MXFP8_EP_PREQUANTIZE", str(int(profile != "disabled"))
+    )
+    monkeypatch.setenv(
+        "VLLM_HUMMING_MOE_GEMM_TYPE", "indexed" if profile == "indexed" else "grouped"
+    )
+    monkeypatch.setattr(
+        moe,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(is_dsv41_full_prefill_pcp_mooncake=profile != "decode"),
+    )
+    monkeypatch.setattr(
+        moe,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True, is_device_capability=lambda sm: sm == 120
+        ),
+    )
+    if profile == "bf16":
+        from dataclasses import replace
+
+        mx_config.w1_humming_config = replace(
+            mx_config.w1_humming_config,
+            a_dtype=dtypes.bfloat16,
+            as_dtype=None,
+            input_quant_mode="none",
+            input_scale_group_size=0,
+        )
+    assert moe._use_pcp_mx_dispatch(conf, mx_config) == (profile == "producer")
+
+
+@pytest.mark.parametrize("rows", [0, 1, 33])
+def test_mx_gather_keeps_native_scale_words(rows, mx_config, monkeypatch):
+    import vllm.utils.humming as hm
+    from vllm.model_executor.layers.fused_moe.prepare_finalize import naive_dp_ep as pf
+
+    inputs = torch.empty(rows, 5120, dtype=torch.bfloat16)
+    values = torch.arange(rows, dtype=torch.uint8)[:, None].expand(rows, 2560)
+    scales = torch.arange(rows * 40, dtype=torch.int32).view(rows, 40)
+
+    def pack(config, *, inputs, layout):
+        assert rows and layout == "normal" and config is mx_config.w1_humming_config
+        return values, scales, None
+
+    monkeypatch.setattr(hm, "may_process_input", pack)
+    mx_config.pre_dispatch_mx = True
+    packed, gathered, _ = pf._quantize_and_setup_dispatch(inputs, mx_config)
+    assert torch.equal(packed, values) and packed.is_contiguous()
+    assert torch.equal(
+        pf._unwrap_scale_and_prepare_for_moe(gathered, mx_config), scales
+    )
+    deferred, extras, scale = pf._quantize_and_setup_dispatch(inputs, mx_config, True)
+    assert deferred is inputs and extras is None and scale is None
+    if rows:
+        monkeypatch.setattr(
+            hm,
+            "may_process_input",
+            lambda *a, **kw: (values, scales.view(torch.uint8), None),
+        )
+        with pytest.raises(ValueError, match="dispatch pack"):
+            pf._quantize_and_setup_dispatch(inputs, mx_config)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(120), reason="needs SM120"
+)
+def test_mx_dispatch_permutation_matches_quantizing_expert_rows(mx_config):
+    from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import moe_permute
+
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    x = torch.randn(33, 5120, device="cuda", dtype=torch.bfloat16, generator=gen)
+    ids = torch.arange(66, device="cuda", dtype=torch.int32).view(33, 2) % 3
+    values, scales = mx_config.quantize_mx_for_dispatch(x)
+    permuted, words, _, _, indices = moe_permute(values, scales, ids, 3)
+    expected, expected_words = mx_config.quantize_mx_for_dispatch(x[indices // 2])
+    assert torch.equal(permuted, expected)
+    assert torch.equal(words, expected_words)
+
+
+def test_active_mxfp4_empty_buffers():
+    from vllm.models.deepseek_v41.nvidia.ops.active_mxfp4 import active_silu_mxfp4
+
+    x = torch.empty((0, 4608), dtype=torch.bfloat16)
+    y = torch.empty((0, 1152), dtype=torch.uint8)
+    s = torch.empty((0, 18), dtype=torch.int32)
+    n = torch.zeros(1, dtype=torch.int32)
+    out, scales, secondary = active_silu_mxfp4(x, y, n, start=n, scales=s)
+    assert out is y and scales is s and secondary is None
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability(120)
+    or not has_humming(),
+    reason="Requires Humming on SM120",
+)
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_active_silu_mxfp4(dtype: torch.dtype) -> None:
+    from humming import ops
+
+    from vllm.model_executor.layers.fused_moe.activation import (
+        ApplyMoEActivationConfig,
+        MoEActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils.humming.activation import (
+        get_humming_activation,
+    )
+    from vllm.models.deepseek_v41.nvidia.ops.active_mxfp4 import active_silu_mxfp4
+    from vllm.utils.humming import InputQuantizationMode, dtypes
+
+    gen = torch.Generator(device="cuda").manual_seed(987)
+    x = torch.randn((4097, 4608), dtype=torch.bfloat16, device="cuda", generator=gen)
+    x[::7, :2304] = 11
+    x[::5, 2304:] = -11
+    x[::11, 2304::2] = -0.0
+    x[1, :2304:2] = -88.0
+    x[2, :2304:2] = -0.0
+    x[3] = 0
+    x[7].fill_(1e-18)
+    y = torch.empty((len(x), 1152), dtype=torch.uint8, device=x.device)
+    act = get_humming_activation(
+        MoEActivation.SILU, ApplyMoEActivationConfig(clamp_limit=10.0)
+    )
+    for n in (0, 1, 77, 3071, len(x)):
+        valid = torch.tensor([n], device=x.device, dtype=dtype)
+        y.fill_(129)
+        out, scales, secondary = active_silu_mxfp4(x, y, valid)
+        assert out.data_ptr() == y.data_ptr()
+        assert scales.dtype == torch.int32 and scales.shape == (len(x), 18)
+        assert secondary is None
+        assert torch.all(y[n:] == 129)
+        if n:
+            ref, ref_scales, _ = ops.process_input(
+                inputs=x,
+                outputs=torch.empty_like(y),
+                quant_mode=InputQuantizationMode.DynamicGroup.value,
+                quant_dtype=dtypes.float4e2m1.dtype_str,
+                quant_group_size=32,
+                group_scale_dtype=dtypes.float8e8m0.dtype_str,
+                num_valid_tokens=valid,
+                **act,
+            )
+            assert torch.equal(out[:n], ref[:n])
+            assert torch.equal(scales[:n], ref_scales[:n])
+        # The second projection may overwrite the first part of its input.
+        # Starting at a device offset has to leave that part untouched.
+        begin = n // 2
+        start = torch.tensor([begin], dtype=dtype, device=x.device)
+        dst = torch.full_like(y, 19)
+        factors = torch.full_like(scales, 31)
+        result, sf, _ = active_silu_mxfp4(x, dst, valid, start=start, scales=factors)
+        assert (
+            result.data_ptr() == dst.data_ptr() and sf.data_ptr() == factors.data_ptr()
+        )
+        assert (dst[:begin] == 19).all() and (factors[:begin] == 31).all()
+        assert (dst[n:] == 19).all() and (factors[n:] == 31).all()
+        assert torch.equal(dst[begin:n], out[begin:n])
+        assert torch.equal(factors[begin:n], scales[begin:n])
 
 
 def test_block_fp8_activation_quant_config_is_block_quantized():

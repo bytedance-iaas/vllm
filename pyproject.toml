@@ -206,6 +206,10 @@ ignore-hidden = false
 extend-ignore-identifiers-re = [".*[Uu][Ee][0-9][Mm][0-9].*"]
 
 [tool.typos.default.extend-identifiers]
+# AllGather/ReduceScatter is abbreviated AGRS in the configuration ABI.
+VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE = "VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE"
+VLLM_DSV41_PCP_AGRS_ACTIVE_MX = "VLLM_DSV41_PCP_AGRS_ACTIVE_MX"
+VLLM_DSV41_PCP_AGRS_PACK_MX = "VLLM_DSV41_PCP_AGRS_PACK_MX"
 a63ede7 = "a63ede7"
 bbc5b7ede = "bbc5b7ede"
 NOOPs = "NOOPs"

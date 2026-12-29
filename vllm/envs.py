@@ -204,6 +204,8 @@ if TYPE_CHECKING:
     VLLM_HUMMING_ONLINE_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
+    VLLM_HUMMING_MXFP8_EP_PREQUANTIZE: bool = False
+    VLLM_DSV41_MOE_ACTIVATION: Literal["mxfp8", "mxfp4"] = "mxfp8"
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_STRICT_QUANT_SCHEME: bool = False
@@ -330,6 +332,8 @@ if TYPE_CHECKING:
     VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION: bool = False
     VLLM_TK300_IAAS_MEGA_MOE: bool = False
     VLLM_TK300_HUMMING_PROJECTIONS: bool = False
+    VLLM_DSV41_WOA_MX: str = ""
+    VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED: bool = False
     VLLM_TK300_MHC_TUNING: bool = False
     VLLM_TK300_PEER_LM_HEAD: bool = False
     VLLM_TK300_FLASHINFER_CANDIDATE: bool = False
@@ -341,6 +345,9 @@ if TYPE_CHECKING:
     VLLM_DSV41_PCP_INPLACE_Q_ROPE: bool = False
     VLLM_DSV41_PCP_MHC_FUSED_INPUT: bool = False
     VLLM_DSV41_PCP_MHC_CACHED_POST: bool = False
+    VLLM_DSV41_PCP_AGRS_ACTIVE_MX: bool = False
+    VLLM_DSV41_PCP_AGRS_PACK_MX: bool = False
+    VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE: bool = False
     VLLM_DSV41_PCP_ALIGN_REPLAY: bool = False
     VLLM_DSV41_PCP_REPLAY_OWNER_MOE: bool = False
     VLLM_DSV41_PCP_SHARD_INDEXER: bool = False
@@ -1696,6 +1703,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HUMMING_USE_F16_ACCUM": lambda: maybe_convert_bool(
         os.environ.get("VLLM_HUMMING_USE_F16_ACCUM", "0")
     ),
+    "VLLM_DSV41_MOE_ACTIVATION": env_with_choices(
+        "VLLM_DSV41_MOE_ACTIVATION", "mxfp8", ["mxfp8", "mxfp4"]
+    ),
+    # Quantize grouped MXFP4 activations on the PCP producer before dispatch.
+    "VLLM_HUMMING_MXFP8_EP_PREQUANTIZE": lambda: bool(
+        int(os.getenv("VLLM_HUMMING_MXFP8_EP_PREQUANTIZE", "0"))
+    ),
     # Whether to use indexed gemm for humming moe
     # if 1, force use indexed gemm
     # if 0, force use grouped gemm
@@ -2288,6 +2302,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TK300_HUMMING_PROJECTIONS": lambda: (
         os.getenv("VLLM_TK300_HUMMING_PROJECTIONS") == "1"
     ),
+    "VLLM_DSV41_WOA_MX": env_with_choices("VLLM_DSV41_WOA_MX", "", ["", "mxfp4"]),
+    "VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED": lambda: (
+        os.getenv("VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED") == "1"
+    ),
     "VLLM_TK300_MHC_TUNING": lambda: os.getenv("VLLM_TK300_MHC_TUNING") == "1",
     "VLLM_TK300_PEER_LM_HEAD": lambda: os.getenv("VLLM_TK300_PEER_LM_HEAD") == "1",
     "VLLM_TK300_FLASHINFER_CANDIDATE": lambda: (
@@ -2310,6 +2328,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_DSV41_PCP_MHC_CACHED_POST": lambda: (
         os.getenv("VLLM_DSV41_PCP_MHC_CACHED_POST") == "1"
+    ),
+    "VLLM_DSV41_PCP_AGRS_ACTIVE_MX": lambda: (
+        os.getenv("VLLM_DSV41_PCP_AGRS_ACTIVE_MX") == "1"
+    ),
+    "VLLM_DSV41_PCP_AGRS_PACK_MX": lambda: (
+        os.getenv("VLLM_DSV41_PCP_AGRS_PACK_MX") == "1"
+    ),
+    "VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE": lambda: (
+        os.getenv("VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE") == "1"
     ),
     "VLLM_DSV41_PCP_ALIGN_REPLAY": lambda: (
         os.getenv("VLLM_DSV41_PCP_ALIGN_REPLAY") == "1"

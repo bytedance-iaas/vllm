@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from functools import cache
 
 import torch
 import torch.distributed as dist
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
@@ -21,11 +23,17 @@ from vllm.model_executor.layers.fused_moe.utils import (
     restore_dispatched_scale_layout,
 )
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import current_stream
 from vllm.v1.worker.ubatching import (
     dbo_enabled,
     dbo_switch_to_compute_sync,
     dbo_yield_and_switch_from_compute_to_comm,
 )
+
+
+@cache
+def _pcp_combine_stream(device: torch.device) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device)
 
 
 def _quantize_and_setup_dispatch(
@@ -37,6 +45,13 @@ def _quantize_and_setup_dispatch(
     if defer_input_quant:
         a1q = a1
         a1q_scale = None
+    elif getattr(quant_config, "pre_dispatch_mx", False):
+        from vllm.model_executor.layers.quantization.utils.humming.moe import (
+            HummingMoEQuantConfig,
+        )
+
+        assert isinstance(quant_config, HummingMoEQuantConfig)
+        a1q, a1q_scale = quant_config.quantize_mx_for_dispatch(a1)
     else:
         input_sf = (
             quant_config.a1_gscale
@@ -101,6 +116,18 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # experts can use the per-rank-local mapping.
         self._lora_context = None
         self._allow_owner_replay = envs.VLLM_DSV41_PCP_REPLAY_OWNER_MOE
+        cfg = get_current_vllm_config_or_none()
+        self._pcp_overlap_finalize = (
+            envs.VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE
+            and cfg is not None
+            and cfg.is_dsv41_full_prefill_pcp_mooncake
+            and current_platform.is_cuda()
+            # Synchronous EPLB moves weights after forward joins the streams.
+            and not (
+                cfg.parallel_config.enable_eplb
+                and cfg.parallel_config.eplb_config.use_async
+            )
+        )
 
     def _replay_owner(self) -> int | None:
         if not self._allow_owner_replay or not is_forward_context_available():
@@ -158,6 +185,38 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # supports_async() stays False: it also selects MK-internal
         # shared-expert overlap. Only validated on ROCm so far.
         return current_platform.is_rocm()
+
+    def supports_async_finalize(self) -> bool:
+        return self._pcp_overlap_finalize
+
+    def finalize_async(
+        self,
+        output: torch.Tensor,
+        fused_expert_output: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        apply_router_weight_on_input: bool,
+        weight_and_reduce_impl: mk.TopKWeightAndReduce,
+    ) -> Callable[[], None]:
+        assert self.supports_async_finalize() and not dbo_enabled()
+        compute = current_stream()
+        combine = _pcp_combine_stream(output.device)
+        combine.wait_stream(compute)
+        try:
+            with torch.cuda.stream(combine):
+                self.finalize(
+                    output,
+                    fused_expert_output,
+                    topk_weights,
+                    topk_ids,
+                    apply_router_weight_on_input,
+                    weight_and_reduce_impl,
+                )
+        except BaseException:
+            # Finalize may already have enqueued work before failing.
+            compute.wait_stream(combine)
+            raise
+        return lambda: compute.wait_stream(combine)
 
     @contextmanager
     def _comm_region(self) -> Generator[None]:
