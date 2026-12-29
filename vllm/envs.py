@@ -346,6 +346,14 @@ if TYPE_CHECKING:
     VLLM_DSV41_PCP_MHC_FUSED_INPUT: bool = False
     VLLM_DSV41_PCP_MHC_CACHED_POST: bool = False
     VLLM_DSV41_PCP_AGRS_ACTIVE_MX: bool = False
+    VLLM_DSV41_PCP_AGRS_INT8_COMBINE: bool = False
+    VLLM_DSV41_PCP_AGRS_RELAY: bool = False
+    VLLM_DSV41_PCP_AGRS_MX_DISPATCH: bool = False
+    VLLM_DSV41_PCP_AGRS_FUSE_UNPERMUTE: bool = False
+    VLLM_DSV41_PCP_AGRS_WIDE_MX: bool = False
+    VLLM_DSV41_PCP_AGRS_PRIORITY: bool = False
+    VLLM_DSV41_PCP_AGRS_EARLY_COMBINE: bool = False
+    VLLM_DSV41_PCP_AGRS_SPLIT_GATE: bool = False
     VLLM_DSV41_PCP_AGRS_PACK_MX: bool = False
     VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE: bool = False
     VLLM_DSV41_PCP_ALIGN_REPLAY: bool = False
@@ -2331,6 +2339,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_DSV41_PCP_AGRS_ACTIVE_MX": lambda: (
         os.getenv("VLLM_DSV41_PCP_AGRS_ACTIVE_MX") == "1"
+    ),
+    "VLLM_DSV41_PCP_AGRS_INT8_COMBINE": lambda: (
+        os.getenv("VLLM_DSV41_PCP_AGRS_INT8_COMBINE") == "1"
+    ),
+    "VLLM_DSV41_PCP_AGRS_RELAY": lambda: os.getenv("VLLM_DSV41_PCP_AGRS_RELAY") == "1",
+    "VLLM_DSV41_PCP_AGRS_MX_DISPATCH": lambda: (
+        os.getenv("VLLM_DSV41_PCP_AGRS_MX_DISPATCH") == "1"
+    ),
+    "VLLM_DSV41_PCP_AGRS_FUSE_UNPERMUTE": lambda: (
+        os.getenv("VLLM_DSV41_PCP_AGRS_FUSE_UNPERMUTE") == "1"
+    ),
+    "VLLM_DSV41_PCP_AGRS_WIDE_MX": lambda: (
+        os.getenv("VLLM_DSV41_PCP_AGRS_WIDE_MX") == "1"
+    ),
+    "VLLM_DSV41_PCP_AGRS_PRIORITY": lambda: (
+        os.getenv("VLLM_DSV41_PCP_AGRS_PRIORITY") == "1"
+    ),
+    "VLLM_DSV41_PCP_AGRS_EARLY_COMBINE": lambda: (
+        os.getenv("VLLM_DSV41_PCP_AGRS_EARLY_COMBINE") == "1"
+    ),
+    "VLLM_DSV41_PCP_AGRS_SPLIT_GATE": lambda: (
+        os.getenv("VLLM_DSV41_PCP_AGRS_SPLIT_GATE") == "1"
     ),
     "VLLM_DSV41_PCP_AGRS_PACK_MX": lambda: (
         os.getenv("VLLM_DSV41_PCP_AGRS_PACK_MX") == "1"

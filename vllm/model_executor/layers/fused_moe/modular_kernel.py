@@ -49,7 +49,7 @@ from vllm.v1.worker.ubatching import (
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
-    pass
+    from .topk_weight_and_reduce import DeferredUnpermute
 
 logger = init_logger(__name__)
 
@@ -164,6 +164,7 @@ class ExpertTokensMetadata:
     # local->global expert-id offset, set when globalization is deferred to the
     # experts' fused align kernel.
     rank_expert_offset: int | None = None
+    deferred_unpermute: "DeferredUnpermute | None" = None
 
     @staticmethod
     def make_from_list(
@@ -1571,6 +1572,7 @@ class FusedMoEKernelModularImpl:
         apply_router_weight_on_input: bool,
         shared_experts: SharedExperts | None,
         shared_experts_input: torch.Tensor | None,
+        reduction: TopKWeightAndReduce | None = None,
     ) -> torch.Tensor:
         """The _finalize method is a wrapper around self.prepare_finalize.finalize
         that handles DBO, async and shared expert overlap.
@@ -1578,6 +1580,7 @@ class FusedMoEKernelModularImpl:
         Args:
             output: Tensor the finalized result is written into.
             fused_out: The unweighted, unreduced output of the fused experts.
+            reduction: Per-call reduction when the prepare stage defers unpermutation.
             hidden_states: The input tensor to the MoE layer.
             topk_weights: A map of row to expert weights.
             topk_ids: A map of row to expert id.
@@ -1591,6 +1594,8 @@ class FusedMoEKernelModularImpl:
                 dimension) needed by the shared expert MLP.
 
         """
+        if reduction is None:
+            reduction = self.fused_experts.finalize_weight_and_reduce_impl()
         pf = self.prepare_finalize
         async_finalize = pf.supports_async_finalize()
         finalize_only = async_finalize and not pf.supports_async()
@@ -1613,7 +1618,7 @@ class FusedMoEKernelModularImpl:
                 topk_weights,
                 topk_ids,
                 apply_router_weight_on_input,
-                self.fused_experts.finalize_weight_and_reduce_impl(),
+                reduction,
             )
         else:
             finalize_ret = self.prepare_finalize.finalize_async(
@@ -1622,7 +1627,7 @@ class FusedMoEKernelModularImpl:
                 topk_weights,
                 topk_ids,
                 apply_router_weight_on_input,
-                self.fused_experts.finalize_weight_and_reduce_impl(),
+                reduction,
             )
             if finalize_only:
                 assert not isinstance(finalize_ret, tuple)
@@ -1766,16 +1771,24 @@ class FusedMoEKernelModularImpl:
                 )
             return fused_out
 
-        return self._finalize(
-            output,
-            fused_out,
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            apply_router_weight_on_input,
-            shared_experts=shared_experts,
-            shared_experts_input=shared_experts_input,
-        )
+        deferred = expert_tokens_meta.deferred_unpermute if expert_tokens_meta else None
+        try:
+            return self._finalize(
+                output,
+                fused_out,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                apply_router_weight_on_input,
+                shared_experts=shared_experts,
+                shared_experts_input=shared_experts_input,
+                reduction=deferred,
+            )
+        except BaseException:
+            # A shared expert can fail before synchronous finalize joins the sender.
+            if deferred is not None:
+                deferred.wait_for_prefix()
+            raise
 
 
 @final

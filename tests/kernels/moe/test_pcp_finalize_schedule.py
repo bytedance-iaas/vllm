@@ -87,7 +87,7 @@ def test_finalize_stream_order(case, expected, producer, monkeypatch):
     comm.wait_stream.side_effect = fork
     compute.wait_stream.side_effect = join
     monkeypatch.setattr(pf, "current_stream", lambda: compute)
-    monkeypatch.setattr(pf, "_pcp_combine_stream", lambda device: comm)
+    monkeypatch.setattr(pf, "_pcp_combine_stream", lambda device, priority: comm)
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
 
     def combine(src, dst, **kwargs):
