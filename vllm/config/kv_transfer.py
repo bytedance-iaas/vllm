@@ -205,6 +205,23 @@ class KVTransferConfig:
         segment must then be backed by one physical allocation."""
         return self.kv_cache_access().needs_single_chunk()
 
+    def get_unique_connector_config(
+        self, connector_name: str
+    ) -> "KVTransferConfig | None":
+        """Return the actual child configuration, never the MultiConnector role."""
+        if self.kv_connector == connector_name:
+            return self
+        if self.kv_connector != "MultiConnector":
+            return None
+        matches = [
+            c
+            for c in self._connector_children()
+            if c.get("kv_connector") == connector_name
+        ]
+        if len(matches) != 1:
+            return None
+        return KVTransferConfig(**{"engine_id": self.engine_id, **matches[0]})
+
     def has_connector(self, connector_name: str) -> bool:
         """Whether `connector_name` is configured, directly or in MultiConnector."""
         nixl_pull_names = ("NixlConnector", "NixlPullConnector")

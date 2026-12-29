@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
 import torch
 
 from tests.v1.spec_decode.utils import fake_speculative_config
-from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
+from vllm.config import CUDAGraphMode, KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
@@ -29,6 +30,86 @@ def _copy_to_cpu(value, device=None, dtype=None, out=None):
     return tensor
 
 
+@pytest.mark.parametrize("pcp_size", [2, 4, 8])
+@pytest.mark.parametrize("shard_decode_requests", [False, True])
+@pytest.mark.parametrize("max_decode_query_len", [1, 6])
+def test_profile_budget_covers_mixed_rank_local_rows(
+    pcp_size, shard_decode_requests, max_decode_query_len
+):
+    manager = PCPManager(
+        pcp_world_size=pcp_size,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=shard_decode_requests,
+    )
+    for query_len in range(1, 4 * pcp_size**2 + 2):
+        for num_decodes in (0, 3, 7):
+            query_lens = np.array(
+                [max_decode_query_len] * num_decodes + [query_len] * (7 - num_decodes),
+                dtype=np.int32,
+            )
+            prefilling = np.arange(7) >= num_decodes
+            global_rows = int(query_lens.sum())
+            bound = manager.get_profile_num_tokens(
+                global_rows, len(query_lens), max_decode_query_len
+            )
+            assert manager.get_num_tokens_for_dispatch(query_lens, prefilling) <= bound
+            assert bound <= global_rows
+    if pcp_size == 8 and max_decode_query_len == 6:
+        assert manager.get_profile_num_tokens(16384, 32, max_decode_query_len) == 2216
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "intermediate",
+        "last",
+        "sampling",
+        "scores",
+        "trace",
+        "drafts",
+        "local",
+        "custom",
+    ],
+)
+def test_pcp_discarded_prefill_sampler(boundary, monkeypatch):
+    from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+
+    sampler: Any = Sampler.__new__(Sampler)
+    sampler.compute_nans = sampler.return_sampling_mask = False
+    sampler._has_custom_processors = boundary == "custom"
+    sampler.trace_replay_state = object() if boundary == "trace" else None
+    sampler.thinking_budget_state = SimpleNamespace(enabled=False)
+    sampler.sampling_states = SimpleNamespace(
+        temperature=SimpleNamespace(np=np.array([0.0, float(boundary == "sampling")]))
+    )
+    monkeypatch.setattr(sampler, "get_logprobs_dims", lambda _: None)
+    logprobs = PromptLogprobsWorker(2, torch.device("cpu"))
+    logprobs.uses_prompt_logprobs[1] = boundary == "scores"
+    batch = SimpleNamespace(
+        num_reqs=2,
+        req_ids=["a", "b"],
+        idx_mapping_np=np.array([1, 0]),
+        pcp=True if boundary == "local" else None,
+        has_structured_output_reqs=False,
+        num_draft_tokens=int(boundary == "drafts"),
+        seq_lens_cpu_upper_bound=torch.tensor([16, 32, 0]),
+        prefill_len_np=np.array([17, 32 if boundary == "last" else 33]),
+        logits_indices=torch.tensor([15, 31]),
+        seq_lens=torch.tensor([16, 32], dtype=torch.int32),
+    )
+    result = sampler.try_skip_discarded_prefill(batch, logprobs)
+    if boundary != "intermediate":
+        assert result is None
+        return
+    assert result is not None
+    assert result.sampled_token_ids.tolist() == [[-1], [-1]]
+    assert result.num_sampled.tolist() == result.num_rejected.tolist() == [0, 0]
+    assert result.logprobs_tensors is result.num_nans is None
+
+
 def _make_config(cudagraph_mode: CUDAGraphMode):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
@@ -46,6 +127,120 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
         speculative_config=None,
         compilation_config=SimpleNamespace(cudagraph_mode=cudagraph_mode),
     )
+
+
+def _full_prefill_config(role="kv_producer", async_opt_in=True, copies=1):
+    from vllm.config import AttentionConfig
+
+    config: Any = VllmConfig.__new__(VllmConfig)
+    config.lora_config = None
+    config.attention_config = AttentionConfig(indexer_kv_dtype="mxfp4")
+    config.parallel_config = SimpleNamespace(
+        prefill_context_parallel_size=8,
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        data_parallel_size=1,
+        decode_context_parallel_size=1,
+        enable_expert_parallel=True,
+        all2all_backend="allgather_reducescatter",
+        use_ubatching=False,
+    )
+    config.model_config = SimpleNamespace(
+        architecture="DeepseekV41ForCausalLM",
+        enforce_eager=True,
+        hf_text_config=SimpleNamespace(
+            model_type="deepseek_v41", index_head_dim=128, index_n_heads=64
+        ),
+    )
+    config.speculative_config = SimpleNamespace(
+        use_dspark=lambda: True,
+        num_speculative_tokens=5,
+        enable_adaptive_verification=False,
+    )
+    config.cache_config = SimpleNamespace(
+        swa_bounded_replay=True, cache_dtype="nvfp4_ds_mla", block_size=128
+    )
+    config.scheduler_config = SimpleNamespace(
+        async_scheduling=True, disable_hybrid_kv_cache_manager=False
+    )
+    child = dict(
+        kv_connector="MooncakeConnector",
+        kv_role=role,
+        kv_buffer_device="cuda",
+        kv_connector_extra_config={"pcp_async_prefill": async_opt_in},
+    )
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"connectors": [child] * copies},
+    )
+    return config
+
+
+@pytest.mark.parametrize(
+    "role,async_opt_in,copies,expected",
+    [
+        ("kv_producer", True, 1, True),
+        ("kv_consumer", True, 1, False),
+        ("kv_both", True, 1, False),
+        ("kv_producer", False, 1, False),
+        ("kv_producer", True, 2, False),
+    ],
+)
+def test_full_prefill_mooncake_child_gate(role, async_opt_in, copies, expected):
+    config = _full_prefill_config(role, async_opt_in, copies)
+    assert config.is_dsv41_full_prefill_pcp_mooncake is expected
+    config.parallel_config.prefill_context_parallel_size = 1
+    config.parallel_config.data_parallel_size = 32
+    assert not config.is_dsv41_full_prefill_pcp_mooncake
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "case",
+    ["producer", "consumer", "dcp", "indexer", "page", "hybrid", "sm121", "decode"],
+)
+def test_sm120_packed_attention_selection(case, monkeypatch):
+    from vllm.models.deepseek_v41.nvidia.model import (
+        DeepseekV4FlashInferSM120Attention,
+        _select_dsv4_attn_cls,
+    )
+    from vllm.platforms import current_platform
+    from vllm.v1.attention.backends.mla import indexer
+
+    config = _full_prefill_config(
+        role="kv_consumer" if case in ("consumer", "decode") else "kv_producer"
+    )
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda c: c == 120
+    )
+    monkeypatch.setattr(
+        current_platform, "is_device_capability", lambda c: c == 120 and case != "sm121"
+    )
+    monkeypatch.setattr(indexer, "has_deep_gemm_sm120_fp4_mqa", lambda: True)
+    if case == "dcp":
+        config.parallel_config.decode_context_parallel_size = 2
+    elif case == "indexer":
+        config.attention_config.indexer_kv_dtype = "fp8"
+    elif case == "page":
+        config.cache_config.block_size = 64
+    elif case == "hybrid":
+        config.scheduler_config.disable_hybrid_kv_cache_manager = True
+    elif case == "decode":
+        config.parallel_config.prefill_context_parallel_size = 1
+        config.parallel_config.data_parallel_size = 32
+    assert config.is_dsv41_sm120_packed_pcp_producer is (case == "producer")
+    if case in ("decode", "producer"):
+        assert _select_dsv4_attn_cls(config) is DeepseekV4FlashInferSM120Attention
+        assert indexer.dsa_indexer_uses_fp4(config)
+    else:
+        with pytest.raises(ValueError, match="PCP"):
+            _select_dsv4_attn_cls(config)
+        if case == "indexer":
+            assert not indexer.dsa_indexer_uses_fp4(config)
+        else:
+            with pytest.raises(ValueError, match="PCP"):
+                indexer.dsa_indexer_uses_fp4(config)
 
 
 def _make_capture_manager(block_table: torch.Tensor):
@@ -266,6 +461,105 @@ def test_partition_padding_is_derived_from_batch_descriptor(
 
     assert local_batch.num_tokens_after_padding == expected_tokens
     assert local_batch.num_reqs_after_padding == expected_reqs
+
+
+@pytest.mark.parametrize("window", [64, 128])
+def test_align_replay_preserves_partitions(window):
+    opts = dict(
+        pcp_world_size=8,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=True,
+    )
+    baseline = PCPManager(**opts)
+    aligned = PCPManager(**opts, record_replay_owner=True, replay_window=window)
+    lengths = np.arange(4097, dtype=np.int32)
+    flags = np.ones_like(lengths, dtype=np.bool_)
+    outputs: list[list[tuple[int, int, int]]] = [[] for _ in lengths]
+    for rank in range(8):
+        original = list(baseline._iter_rank_chunks(rank, lengths, flags))
+        actual = list(aligned._iter_rank_chunks(rank, lengths, flags))
+        counts = np.zeros_like(lengths)
+        for i, _, count in original:
+            counts[i] += count
+        for i, pos, count in actual:
+            counts[i] -= count
+            outputs[i].append((pos, count, rank))
+        assert len(original) == len(actual)
+        assert not counts.any()
+    for length, segments in enumerate(outputs):
+        offset = 0
+        for start, size, _ in sorted(segments):
+            assert start == offset
+            assert size > 0
+            offset += size
+        assert offset == length
+        chunk = (length + 15) // 16
+        tail = length - 15 * chunk
+        if 0 < tail < window < tail + chunk:
+            assert max(segments) == (length - window, window, 0)
+
+
+@pytest.mark.parametrize("enabled,dcp", [(True, 1), (True, 2), (False, 1)])
+def test_align_replay_gather_and_write_order(monkeypatch, enabled, dcp):
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    lengths = np.array([1, 0, 1882, 6, 2050, 17, 16384], dtype=np.int32)
+    prefill = np.array([False, True, True, False, True, True, True])
+    starts = np.pad(np.cumsum(lengths, dtype=np.int32), (1, 0))
+    opts = dict(
+        pcp_world_size=8,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=dcp == 1,
+        dcp_world_size=dcp,
+    )
+    manager = PCPManager(**opts, record_replay_owner=enabled, replay_window=128)
+    ref = PCPManager(**opts)
+    actual = manager._build_batch_layout(
+        lengths, np.zeros_like(lengths), prefill, starts
+    )
+    expected = ref._build_batch_layout(lengths, np.zeros_like(lengths), prefill, starts)
+    assert actual[1] == expected[1]
+    assert (actual[0] != expected[0]) == (enabled and dcp == 1)
+    gather = manager._padded_gather_idx
+    writes = manager._gathered_kv_write_mask
+    assert gather is not None and writes is not None
+    assert manager._hidden_restore_idx is not None
+    indices = torch.arange(int(starts[-1]))
+    assert torch.equal(gather[writes].sort().values, indices)
+    assert torch.equal(gather[manager._hidden_restore_idx], indices)
+
+
+@pytest.mark.parametrize("length, owner", [(2048, None), (4097, 0)])
+def test_global_replay_owner_across_ranks(monkeypatch, length, owner):
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    device = torch.device("cpu")
+    batch = InputBatch.make_dummy(2, length, InputBuffers(2, length, device))
+    batch = replace(
+        batch,
+        is_prefilling_np=np.ones(2, dtype=np.bool_),
+        has_prefill=True,
+        prefill_len_np=batch.num_scheduled_tokens,
+    )
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.NONE, num_tokens=length, num_reqs=2
+    )
+    for rank in range(8):
+        manager = PCPManager(
+            8,
+            rank,
+            device,
+            True,
+            2,
+            length,
+            record_replay_owner=True,
+            replay_window=128,
+        )
+        meta = manager.partition_batch(batch, desc).pcp
+        assert meta is not None
+        assert meta.single_suffix_owner(128, 256) == owner
+        assert meta.single_suffix_owner(128, 257) is None
+        assert meta.single_suffix_owner(128, 0) is None
 
 
 def test_dummy_draft_does_not_reuse_previous_graph_batch():

@@ -12,8 +12,14 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
+from vllm.distributed.parallel_state import (
+    get_dp_group,
+    get_ep_group,
+    get_pcp_group,
+    get_pp_group,
+)
 from vllm.forward_context import BatchDescriptor, DPMetadata, create_forward_context
+from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
 from vllm.models.deepseek_v41.decoder_replay_layers import (
     DecoderReplayLayers,
     ReplayBatch,
@@ -22,6 +28,7 @@ from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
 from vllm.models.deepseek_v41.nvidia.swa_metadata import fill_decode_swa_siblings
+from vllm.models.deepseek_v41.sparse_mla import PCPCachePositions
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
@@ -157,16 +164,33 @@ def _gather_replay_batch_kernel(
 
 
 class ReplayAttnMetadata(ModelSpecificAttnMetadata):
-    """Hands the batch's replay starts to the sliding-window builders."""
+    """Pass replay starts and the common PCP segment bound to their builders."""
 
-    def __init__(self, replay_start: torch.Tensor) -> None:
+    def __init__(
+        self,
+        replay_start: torch.Tensor,
+        max_segments_per_rank: int | None = None,
+        *,
+        pcp_positions: PCPCachePositions | None = None,
+    ) -> None:
         self.replay_start = replay_start
+        self.max_segments_per_rank = max_segments_per_rank
+        self.pcp_positions = pcp_positions
 
     def get_extra_attn_kwargs(
         self, attn_metadata_builder: Any, num_reqs: int
     ) -> dict[str, Any]:
         if isinstance(attn_metadata_builder, DeepseekSparseSWAMetadataBuilder):
-            return {"replay_start": self.replay_start[:num_reqs]}
+            kwargs: dict[str, Any] = {"replay_start": self.replay_start[:num_reqs]}
+            if self.pcp_positions is not None and getattr(
+                attn_metadata_builder, "supports_shared_pcp_positions", False
+            ):
+                kwargs["pcp_positions"] = self.pcp_positions
+            return kwargs
+        if self.max_segments_per_rank is not None and isinstance(
+            attn_metadata_builder, CompressorMetadataBuilder
+        ):
+            return {"max_segments_per_rank": self.max_segments_per_rank}
         return {}
 
 
@@ -474,7 +498,20 @@ class DeepseekV41ModelState(DefaultModelState):
                     local_slot_mappings[cacheable_groups], dim=1
                 )
             assert model_specific_attn_metadata is None
-            model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
+            pcp = input_batch.pcp
+            eager_pcp = (
+                pcp is not None
+                and cudagraph_mode == CUDAGraphMode.NONE
+                and not for_capture
+            )
+            bound = pcp.max_segments_per_rank if pcp is not None and eager_pcp else None
+            model_specific_attn_metadata = ReplayAttnMetadata(
+                replay_start,
+                bound,
+                pcp_positions=PCPCachePositions(max_segments_per_rank=bound)
+                if eager_pcp
+                else None,
+            )
         siblings: list[list[int]] = []
         if (
             not for_capture
@@ -786,6 +823,9 @@ class DeepseekV41ModelState(DefaultModelState):
         )
         assert self._replay_attn_groups is not None
         replay_groups, first_swa_groups = self._replay_attn_groups
+        replay_positions = (
+            PCPCachePositions() if pcp is not None and run_graph is None else None
+        )
         attn_metadata = super().prepare_attn(
             kept_batch,
             CUDAGraphMode.NONE,
@@ -794,7 +834,7 @@ class DeepseekV41ModelState(DefaultModelState):
             replay_groups,
             kv_cache_config,
             model_specific_attn_metadata=ReplayAttnMetadata(
-                self._kept_kv_start[:num_reqs]
+                self._kept_kv_start[:num_reqs], pcp_positions=replay_positions
             ),
         )
         # The first replay layer wrote every row's window KV: its window starts
@@ -807,7 +847,9 @@ class DeepseekV41ModelState(DefaultModelState):
             kept_slot_mappings,
             first_swa_groups,
             kv_cache_config,
-            model_specific_attn_metadata=ReplayAttnMetadata(replay_start),
+            model_specific_attn_metadata=ReplayAttnMetadata(
+                replay_start, pcp_positions=replay_positions
+            ),
         )[first_swa]
         if self.pcp_size > 1:
             is_padding = kept_batch.is_padding
@@ -818,6 +860,21 @@ class DeepseekV41ModelState(DefaultModelState):
             is_padding = self._kept_is_padding[:num_padded]
             is_padding[:num_real].fill_(False)
             is_padding[num_real:].fill_(True)
+        replay_info: dict[str, Any] = {}
+        if (
+            pcp is not None
+            and pcp.suffix_segments
+            and run_graph is None
+            and get_pcp_group().ranks == get_ep_group().ranks
+        ):
+            owner = pcp.single_suffix_owner(layers.window, num_padded)
+            if owner is not None:
+                replay_info["pcp_replay_owner"] = owner
+                if len(pcp.suffix_segments) == 1 and envs.VLLM_DSV41_PCP_SHARD_INDEXER:
+                    replay_info["pcp_indexer_shape"] = (
+                        num_padded,
+                        int(pcp.global_seq_lens_cpu_upper_bound_np[0]),
+                    )
         layers.replay_batch = ReplayBatch(
             self._kept_rows[:num_tokens],
             create_forward_context(
@@ -825,6 +882,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 self.vllm_config,
                 dp_metadata=dp_metadata,
                 is_padding=is_padding,
+                additional_kwargs=replay_info or None,
                 cudagraph_runtime_mode=cg_mode,
                 batch_descriptor=BatchDescriptor(num_tokens=num_padded),
                 slot_mapping=build_slot_mappings_by_layer(

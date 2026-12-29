@@ -247,12 +247,15 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
             AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV4,
             AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41,
         ) or (
-            vllm_config.parallel_config.prefill_context_parallel_size != 1
-            or vllm_config.parallel_config.decode_context_parallel_size != 1
+            vllm_config.parallel_config.decode_context_parallel_size != 1
+            or (
+                vllm_config.parallel_config.prefill_context_parallel_size != 1
+                and not vllm_config.is_dsv41_sm120_packed_pcp_producer
+            )
         ):
             raise ValueError(
                 "DeepSeek V4.1 NVFP4 on SM120 requires "
-                "FLASHINFER_MLA_SPARSE_DSV41 and PCP=DCP=1."
+                "FlashInfer with PCP=DCP=1 or the packed PCP8 Mooncake producer."
             )
         return DeepseekV4FlashInferSM120Attention
     if is_ampere():
@@ -917,7 +920,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     or vllm_config.speculative_config.enable_adaptive_verification
                 )
             )
-            or vllm_config.kv_transfer_config is not None
+            or (
+                vllm_config.kv_transfer_config is not None
+                and not vllm_config.is_dsv41_sm120_packed_pcp_producer
+            )
             or (
                 vllm_config.cache_config.enable_prefix_caching
                 and not vllm_config.cache_config.swa_bounded_replay
@@ -926,7 +932,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         ):
             raise NotImplementedError(
                 "DeepSeek-V4.1 PCP currently requires DCP=1, with no "
-                "microbatching, KV transfer, or MegaMoE. "
+                "microbatching or MegaMoE. KV transfer requires the packed SM120 "
+                "PCP8 Mooncake producer. "
                 "Speculative decoding requires fixed-length DSpark with PP=1. "
                 "Prefix caching requires SWA bounded replay."
             )

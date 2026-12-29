@@ -3,7 +3,7 @@
 """DeepSeek V4 FlashInfer sparse MLA backend."""
 
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, lru_cache
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
@@ -33,6 +33,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4SparseMLABackend,
     DeepseekV4SparseMLAMetadataBuilder,
     DeepseekV41SparseSWAMetadataBuilder,
+    PCPCachePositions,
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -58,6 +59,44 @@ def _cake_mixed_supported_heads() -> tuple[int, ...]:
     except ImportError:
         return ()
     return tuple(cake_sparse_mla_sm120_dsv41_mixed_supported_heads())
+
+
+@lru_cache(maxsize=256)
+def _cake_prefill_rows(
+    rows: int, workspace_bytes: int, safe_rows: int, sms: int
+) -> int:
+    """Size one ragged H64/D512, SWA128 + CA512 tile, including the last tile."""
+    try:
+        from flashinfer.mla import (
+            cake_sparse_mla_sm120_dsv41_mixed_plan_head_tiles as head_tiles,
+        )
+        from flashinfer.mla import (
+            cake_sparse_mla_sm120_dsv41_mixed_plan_splits as plan_splits,
+        )
+    except ImportError:
+        return min(rows, safe_rows)
+
+    while rows > safe_rows:
+        shape = dict(
+            num_tokens=rows, num_heads=64, topk=128, extra_topk=512, num_sms=sms
+        )
+        splits, _ = plan_splits(**shape, head_tiles=head_tiles(**shape), ragged=True)
+        # A single split writes directly to out. Other plans also carve BF16
+        # partials and FP32 mid-LSEs, in addition to the FP32 output LSE.
+        partials = splits * (512 * 2 + 4) if splits > 1 else 0
+        if rows * 64 * (partials + 4) + 48 <= workspace_bytes:
+            break
+        rows = max(safe_rows, rows // 2)
+    return rows
+
+
+def _pcp_query_views(
+    q: torch.Tensor, output: torch.Tensor, num_tokens: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # KV publication is collective and already complete. Padded attention rows
+    # stay zero for the downstream projection even on a rank with no queries.
+    output[num_tokens:].zero_()
+    return q[:num_tokens], output[:num_tokens]
 
 
 def _cake_row_pages(pool: torch.Tensor, block_span: int) -> torch.Tensor:
@@ -203,6 +242,10 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
         return True
 
     @classmethod
+    def supports_pcp(cls) -> bool:
+        return current_platform.is_device_capability(120)
+
+    @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
         return capability.major in [10, 12]
 
@@ -287,15 +330,23 @@ class DeepseekSparseSWAFlashInferMetadataBuilder(DeepseekV41SparseSWAMetadataBui
         )
         self._decode_seq_lens = torch.empty_like(self._decode_topk_lens)
 
+    supports_shared_pcp_positions: ClassVar[bool] = True
+
     def build(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
         replay_start: torch.Tensor | None = None,
+        *,
+        pcp_positions: PCPCachePositions | None = None,
     ) -> "DeepseekSparseSWAMetadata":
         metadata = super().build(
-            common_prefix_len, common_attn_metadata, fast_build, replay_start
+            common_prefix_len,
+            common_attn_metadata,
+            fast_build,
+            replay_start,
+            pcp_positions=pcp_positions,
         )
         if not common_attn_metadata.causal and metadata.num_decode_tokens > 0:
             self._fill_noncausal_decode_lens(metadata)
@@ -329,6 +380,10 @@ class DeepseekSparseSWAFlashInferMetadataBuilder(DeepseekV41SparseSWAMetadataBui
 
 
 class DeepseekSparseSWAFlashInferBackend(DeepseekSparseSWABackend):
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return current_platform.is_device_capability(120)
+
     @staticmethod
     def get_builder_cls() -> type[DeepseekSparseSWAFlashInferMetadataBuilder]:
         return DeepseekSparseSWAFlashInferMetadataBuilder
@@ -780,6 +835,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120_config
 
         self.use_nvfp4_cake = self.kv_cache_dtype == "nvfp4_ds_mla"
+        self.packed_pcp_prefill = vllm_config.is_dsv41_sm120_packed_pcp_producer
         if self.use_nvfp4_cake:
             if self.padded_heads not in _cake_mixed_supported_heads():
                 raise RuntimeError(
@@ -841,7 +897,11 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         swa_only: bool,
     ) -> None:
         num_decode_tokens = swa_metadata.num_decode_tokens
-        if swa_metadata.num_prefills > 0:
+        if self.use_pcp:
+            q, output = _pcp_query_views(
+                q, output, num_decode_tokens + swa_metadata.num_prefill_tokens
+            )
+        if swa_metadata.num_prefill_tokens > 0:
             self._forward_prefill(
                 q=q[num_decode_tokens:],
                 compressed_k_cache=self_kv_cache,
@@ -850,7 +910,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 attn_metadata=flashmla_metadata,
                 swa_metadata=swa_metadata,
             )
-        if swa_metadata.num_decodes > 0:
+        if num_decode_tokens > 0:
             self._forward_decode(
                 q=q[:num_decode_tokens],
                 kv_cache=self_kv_cache,
@@ -944,6 +1004,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         extra: torch.Tensor | None,
         extra_indices: torch.Tensor | None,
         extra_lens: torch.Tensor | None,
+        *,
+        prefill: bool = False,
     ) -> None:
         swa_page = swa.shape[1]
         swa_span = packed_block_span(swa)
@@ -961,10 +1023,32 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         # Mixed Cake can use up to 16 splits. Reserve room for all BF16
         # partials, their FP32 LSEs, the final LSE, and alignment padding.
         bytes_per_row = q.shape[1] * (16 * (q.shape[2] * q.element_size() + 4) + 4)
-        chunk_rows = min(128, (workspace.numel() - 48) // bytes_per_row)
-        assert chunk_rows > 0
-        for start in range(0, q.shape[0], chunk_rows):
+        safe_rows = min(128, (workspace.nbytes - 48) // bytes_per_row)
+        assert safe_rows > 0
+        plan_prefill = (
+            prefill
+            and self.packed_pcp_prefill
+            and q.shape[0] > safe_rows
+            and q.shape[1:] == (64, 512)
+            and q.dtype == torch.bfloat16
+            and swa_indices.shape[-1] == 128
+            and extra_indices is not None
+            and extra_indices.shape[-1] == 512
+        )
+        sms = (
+            torch.cuda.get_device_properties(q.device).multi_processor_count
+            if plan_prefill
+            else 0
+        )
+        start = 0
+        while start < q.shape[0]:
+            chunk_rows = safe_rows
+            if plan_prefill:
+                chunk_rows = _cake_prefill_rows(
+                    min(2048, q.shape[0] - start), workspace.nbytes, safe_rows, sms
+                )
             rows = slice(start, start + chunk_rows)
+            start += chunk_rows
             flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
                 query=q[rows],
                 swa_kv_cache=swa,
@@ -1133,6 +1217,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 compressed_k_cache,
                 extra_sparse_indices,
                 extra_sparse_lengths,
+                prefill=True,
             )
             return
         swa_kv_paged = self._as_sparse_cache(swa_k_cache)

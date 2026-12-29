@@ -9,7 +9,11 @@ import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
-from vllm.v1.attention.backends.mla.indexer import build_prefill_chunk_metadata
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerPrefillChunkMetadata,
+    build_prefill_chunk_metadata,
+    slice_prefill_chunk_query,
+)
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_filter_and_convert_dcp_index,
 )
@@ -22,6 +26,36 @@ requires_accelerator = pytest.mark.skipif(
     not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="This test requires CUDA, ROCm or XPU",
 )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(120), reason="native SM120 MXFP4 scorer"
+)
+def test_pcp_replay_native_indexer_candidates():
+    from vllm.models.deepseek_v41.nvidia.ops.pcp_indexer import _score_rows
+
+    device = "cuda"
+    length, pages = 65599, 1025
+    storage = torch.zeros((pages, 64 * 68 + 16), dtype=torch.uint8, device=device)
+    storage[:, 64 * 64 : 64 * 68] = 127  # four unit UE8M0 scales per key
+    storage[-8:, : 64 * 64] = 0x22  # exactly 512 tied winners in logical pages 0..7
+    cache = storage[:, : 64 * 68].view(pages, 64, 68)
+    table = torch.arange(pages - 1, -1, -1, dtype=torch.int32, device=device)[None, :]
+    ends = table.new_tensor([length - 14, length])
+    q = torch.full((2, 32, 64), 0x22, dtype=torch.uint8, device=device)
+    scales = table.new_full((2, 32), 0x7F7F7F7F)
+    weights = torch.ones((2, 32), device=device)
+    chosen = table.new_empty((2, 2048))
+    args = (q, scales, weights, ends, table, cache, length, chosen)
+    result = _score_rows(*args, True, "auto")
+    expected = torch.arange(512, device=device, dtype=torch.int32).expand(2, -1)
+    assert torch.equal(result[:, :512].sort(dim=1).values, expected)
+    assert (chosen == ((ends - 1) // 8)[:, None]).any(dim=1).all()
+    # All admitted scores now tie; masked winners must never be resurrected.
+    chosen.fill_(-1)
+    chosen[:, :64] = torch.arange(64, 128, device=device)
+    tokens = _score_rows(*args, False, "auto")
+    assert torch.equal(tokens.sort(dim=1).values, expected + 512)
 
 
 def _local_count(length: int, rank: int, world: int, interleave: int) -> int:
@@ -1265,3 +1299,165 @@ def test_pcp_plan_deinterleave_restores_global_order(
             restored[row_start[row] : row_start[row] + g, 0],
             torch.arange(starts[i], starts[i] + g, dtype=torch.float32),
         )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
+@pytest.mark.parametrize("dcp_world_size", [1, 2])
+def test_prefill_query_subchunks_slice_whole_chunk_metadata(dcp_world_size):
+    """The prefill planner's query sub-chunks of one request range reuse the
+    metadata built over all its rows; each must equal a direct build."""
+    device = torch.device("cuda")
+    query_lens, seq_lens_list, ratio = [7, 13], [20, 29], 4
+    query_start_loc_cpu = torch.tensor([0, 7, 20], dtype=torch.int32)
+    seq_lens_cpu = torch.tensor(seq_lens_list, dtype=torch.int32)
+    compressed_cpu = seq_lens_cpu // ratio
+    args = dict(
+        start_idx=0,
+        end_idx=2,
+        query_start_loc=query_start_loc_cpu.to(device),
+        query_start_loc_cpu=query_start_loc_cpu,
+        uncompressed_seq_lens=seq_lens_cpu.to(device),
+        compressed_seq_lens=compressed_cpu.to(device),
+        compressed_seq_lens_cpu=compressed_cpu,
+        block_table=torch.zeros((2, 4), dtype=torch.int32, device=device),
+        compress_ratio=ratio,
+        dcp_rank=dcp_world_size - 1,
+        dcp_world_size=dcp_world_size,
+    )
+    whole = build_prefill_chunk_metadata(**args)
+    total = sum(query_lens)
+    for query_slice in (slice(0, 5), slice(5, 12), slice(12, total), slice(18, 40)):
+        direct = build_prefill_chunk_metadata(
+            **args, query_slice=query_slice, skip_kv_gather=query_slice.start > 0
+        )
+        sliced = slice_prefill_chunk_query(whole, query_slice)
+        assert direct is not None and sliced is not None
+        for name in ("token_start", "token_end", "skip_kv_gather", "total_seq_lens"):
+            assert getattr(sliced, name) == getattr(direct, name), name
+        for name in ("cu_seqlen_ks", "cu_seqlen_ke", "token_to_seq", "cu_seq_lens"):
+            torch.testing.assert_close(getattr(sliced, name), getattr(direct, name))
+
+
+def test_prefill_query_subchunks_share_kv_and_clip_tail():
+    bounds = torch.tensor([1, 2, 2, 3, 3], dtype=torch.int32)
+    chunk = DeepseekV32IndexerPrefillChunkMetadata(
+        block_table=torch.tensor([[1]]),
+        cu_seqlen_ks=torch.zeros_like(bounds),
+        cu_seqlen_ke=bounds,
+        cu_seq_lens=torch.tensor([0, 3]),
+        token_to_seq=torch.zeros(3, dtype=torch.int32),
+        total_seq_lens=3,
+        max_seqlen_k=3,
+        token_start=7,
+        token_end=12,
+        num_reqs=1,
+    )
+    for window, expected, skip in [
+        (slice(0, 2), [1, 2], False),
+        (slice(2, 8), [2, 3, 3], True),
+        (slice(8, 9), [], True),
+    ]:
+        part = slice_prefill_chunk_query(chunk, window)
+        assert part is not None
+        assert part.cu_seqlen_ke.tolist() == expected
+        assert part.token_start == 7 + min(5, window.start)
+        assert part.token_end - part.token_start == len(expected)
+        assert part.skip_kv_gather is skip
+        assert part.token_to_seq is chunk.token_to_seq
+        assert part.block_table is chunk.block_table
+    assert slice_prefill_chunk_query(None, slice(0, 1)) is None
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(120), reason="SM120 MXFP4"
+)
+def test_ragged_prefill_causal_segments_and_slices():
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadata,
+        DeepseekV32IndexerPrefillMetadata,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
+    # Two requests sharing a batch; request 1's context and local Q start
+    # both fall between compression boundaries. Host lengths are upper bounds.
+    starts = torch.tensor([0, 3, 8], dtype=torch.int32)
+    lengths = starts.new_tensor([14, 21]).cuda()
+    table = starts.new_tensor([[1], [0]]).cuda()
+    args = (
+        starts.cuda(),
+        starts,
+        lengths,
+        lengths // 4,
+        starts.new_tensor([4, 6]),
+        table,
+        4,
+    )
+    whole = build_prefill_chunk_metadata(0, 2, *args, plan_ragged=True)
+    single = build_prefill_chunk_metadata(1, 2, *args, plan_ragged=True)
+    assert whole is not None and single is not None
+    window = slice_prefill_chunk_query(single, slice(2, 5))
+    assert window is not None and window.ragged_queries is not None
+    assert window.ragged_queries[0].tolist() == [0, 3]
+    assert window.ragged_queries[1].tolist() == [18]
+    partial = slice_prefill_chunk_query(whole, slice(2, 5))
+    assert partial is not None and partial.ragged_queries is None
+    positioned = build_prefill_chunk_metadata(
+        0,
+        2,
+        *args,
+        positions=starts.new_tensor([9, 12, 13, 12, 14, 16, 18, 20]).cuda(),
+        plan_ragged=True,
+    )
+    assert positioned is not None and positioned.ragged_queries is None
+
+    cfg = VllmConfig()
+    batch = DeepseekV32IndexerMetadata(
+        seq_lens=lengths,
+        max_seq_len=21,
+        slot_mapping=starts.new_zeros(8).cuda(),
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_prefills=2,
+        num_prefill_tokens=8,
+        prefill=DeepseekV32IndexerPrefillMetadata([whole]),
+    )
+    cache = torch.zeros(2, 64, 68, dtype=torch.uint8, device="cuda")
+    cache.view(2, -1)[:, 64 * 64 :] = 127
+    q = cache.new_full((8, 32, 64), 0x22)
+    scale = table.new_full((8, 32), 0x7F7F7F7F)
+    weights = torch.ones((8, 32), device="cuda")
+    out = table.new_full((8, 512), -2)
+    init_workspace_manager(q.device)
+    try:
+        with set_current_vllm_config(cfg), set_forward_context({"indexer": batch}, cfg):
+            result = sparse_indexer.sparse_attn_indexer(
+                q,
+                "indexer",
+                cache,
+                q,
+                scale,
+                None,
+                weights,
+                128,
+                None,
+                512,
+                128,
+                128,
+                10,
+                out,
+                True,
+                False,
+                False,
+                "",
+                use_fp4_cache=True,
+                topk_backend="flashinfer",
+            )
+        assert result is out
+        for row, visible in zip(out.tolist(), [3, 3, 3, 4, 4, 4, 5, 5], strict=True):
+            assert sorted(row) == [-1] * (512 - visible) + list(range(visible))
+    finally:
+        reset_workspace_manager()

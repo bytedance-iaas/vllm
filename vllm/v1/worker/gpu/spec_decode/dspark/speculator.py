@@ -80,6 +80,12 @@ class DSparkSpeculator(DFlashSpeculator):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
+        # Use the target topology, before the draft config replaces PCP with 1.
+        if vllm_config.is_dsv41_full_prefill_pcp_mooncake:
+            window = vllm_config.model_config.hf_text_config.sliding_window
+            if isinstance(window, int) and window > 0:
+                self._context_projection_chunk_size = self.max_num_reqs * window
+
         # DSpark consumes mean-pooled target aux hidden states at the target
         # layers, combined to hidden_size via main_proj. Store that combined
         # main_x (hidden_size wide). DSpark does not use the same pre-allocated buffer

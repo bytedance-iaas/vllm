@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
+from importlib import import_module
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,8 +10,6 @@ import torch
 
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.models.deepseek_v41 import attention as attention_module
-from vllm.models.deepseek_v41.amd import model as amd_model_module
-from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
 from vllm.models.deepseek_v41.compressor import CompressorStateCache
 from vllm.models.deepseek_v41.decoder_replay_layers import (
     DecoderReplayLayers,
@@ -62,8 +61,12 @@ def test_cache_specs_declare_tp_replication(cache_cls):
     not current_platform.is_cuda() or current_platform.device_count() < 8,
     reason="Requires eight CUDA GPUs",
 )
-@pytest.mark.parametrize("pp_size,dp_size", [(2, 1), (1, 2)], ids=["pp-pcp", "dp-pcp"])
-def test_pcp_generates_with_pipeline_or_data_parallelism(pp_size, dp_size):
+@pytest.mark.parametrize(
+    "pp_size,dp_size,dspark",
+    [(2, 1, False), (1, 2, False), (1, 2, True)],
+    ids=["pp-pcp", "dp-pcp", "dp-pcp-replicated-dspark"],
+)
+def test_pcp_generates_with_pipeline_or_data_parallelism(pp_size, dp_size, dspark):
     """PCP composes with PP or DP through real-weight serving and generation."""
     from tests.utils import RemoteOpenAIServer
 
@@ -80,6 +83,11 @@ def test_pcp_generates_with_pipeline_or_data_parallelism(pp_size, dp_size):
         --enable-chunked-prefill --no-enable-prefix-caching --no-swa-bounded-replay
         --enforce-eager --no-async-scheduling
     """.split()
+    if dspark:
+        args += [
+            "--speculative-config",
+            '{"method":"dspark","num_speculative_tokens":5}',
+        ]
     env: dict[str, str] = {}
     if pp_size > 1:
         env["VLLM_PP_LAYER_PARTITION"] = "14,26"
@@ -133,6 +141,7 @@ def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
     rotary = SimpleNamespace(cos_sin_cache=torch.empty(0))
     layer = SimpleNamespace(
         use_pcp=pcp_size > 1,
+        _pack_pcp_kv=False,
         _run_parallel_input_projections=lambda hidden: (hidden, None, None),
         _split_qkv_and_norm=lambda projected: (None, None, kv),
         swa_cache_layer=SimpleNamespace(
@@ -160,16 +169,17 @@ def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
     assert gather.call_count == (2 if pcp_size > 1 else 0)
 
 
-@pytest.mark.parametrize("model_module", [model_module, amd_model_module])
+@pytest.mark.parametrize("is_amd", [False, True], ids=["nvidia", "amd"])
 @pytest.mark.parametrize(
     "pcp_size,use_ep", [(1, False), (2, True), (2, False), (4, False)]
 )
 @pytest.mark.parametrize("use_sp", [False, True])
 def test_pcp_gathers_routing_ids_once_after_local_input_preparation(
-    model_module, pcp_size, use_ep, use_sp, monkeypatch
+    is_amd, pcp_size, use_ep, use_sp, monkeypatch
 ):
     """Embedding keeps local IDs; all decoder layers receive aligned routing IDs."""
-    is_amd = model_module is amd_model_module
+    backend = "amd" if is_amd else "nvidia"
+    model_module = import_module(f"vllm.models.deepseek_v41.{backend}.model")
     gather = Mock(side_effect=lambda ids, dim: torch.cat([ids] * pcp_size, dim=dim))
     monkeypatch.setattr(
         model_module, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather)
@@ -327,6 +337,8 @@ def _rocm_pcp_config():
     ],
 )
 def test_rocm_pcp_rejects_unsupported_configurations(section, field, value):
+    from vllm.models.deepseek_v41.amd import model as amd_model_module
+
     config = _rocm_pcp_config()
     amd_model_module._validate_pcp_config(config)
     setattr(getattr(config, section), field, value)
@@ -336,6 +348,8 @@ def test_rocm_pcp_rejects_unsupported_configurations(section, field, value):
 
 def test_rocm_pcp_attention_skips_stream_overlap_path(monkeypatch):
     """The ROCm overlap path caches the compressor latent without the PCP gather."""
+    from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
+
     attention = object.__new__(DeepseekV41ROCMAiterMLAAttention)
     torch.nn.Module.__init__(attention)
     attention.use_pcp = True
@@ -353,3 +367,72 @@ def test_rocm_pcp_attention_skips_stream_overlap_path(monkeypatch):
     ):
         assert attention(torch.arange(2), hidden_states) is hidden_states
     base_forward.assert_called_once()
+
+
+def test_pcp_swa_groups_share_only_the_batch_positions(monkeypatch):
+    from vllm.models.deepseek_v41 import sparse_mla
+    from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
+        DeepseekSparseSWAFlashInferMetadataBuilder as Builder,
+    )
+    from vllm.models.deepseek_v41.nvidia.model_state import ReplayAttnMetadata
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.attention.backends.mla.sparse_swa import (
+        DeepseekSparseSWAMetadataBuilder,
+    )
+
+    gathered = []
+
+    def gather(x, dim):
+        gathered.append(x)
+        return torch.cat([x, x + 8], dim=dim)
+
+    def local_build(self, prefix, cm, fast, replay_start):
+        return SimpleNamespace(slot_mapping=cm.slot_mapping, start=replay_start)
+
+    monkeypatch.setattr(
+        sparse_mla, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather)
+    )
+    monkeypatch.setattr(DeepseekSparseSWAMetadataBuilder, "build", local_build)
+    builder = Builder.__new__(Builder)
+    builder.pcp_size, builder.pcp_rank = 2, 1
+    builder.max_image_tokens = 0
+    query = torch.tensor([0, 2], dtype=torch.int32)
+    pos = torch.tensor([1, 2])
+    slots = torch.tensor([-1, 4, 7, 10])
+    cm = CommonAttentionMetadata(
+        query_start_loc=query,
+        query_start_loc_cpu=query,
+        seq_lens=query[1:],
+        num_reqs=1,
+        num_actual_tokens=2,
+        max_query_len=2,
+        max_seq_len=3,
+        block_table_tensor=torch.zeros(1, 1, dtype=torch.int32),
+        slot_mapping=slots,
+        positions=pos,
+    )
+
+    def build(common, shared, start=0):
+        extras = ReplayAttnMetadata(torch.tensor([start]), pcp_positions=shared)
+        return builder.build(0, common, **extras.get_extra_attn_kwargs(builder, 1))
+
+    shared = sparse_mla.PCPCachePositions()
+    a = build(cm, shared)
+    b = build(cm.replace(slot_mapping=slots + 3), shared, 1)
+    assert len(gathered) == 1
+    assert a.cache_positions is b.cache_positions
+    assert a.cache_positions.tolist() == [1, 2, 9, 10]
+    assert a.slot_mapping.tolist() == [7, 10] and b.slot_mapping.tolist() == [10, 13]
+    assert a.cache_slot_mapping is slots and b.cache_slot_mapping.tolist() == [
+        2,
+        7,
+        10,
+        13,
+    ]
+    assert a.start.item() == 0 and b.start.item() == 1
+
+    retained = cm.replace(positions=pos + 40)
+    fresh = build(retained, sparse_mla.PCPCachePositions())
+    assert fresh.cache_positions.tolist() == [41, 42, 49, 50]
+    assert build(retained, None).cache_positions is not fresh.cache_positions
+    assert len(gathered) == 3

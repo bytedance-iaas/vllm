@@ -334,6 +334,14 @@ if TYPE_CHECKING:
     VLLM_TK300_PEER_LM_HEAD: bool = False
     VLLM_TK300_FLASHINFER_CANDIDATE: bool = False
     VLLM_TK300_DP_VERIFY_TUNING: bool = False
+    VLLM_DSV41_PCP_PACK_SWA: bool = False
+    VLLM_DSV41_PCP_PACK_KV: bool = False
+    VLLM_DSV41_PCP_SWA_TAILS: bool = False
+    VLLM_DSV41_PCP_SWA_PRIORITY: bool = False
+    VLLM_DSV41_PCP_INPLACE_Q_ROPE: bool = False
+    VLLM_DSV41_PCP_ALIGN_REPLAY: bool = False
+    VLLM_DSV41_PCP_REPLAY_OWNER_MOE: bool = False
+    VLLM_DSV41_PCP_SHARD_INDEXER: bool = False
     VLLM_DSV41_MIXED_REPLAY_GRAPH: bool = False
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: int = 0
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
@@ -2285,6 +2293,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TK300_DP_VERIFY_TUNING": lambda: (
         os.getenv("VLLM_TK300_DP_VERIFY_TUNING") == "1"
+    ),
+    "VLLM_DSV41_PCP_PACK_SWA": lambda: os.getenv("VLLM_DSV41_PCP_PACK_SWA") == "1",
+    "VLLM_DSV41_PCP_PACK_KV": lambda: os.getenv("VLLM_DSV41_PCP_PACK_KV") == "1",
+    "VLLM_DSV41_PCP_SWA_TAILS": lambda: os.getenv("VLLM_DSV41_PCP_SWA_TAILS") == "1",
+    "VLLM_DSV41_PCP_SWA_PRIORITY": lambda: (
+        os.getenv("VLLM_DSV41_PCP_SWA_PRIORITY") == "1"
+    ),
+    "VLLM_DSV41_PCP_INPLACE_Q_ROPE": lambda: (
+        os.getenv("VLLM_DSV41_PCP_INPLACE_Q_ROPE") == "1"
+    ),
+    "VLLM_DSV41_PCP_ALIGN_REPLAY": lambda: (
+        os.getenv("VLLM_DSV41_PCP_ALIGN_REPLAY") == "1"
+    ),
+    "VLLM_DSV41_PCP_SHARD_INDEXER": lambda: (
+        os.getenv("VLLM_DSV41_PCP_SHARD_INDEXER") == "1"
+    ),
+    "VLLM_DSV41_PCP_REPLAY_OWNER_MOE": lambda: (
+        os.getenv("VLLM_DSV41_PCP_REPLAY_OWNER_MOE") == "1"
     ),
     "VLLM_DSV41_MIXED_REPLAY_GRAPH": lambda: (
         os.getenv("VLLM_DSV41_MIXED_REPLAY_GRAPH") == "1"

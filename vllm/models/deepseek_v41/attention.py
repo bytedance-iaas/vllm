@@ -391,7 +391,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.layer_id = layer_id
 
         self.prefix = prefix  # Alias for compatibility with compressor
-        self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         self.hidden_size = config.hidden_size
         self.n_heads = config.num_attention_heads
         assert self.n_heads % tp_size == 0
@@ -434,6 +433,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.candidate_block_size = getattr(config, "candidate_block_size", 0)
 
         is_backbone = layer_id < config.num_hidden_layers
+        # DSpark attention is replicated even when its MoE uses the target EP group.
+        self.use_pcp = (
+            is_backbone
+            and vllm_config.parallel_config.prefill_context_parallel_size > 1
+        )
         self.is_kv_source = is_backbone and layer_id in self.kv_source_layers
         self.always_gathers_compressed_kv = self.is_kv_source
         self.is_index_source = is_backbone and layer_id in self.index_source_layers
@@ -587,6 +591,22 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 candidate_write=is_candidate_source,
             )
 
+        op = self.indexer.indexer_op if self.indexer is not None else None
+        self._shard_replay_indexer = (
+            envs.VLLM_DSV41_PCP_SHARD_INDEXER
+            and vllm_config.is_dsv41_sm120_packed_pcp_producer
+            and self.indexer is not None
+            and self.indexer.n_head == 32
+            and self.indexer.compress_ratio == 1
+            and isinstance(op, SparseAttnIndexer)
+            and op.use_fp4_cache
+            and op.head_dim == 128
+            and op.topk_tokens == 512
+            and op.logits_dtype == torch.float32
+            and op.candidate_blocks is not None
+            and op.candidate_blocks.shape[1] == 2048
+            and op.candidate_block_size == 8
+        )
         self.aux_stream_list = aux_stream_list
         # [0]: GEMM start / post-GEMM event0. [1..3]: GEMM done events;
         # [1] doubles as post-GEMM event1. Reuse is safe: GEMM fully joins
@@ -609,6 +629,42 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             self.packed_kv_cache_dtype,
         )
         self.kv_mxfp8 = _use_v41_mxfp8_kv_record(self.kv_cache_dtype)
+        self._pack_swa_before_gather = (
+            self.use_pcp
+            and envs.VLLM_DSV41_PCP_PACK_SWA
+            and self.kv_mxfp8
+            and vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            and not vllm_config.parallel_config.enable_dbo
+            and current_platform.is_device_capability(120)
+        )
+        self._swa_stream = aux_stream_list[0] if aux_stream_list else None
+        if (
+            self._pack_swa_before_gather
+            and self._swa_stream is not None
+            and envs.VLLM_DSV41_PCP_SWA_PRIORITY
+        ):
+            from .nvidia.ops.pcp_swa import swa_communication_stream
+
+            # A long Q GEMM otherwise keeps the SWA pack and NCCL kernels
+            # queued behind it even on a separate, equal-priority stream.
+            self._swa_stream = swa_communication_stream(self._swa_stream.device)
+            logger.info_once("Using a priority stream for V4.1 PCP SWA exchange.")
+        self._pcp_inplace_q_rope = (
+            self._pack_swa_before_gather
+            and envs.VLLM_DSV41_PCP_INPLACE_Q_ROPE
+            and self.n_local_heads == self.padded_heads
+            and not self.accepts_unnormed_unroped_query
+        )
+        self._pack_pcp_kv = (
+            self._pack_swa_before_gather
+            and envs.VLLM_DSV41_PCP_PACK_KV
+            and self.kv_cache_dtype == "nvfp4_ds_mla"
+            and self.is_kv_source
+            and self.indexer is not None
+            and self.indexer.owns_k
+            and self.indexer.use_fp4_kv
+            and self.indexer.head_dim == 128
+        )
         self.swa_bytes_per_token = 528 if self.kv_mxfp8 else 584
         # nvfp4_ds_mla keeps the MXFP8 sliding-window record and stores the
         # compressed cache as NVFP4 (256 B of e2m1 pairs + 32 e4m3 scales).
@@ -625,7 +681,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         swa_bounded_replay = cache_config.swa_bounded_replay
         if (
             swa_bounded_replay
-            and vllm_config.parallel_config.prefill_context_parallel_size > 1
+            and self.use_pcp
             and not cache_config.enable_prefix_caching
         ):
             logger.warning_once("SWA bounded replay with PCP requires prefix caching.")
@@ -662,6 +718,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 else None
             ),
             bounded_replay=swa_bounded_replay,
+        )
+        self._pcp_swa_tail_window = (
+            self.window_size
+            if self._pack_swa_before_gather
+            and swa_bounded_replay
+            and envs.VLLM_DSV41_PCP_SWA_TAILS
+            else 0
         )
 
         # The attention layer itself was already registered with the
@@ -816,6 +879,18 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
             cache_kv, slot_mapping = kv, swa_metadata.slot_mapping
             if self.use_pcp:
+                if (
+                    self._pack_pcp_kv
+                    and self.compress_ratio == 1
+                    and kv.shape[0] >= 128
+                ):
+                    from .nvidia.ops.pcp_kv import gather_kv_records
+
+                    assert self.compressor is not None
+                    latent = self.compressor(kv_score, positions)
+                    assert latent is not None
+                    gather_kv_records(self, get_pcp_group(), attn_metadata, latent, kv)
+                    return
                 cache_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
                 assert swa_metadata.cache_slot_mapping is not None
                 assert swa_metadata.cache_positions is not None
@@ -953,45 +1028,35 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         indexer = self.indexer
         compressor = self.compressor
         aux_streams = self.aux_stream_list
+        # Shapes are padded identically on all PCP ranks. Never branch on
+        # the local number of valid rows when changing a collective.
+        pack_swa = (
+            self._pack_swa_before_gather
+            and kv.shape[0] >= 512
+            and isinstance(attn_metadata, dict)
+        )
 
         def project_query_and_cache_kv() -> torch.Tensor:
             q = self._wq_b_proj(qr, qr_scale).view(
                 -1, self.n_local_heads, self.head_dim
             )
-            return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
+            return self._fused_qnorm_rope_kv_insert(
+                q, kv, positions, attn_metadata, separate_swa=pack_swa
+            )
 
-        index_q: torch.Tensor | None = None
-        index_q_scale: torch.Tensor | None = None
-        index_weights_out: torch.Tensor | None = None
-        latent: torch.Tensor | None = None
-        # Keep PCP collectives on one stream in the same order on every rank.
-        aux_stream = (
-            aux_streams[0] if aux_streams is not None and not self.use_pcp else None
+        # Packed K is produced entirely by the cache stream. Indexer Q
+        # (including the short-context and empty-rank paths) never reads it.
+        pack_kv = (
+            pack_swa
+            and self._pack_pcp_kv
+            and self.compress_ratio == 2
+            and compressor is not None
+            and kv.shape[0] >= 768
         )
-
-        if compressor is not None:
-            # Q projection / KV insertion on the default stream overlaps the
-            # compressor on aux stream 0 (sequential on ROCm).
-            q, latent = maybe_execute_in_parallel(
-                project_query_and_cache_kv,
-                lambda: compressor(kv_score, positions),
-                self.ln_events[0],
-                self.ln_events[1],
-                aux_stream,
-            )
-        else:
-            q = project_query_and_cache_kv()
-
-        cache_latent = latent
+        indexer_result = None
+        latent: torch.Tensor | None = None
+        cache_latent: torch.Tensor | None = None
         cache_positions = positions
-        if self.use_pcp and latent is not None:
-            assert isinstance(attn_metadata, dict)
-            swa_metadata = cast(
-                "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
-            )
-            assert swa_metadata.cache_positions is not None
-            cache_latent = get_pcp_group().all_gather(latent, dim=0)
-            cache_positions = swa_metadata.cache_positions
 
         def prepare_indexer():
             if indexer is None:
@@ -1005,20 +1070,110 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 qr_scale,
                 cache_latent=cache_latent,
                 cache_positions=cache_positions,
+                cache_published=pack_kv,
             )
 
-        if compressor is not None:
-            indexer_result, _ = maybe_execute_in_parallel(
-                prepare_indexer,
-                lambda: compressor.insert_cache(
-                    cache_latent, cache_positions, self.rotary_emb
-                ),
+        # Keep PCP collectives on one stream in the same order on every rank.
+        aux_stream = (
+            aux_streams[0] if aux_streams is not None and not self.use_pcp else None
+        )
+
+        if pack_swa:
+            from .nvidia.ops.pcp_swa import gather_swa_records
+
+            assert isinstance(attn_metadata, dict)
+            swa = cast(
+                "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
+            )
+            assert (
+                swa.cache_slot_mapping is not None and swa.cache_positions is not None
+            )
+            logger.info_once("Gathering prepacked V4.1 SWA records over PCP.")
+
+            def publish_swa() -> None:
+                gather_swa_records(
+                    get_pcp_group(),
+                    kv,
+                    swa.cache_positions,
+                    swa.cache_slot_mapping,
+                    self.rotary_emb.cos_sin_cache,
+                    self.swa_cache_layer.kv_cache,
+                    query_start_loc=swa.query_start_loc,
+                    max_segments_per_rank=swa.pcp_max_segments_per_rank,
+                    window=self._pcp_swa_tail_window,
+                )
+
+            if pack_kv:
+                from .nvidia.ops.pcp_kv import gather_kv_records
+
+                def publish_caches() -> None:
+                    # SWA, ring tails and the paired KV records keep the
+                    # same collective order even on a padding-only rank.
+                    assert compressor is not None
+                    publish_swa()
+                    local = compressor(kv_score, positions)
+                    assert local is not None
+                    gather_kv_records(self, get_pcp_group(), attn_metadata, local)
+
+                def project_queries():
+                    return project_query_and_cache_kv(), prepare_indexer()
+
+                # Wait once, immediately before sparse attention needs both
+                # the index keys and the two KV caches.
+                (q, indexer_result), _ = maybe_execute_in_parallel(
+                    project_queries,
+                    publish_caches,
+                    self.ln_events[0],
+                    self.ln_events[1],
+                    self._swa_stream,
+                )
+            else:
+                q, _ = maybe_execute_in_parallel(
+                    project_query_and_cache_kv,
+                    publish_swa,
+                    self.ln_events[0],
+                    self.ln_events[1],
+                    self._swa_stream,
+                )
+                if compressor is not None:
+                    latent = compressor(kv_score, positions)
+        elif compressor is not None:
+            # Q projection / KV insertion on the default stream overlaps the
+            # compressor on aux stream 0 (sequential on ROCm).
+            q, latent = maybe_execute_in_parallel(
+                project_query_and_cache_kv,
+                lambda: compressor(kv_score, positions),
                 self.ln_events[0],
                 self.ln_events[1],
                 aux_stream,
             )
         else:
-            indexer_result = prepare_indexer()
+            q = project_query_and_cache_kv()
+
+        if self.use_pcp and latent is not None:
+            assert isinstance(attn_metadata, dict)
+            swa_metadata = cast(
+                "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
+            )
+            assert swa_metadata.cache_positions is not None
+            cache_positions = swa_metadata.cache_positions
+            cache_latent = get_pcp_group().all_gather(latent, dim=0)
+        else:
+            cache_latent = latent
+
+        if indexer_result is None:
+            if compressor is not None:
+                indexer_result, _ = maybe_execute_in_parallel(
+                    prepare_indexer,
+                    lambda: compressor.insert_cache(
+                        cache_latent, cache_positions, self.rotary_emb
+                    ),
+                    self.ln_events[0],
+                    self.ln_events[1],
+                    aux_stream,
+                )
+            else:
+                indexer_result = prepare_indexer()
         index_q, index_q_scale, index_weights_out = indexer_result
 
         self._sparse_indexer_and_attn(
@@ -1113,7 +1268,24 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         positions: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
-        if self.indexer is not None and index_q is not None:
+        sharded = False
+        if self._shard_replay_indexer and self.indexer is not None:
+            from .nvidia.ops.pcp_indexer import try_sharded_replay
+
+            op = self.indexer.indexer_op
+            assert isinstance(op, SparseAttnIndexer)
+            sharded = try_sharded_replay(
+                index_q,
+                index_q_scale,
+                index_weights,
+                kv=op.k_cache.kv_cache,
+                prefix=op.k_cache.prefix,
+                indices=op.topk_indices_buffer,
+                candidates=op.candidate_blocks,
+                write=op.candidate_write,
+                backend=op.topk_backend,
+            )
+        if not sharded and self.indexer is not None and index_q is not None:
             assert index_weights is not None
             q_quant = (index_q, index_q_scale) if index_q_scale is not None else index_q
             self.indexer.indexer_op(
@@ -1135,6 +1307,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         attn_metadata: (
             dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
         ),
+        *,
+        separate_swa: bool = False,
     ) -> torch.Tensor:
         """Ready `q` for the attention kernel and publish this step's KV.
 
@@ -1174,7 +1348,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         cos_sin_cache = self.rotary_emb.cos_sin_cache
         cache_dtype = swa_kv_cache.dtype
         slot_mapping = swa_metadata.slot_mapping
-        if self.use_pcp:
+        if separate_swa:
+            slot_mapping = slot_mapping[:0]
+        elif self.use_pcp:
             cache_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
             assert swa_metadata.cache_slot_mapping is not None
             assert swa_metadata.cache_positions is not None
@@ -1195,6 +1371,27 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         # kv is unchanged; attention reads kv solely via swa_kv_cache.
         if cache_dtype == torch.uint8:
+            if (
+                self._pcp_inplace_q_rope
+                and slot_mapping.numel() == 0
+                and q.is_contiguous()
+                and q.numel() > 0
+            ):
+                # PCP handles all SWA writes separately. Q is the private,
+                # unpadded output of wq_b and the input was already normed.
+                # Rotate only the GPT-J suffix, leaving the NoPE prefix in place.
+                logger.info_once("Rotating V4.1 PCP queries in place.")
+                torch.ops._C.rotary_embedding(
+                    positions,
+                    q,
+                    None,
+                    self.head_dim,
+                    cos_sin_cache,
+                    False,
+                    self.nope_head_dim,
+                    False,
+                )
+                return q
             # fp8_ds_mla UE8M0 paged path. Horizontally fused:
             #   Q side: GPT-J RoPE, zero-filling the padding head slots; the
             #           kernel allocates and returns the padded q tensor. An
@@ -1624,6 +1821,23 @@ class DeepseekV4Indexer(nn.Module):
             return
         assert self.owns_k
         indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
+        self._produce_k_into(
+            latent,
+            positions,
+            rotary_emb,
+            self.k_cache.kv_cache,
+            indexer_metadata.slot_mapping,
+        )
+
+    def _produce_k_into(
+        self,
+        latent: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb: nn.Module,
+        cache: torch.Tensor,
+        slots: torch.Tensor,
+    ) -> None:
+        """Use the same projection and quantizer for pages and PCP records."""
         # ReplicatedLinear returns (output, bias); bias is None. Rows at
         # non-boundary tokens hold garbage latent and are skipped by the
         # store kernel.
@@ -1634,8 +1848,8 @@ class DeepseekV4Indexer(nn.Module):
             rotary_emb.cos_sin_cache,
             self.k_norm.weight,
             self.k_norm.variance_epsilon,
-            self.k_cache.kv_cache,
-            indexer_metadata.slot_mapping,
+            cache,
+            slots,
             self.compress_ratio,
             self.use_fp4_kv,
         )
@@ -1682,6 +1896,7 @@ class DeepseekV4Indexer(nn.Module):
         *,
         cache_latent: torch.Tensor | None = None,
         cache_positions: torch.Tensor | None = None,
+        cache_published: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         if cache_latent is None:
             cache_latent = latent
@@ -1694,6 +1909,14 @@ class DeepseekV4Indexer(nn.Module):
                 indexer_metadata.num_decode_tokens + indexer_metadata.num_prefill_tokens
             )
             if num_tokens == 0 and self.k_cache.sm120_mxfp4:
+                # Other PCP ranks can still have valid K writes.
+                if (
+                    self.owns_k
+                    and cache_latent is not None
+                    and cache_latent is not latent
+                    and not cache_published
+                ):
+                    self._produce_k(cache_latent, cache_positions, rotary_emb)
                 assert self.topk_indices_buffer is not None
                 self.topk_indices_buffer[: positions.shape[0]].fill_(-1)
                 return None, None, None
@@ -1703,7 +1926,7 @@ class DeepseekV4Indexer(nn.Module):
             ):
                 # candidates num smaller than topk, every candidate is selected
                 # but we still need to build k cache
-                if self.owns_k:
+                if self.owns_k and not cache_published:
                     self._produce_k(cache_latent, cache_positions, rotary_emb)
                 assert self.topk_indices_buffer is not None
                 if num_tokens > 0:
@@ -1717,7 +1940,7 @@ class DeepseekV4Indexer(nn.Module):
                     )
                 return None, None, None
 
-        if self.owns_k:
+        if self.owns_k and not cache_published:
             # K write must land before indexer_op reads the cache
             # (skip_k_cache_insert=True).
             self._produce_k(cache_latent, cache_positions, rotary_emb)

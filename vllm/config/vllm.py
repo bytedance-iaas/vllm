@@ -652,6 +652,54 @@ class VllmConfig:
         return frontend_logs and worker_returns_records and worker_times
 
     @property
+    def is_dsv41_full_prefill_pcp_mooncake(self) -> bool:
+        model = self.model_config
+        pc = self.parallel_config
+        spec = self.speculative_config
+        kv = self.kv_transfer_config
+        if not (
+            kv is not None
+            and pc.prefill_context_parallel_size == 8
+            and pc.tensor_parallel_size == pc.pipeline_parallel_size == 1
+            and pc.data_parallel_size == pc.decode_context_parallel_size == 1
+            and pc.enable_expert_parallel
+            and pc.all2all_backend == "allgather_reducescatter"
+            and not pc.use_ubatching
+            and model is not None
+            and model.architecture == "DeepseekV41ForCausalLM"
+            and model.enforce_eager
+            and self.lora_config is None
+            and spec is not None
+            and spec.use_dspark()
+            and spec.num_speculative_tokens == 5
+            and not spec.enable_adaptive_verification
+            and self.cache_config.swa_bounded_replay
+        ):
+            return False
+        child = kv.get_unique_connector_config("MooncakeConnector")
+        return (
+            child is not None
+            and child.kv_role == "kv_producer"
+            and child.kv_buffer_device == "cuda"
+            and child.get_from_extra_config("mooncake_protocol", "rdma") == "rdma"
+            and (
+                not self.scheduler_config.async_scheduling
+                or child.get_from_extra_config("pcp_async_prefill", False) is True
+            )
+        )
+
+    @property
+    def is_dsv41_sm120_packed_pcp_producer(self) -> bool:
+        return (
+            self.is_dsv41_full_prefill_pcp_mooncake
+            and current_platform.is_device_capability(120)
+            and self.cache_config.cache_dtype == "nvfp4_ds_mla"
+            and self.attention_config.resolve_indexer_kv_dtype("fp8") == "mxfp4"
+            and self.cache_config.block_size == 128
+            and not self.scheduler_config.disable_hybrid_kv_cache_manager
+        )
+
+    @property
     def max_concurrent_batches(self) -> int:
         # PP requires PP-size concurrent batches to fill the pipeline.
         # Async scheduling requires 2 concurrent batches to overlap.

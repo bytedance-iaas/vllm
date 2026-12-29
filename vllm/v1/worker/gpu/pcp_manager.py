@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
@@ -38,6 +39,20 @@ class PCPBatchMetadata:
     global_seq_lens_cpu_upper_bound_np: np.ndarray
     # [num_reqs_after_padding], set only under PCP+DCP.
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
+    suffix_segments: tuple[tuple[int, int], ...] = ()
+    max_segments_per_rank: int | None = None
+
+    def single_suffix_owner(self, window: int, kept: int) -> int | None:
+        """Prove one rank owns *all* retained rows using the global partition."""
+        if not self.suffix_segments or kept <= 0:
+            return None
+        owner = self.suffix_segments[0][0]
+        covered = 0
+        for rank, length in self.suffix_segments:
+            if rank != owner:
+                return None
+            covered += min(window, length)
+        return owner if covered == kept else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +88,8 @@ class PCPManager:
         dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
+        record_replay_owner: bool = False,
+        replay_window: int = 0,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
@@ -81,6 +98,10 @@ class PCPManager:
         self.dcp_rank = dcp_rank
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
+        self._record_replay_owner = (
+            record_replay_owner and pcp_world_size == 8 and dcp_world_size == 1
+        )
+        self._replay_window = replay_window if self._record_replay_owner else 0
 
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
@@ -286,9 +307,17 @@ class PCPManager:
             if query_len == 0:
                 continue
             chunk_indices: tuple[int, ...]
+            shift = 0
             if not replicated[global_batch_req_idx]:
                 chunk_size = (query_len + num_chunks - 1) // num_chunks
                 chunk_indices = (rank, num_chunks - 1 - rank)
+                if self._replay_window:
+                    tail = query_len - (num_chunks - 1) * chunk_size
+                    missing = self._replay_window - tail
+                    if tail > 0 and 0 < missing < chunk_size:
+                        # The first and last chunks share an owner. Moving every
+                        # interior boundary preserves per-rank collective shapes.
+                        shift = missing
             elif self.shard_decode_requests:
                 chunk_size = query_len
                 # KV and hidden states are gathered back to every PCP rank, so
@@ -305,6 +334,13 @@ class PCPManager:
             for chunk_idx in chunk_indices:
                 chunk_offset = chunk_idx * chunk_size
                 chunk_len = min(chunk_size, query_len - chunk_offset)
+                if shift:
+                    if chunk_idx:
+                        chunk_offset -= shift
+                    if chunk_idx == 0:
+                        chunk_len -= shift
+                    elif chunk_idx == num_chunks - 1:
+                        chunk_len += shift
                 if chunk_len <= 0:
                     continue
                 yield global_batch_req_idx, chunk_offset, chunk_len
@@ -417,6 +453,23 @@ class PCPManager:
         )
         return segments_by_rank, per_rank_num_tokens
 
+    def get_profile_num_tokens(
+        self, max_num_tokens: int, max_num_reqs: int, max_decode_query_len: int = 1
+    ) -> int:
+        """Conservatively bound the largest rank-local target forward."""
+        pcp_size = self.pcp_world_size
+        # Two ceil-rounded chunks add at most (2 * PCP - 1) / PCP rows
+        # per request. A replicated decode can be wider with speculation.
+        overhead = max(2 * pcp_size - 1, (pcp_size - 1) * max_decode_query_len)
+        if self.dcp_world_size > 1:
+            # The longest short prefill replicated by this layout has
+            # (2 * PCP - 1)**2 tokens.
+            overhead = max(overhead, (pcp_size - 1) * (2 * pcp_size - 1) ** 2)
+        return min(
+            max_num_tokens,
+            (max_num_tokens + max_num_reqs * overhead) // pcp_size,
+        )
+
     def get_num_tokens_for_dispatch(
         self,
         num_scheduled_tokens: np.ndarray,
@@ -487,6 +540,15 @@ class PCPManager:
             padded_num_tokens=padded_num_tokens,
         )
 
+        suffix_segments: tuple[tuple[int, int], ...] = ()
+        if self._record_replay_owner:
+            ends = global_batch.query_start_loc_np[1:]
+            suffix_segments = tuple(
+                (rank, seg.num_tokens)
+                for rank, segments in enumerate(segments_by_rank)
+                for seg in segments
+                if seg.global_batch_slice.stop == ends[seg.global_batch_req_idx]
+            )
         local_segments = segments_by_rank[self.pcp_rank]
         if not local_segments:
             local_segments = [
@@ -700,6 +762,12 @@ class PCPManager:
             dcp_local_seq_lens=None,
             pcp=PCPBatchMetadata(
                 global_num_tokens=global_batch.num_tokens,
+                suffix_segments=suffix_segments,
+                max_segments_per_rank=(
+                    max(1, max(map(len, segments_by_rank)))
+                    if batch_desc.cg_mode == CUDAGraphMode.NONE
+                    else None
+                ),
                 global_query_lens_np=num_scheduled_tokens[
                     local_to_global_batch_req_idx_np
                 ],
@@ -824,11 +892,15 @@ class PCPManager:
         )
         return gathered_kv_slot_mappings
 
-    def restore_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self._hidden_restore_idx is None:
+    def restore_hidden_states(
+        self, hidden_states: torch.Tensor, rows: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if rows is None:
+            rows = self._hidden_restore_idx
+        if rows is None:
             return hidden_states
         gathered = get_pcp_group().all_gather(hidden_states, dim=0)
-        return gathered[self._hidden_restore_idx]
+        return gathered[rows]
 
     def get_draft_input_buffers(
         self, input_buffers: InputBuffers, num_tokens: int
@@ -922,7 +994,16 @@ def maybe_build_pcp_manager(
     dcp_size = parallel_config.decode_context_parallel_size
     dcp_rank = get_dcp_group().rank_in_group if dcp_size > 1 else 0
 
+    record_owner = (
+        envs.VLLM_DSV41_PCP_REPLAY_OWNER_MOE or envs.VLLM_DSV41_PCP_SHARD_INDEXER
+    ) and vllm_config.is_dsv41_full_prefill_pcp_mooncake
     return cls(
+        record_replay_owner=record_owner,
+        replay_window=(
+            vllm_config.model_config.hf_text_config.sliding_window
+            if record_owner and envs.VLLM_DSV41_PCP_ALIGN_REPLAY
+            else 0
+        ),
         pcp_world_size=pcp_size,
         pcp_rank=pcp_rank,
         device=device,
