@@ -54,7 +54,7 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from .async_worker import start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
-from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats
+from .policy import EPLB_POLICIES, AbstractEplbPolicy, CovarianceEplbPolicy, EplbStats
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
     AsyncEplbLayerResult,
@@ -64,6 +64,52 @@ from .rebalance_execute import (
 )
 
 logger = init_logger(__name__)
+
+
+def _expert_workspace(weights: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+    from vllm.v1.worker.workspace import current_workspace_manager
+
+    return current_workspace_manager().get_simultaneous(
+        *((tuple(w.shape), w.dtype) for w in weights)
+    )
+
+
+def _allocate_expert_buffer(
+    config: ParallelConfig, weights: Sequence[torch.Tensor]
+) -> list[torch.Tensor]:
+    """An empty list selects step-local scratch for synchronous PCP remaps."""
+    policy = config.eplb_config
+    if (
+        policy.policy == "covariance"
+        and not policy.use_async
+        and policy.communicator == "pynccl"
+        and config.prefill_context_parallel_size > 1
+        and config.pipeline_parallel_size == 1
+        and not config.enable_elastic_ep
+        and config.num_ubatches <= 1
+        and weights
+        and weights[0].is_cuda
+        and all(w.device == weights[0].device and w.is_contiguous() for w in weights)
+    ):
+        from vllm.v1.worker.workspace import (
+            current_workspace_manager,
+            is_workspace_manager_initialized,
+        )
+
+        if (
+            is_workspace_manager_initialized()
+            and not current_workspace_manager().is_locked()
+        ):
+            # Reserve before profiling or capture. A larger forward may replace
+            # this allocation, so never retain the views across steps.
+            views = _expert_workspace(weights)
+            if views[0].device == weights[0].device:
+                logger.info_once(
+                    "Sharing %d bytes of synchronous PCP EPLB scratch with forward.",
+                    sum(w.nbytes for w in weights),
+                )
+                return []
+    return [torch.empty_like(w) for w in weights]
 
 
 def _compute_eplb_load_stats(
@@ -616,7 +662,26 @@ class EplbState:
             logical_to_physical_map,
             logical_replica_count,
         )
-        self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
+        pc = self.parallel_config
+        balance_replicas = (
+            pc.eplb_config.balance_pcp_replicas
+            and model.num_redundant_experts > 0
+            and not self.is_async
+            and not pc.enable_elastic_ep
+            and pc.prefill_context_parallel_size == 8
+            and pc.tensor_parallel_size
+            == pc.data_parallel_size
+            == pc.pipeline_parallel_size
+            == 1
+            and not pc.use_ubatching
+            and current_platform.is_cuda()
+            and get_ep_group().world_size == 8
+        )
+        self._propagate_shared_tensors(
+            model,
+            num_unpadded_tokens_tensors,
+            physical_to_logical_map if balance_replicas else None,
+        )
 
         backend = self.parallel_config.eplb_config.communicator
         assert backend is not None, (
@@ -625,7 +690,7 @@ class EplbState:
         expert_buffer = (
             None
             if backend == "symm_mem"
-            else [torch.empty_like(w) for w in model.expert_weights[0]]
+            else _allocate_expert_buffer(self.parallel_config, model.expert_weights[0])
         )
         communicator = self.create_model_communicator(
             group_coordinator=get_eplb_group(),
@@ -791,8 +856,8 @@ class EplbState:
                     (self.expert_rearrangement_step, copied, stats)
                 )
 
-        # Update the expert load sliding window
-        if not is_dummy:
+        # Keep zero dummy steps aligned across the covariance observation window.
+        if not is_dummy or isinstance(self.policy, CovarianceEplbPolicy):
             should_record = self._should_record_current_step(log_stats=log_stats)
             for eplb_model_state in self.model_states.values():
                 if should_record:
@@ -937,6 +1002,7 @@ class EplbState:
         self,
         model: "MixtureOfExperts",  # type: ignore[name-defined]
         num_unpadded_tokens_tensors: list[torch.Tensor],
+        pcp_layout: torch.Tensor | None = None,
     ) -> None:
         """Propagate shared tensors to every `EplbLayerState`.
 
@@ -964,6 +1030,13 @@ class EplbState:
             if ls is not None:
                 ls.should_record_tensor = self.should_record_tensor
                 ls.num_unpadded_tokens_tensors = num_unpadded_tokens_tensors
+                # Synchronous migrations update all three maps in place. Keep
+                # a view of this layer, never a host-side snapshot of its layout.
+                ls.pcp_replica_layout = (
+                    pcp_layout[ls.moe_layer_idx]
+                    if pcp_layout is not None and ls.moe_layer_idx is not None
+                    else None
+                )
 
     def rearrange(
         self,
@@ -1049,6 +1122,15 @@ class EplbState:
             num_nodes = get_node_count()
             num_gpus = ep_group.size()
 
+        plan_window = (
+            isinstance(self.policy, CovarianceEplbPolicy)
+            and not is_profile
+            and not use_last_expert_load
+            and rank_mapping is None
+            and not self.parallel_config.enable_elastic_ep
+            and num_nodes == 1
+            and num_gpus > 1
+        )
         if num_gpus % num_nodes != 0:
             num_nodes = 1
             logger.warning_once(
@@ -1077,16 +1159,26 @@ class EplbState:
                     old_physical_to_logical_map = (
                         eplb_model_state.physical_to_logical_map.cpu()
                     )
-                new_physical_to_logical_map = self.policy.rebalance_experts(
-                    EplbStats(
-                        global_expert_load_window=load_window_cpu,
-                        num_replicas=num_replicas,
-                        num_groups=num_groups,
-                        num_nodes=num_nodes,
-                        num_gpus=num_gpus,
-                    ),
-                    old_physical_to_logical_map,
-                )
+                new_physical_to_logical_map = None
+                if plan_window and num_replicas % num_gpus == 0:
+                    with gpu_sync_allowed():
+                        new_physical_to_logical_map = CovarianceEplbPolicy.plan_window(
+                            eplb_model_state.expert_load_window,
+                            old_physical_to_logical_map,
+                            get_ep_group().cpu_group,
+                            load_window_cpu.size(-1),
+                        )
+                if new_physical_to_logical_map is None:
+                    new_physical_to_logical_map = self.policy.rebalance_experts(
+                        EplbStats(
+                            load_window_cpu,
+                            num_replicas,
+                            num_groups,
+                            num_nodes,
+                            num_gpus,
+                        ),
+                        old_physical_to_logical_map,
+                    )
 
                 skip_rearrange = False
                 if (
@@ -1119,7 +1211,8 @@ class EplbState:
                         eplb_model_state.physical_to_logical_map,
                         new_physical_to_logical_map,
                         eplb_model_state.model.expert_weights,
-                        eplb_model_state.expert_buffer,
+                        eplb_model_state.expert_buffer
+                        or _expert_workspace(model.expert_weights[0]),
                         ep_group,
                         eplb_model_state.communicator,
                         is_profile,
@@ -1156,6 +1249,11 @@ class EplbState:
                 eplb_model_state.num_committed_layers = 0
                 eplb_model_state.worker_progress = -1
                 eplb_model_state.rebalanced = True
+        if isinstance(self.policy, CovarianceEplbPolicy) and not is_profile:
+            # The sampled physical IDs belong to the previous placement.
+            for state in self.model_states.values():
+                state.expert_load_window.zero_()
+            self.expert_load_window_step = 0
         # Signal async thread to start transferring layers
         if self.is_async and (not is_profile):
             self.rearrange_event.record()
@@ -1400,6 +1498,9 @@ class EplbLayerState:
     router can read the correct per-[u]batch unpadded token count.
     """
 
+    moe_layer_idx: int | None = None
+    pcp_replica_layout: torch.Tensor | None = None
+
     def set_layer_state(
         self,
         moe_layer_idx: int,
@@ -1407,6 +1508,8 @@ class EplbLayerState:
         logical_to_physical_map: torch.Tensor,
         logical_replica_count: torch.Tensor,
     ) -> None:
+        self.moe_layer_idx = moe_layer_idx
+        self.pcp_replica_layout = None
         self.expert_load_view = expert_load_view[moe_layer_idx]
         self.logical_to_physical_map = logical_to_physical_map[moe_layer_idx]
         self.logical_replica_count = logical_replica_count[moe_layer_idx]
