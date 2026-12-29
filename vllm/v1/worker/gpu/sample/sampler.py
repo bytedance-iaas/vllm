@@ -33,6 +33,7 @@ from vllm.v1.worker.gpu.sample.logprob import (
 )
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
+from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
 from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
 from vllm.v1.worker.gpu.sample.trace_replay import TraceReplayState
@@ -68,6 +69,7 @@ class Sampler:
 
         # List order is pipeline order: bias adds, penalties scale, so the
         # two do not commute.
+        self._has_custom_processors = bool(custom_logits_processors)
         self.logits_processors: list[LogitsProcessor] = [
             logit_bias_state,
             self.penalties_state,
@@ -127,6 +129,44 @@ class Sampler:
             return None
         num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
         return num_logprobs, max_token_ids
+
+    def try_skip_discarded_prefill(
+        self, batch: InputBatch, prompt_logprobs: PromptLogprobsWorker
+    ) -> SamplerOutput | None:
+        """Skip logits if all global rows are unobserved intermediate chunks."""
+        idx = batch.idx_mapping_np
+        if (
+            not batch.num_reqs
+            or batch.pcp is not None
+            or batch.has_structured_output_reqs
+            or batch.num_draft_tokens
+            or self._has_custom_processors
+            or self.compute_nans
+            or self.return_sampling_mask
+            or self.trace_replay_state is not None
+            or not np.all(
+                batch.seq_lens_cpu_upper_bound.numpy()[: batch.num_reqs]
+                < batch.prefill_len_np
+            )
+            or self.get_logprobs_dims(idx) is not None
+            or np.any(prompt_logprobs.uses_prompt_logprobs[idx])
+            or any(req in prompt_logprobs.token_id_scores for req in batch.req_ids)
+            or (
+                self.thinking_budget_state.enabled
+                and np.any(self.thinking_budget_state.use_thinking_budget[idx])
+            )
+            or np.any(self.sampling_states.temperature.np[idx] != 0)
+        ):
+            return None
+        # Match get_num_sampled_and_rejected for seq_len < prefill_len.
+        sampled, rejected = batch.seq_lens.new_zeros((2, batch.num_reqs)).unbind()
+        return SamplerOutput(
+            batch.logits_indices.new_full((batch.num_reqs, 1), -1, dtype=torch.int64),
+            None,
+            None,
+            sampled,
+            rejected,
+        )
 
     def __call__(
         self,
