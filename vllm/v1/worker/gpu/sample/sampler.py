@@ -130,12 +130,12 @@ class Sampler:
         num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
         return num_logprobs, max_token_ids
 
-    def try_skip_discarded_prefill(
+    def can_discard_prefill(
         self, batch: InputBatch, prompt_logprobs: PromptLogprobsWorker
-    ) -> SamplerOutput | None:
+    ) -> bool:
         """Skip logits if all global rows are unobserved intermediate chunks."""
         idx = batch.idx_mapping_np
-        if (
+        return not (
             not batch.num_reqs
             or batch.pcp is not None
             or batch.has_structured_output_reqs
@@ -156,8 +156,10 @@ class Sampler:
                 and np.any(self.thinking_budget_state.use_thinking_budget[idx])
             )
             or np.any(self.sampling_states.temperature.np[idx] != 0)
-        ):
-            return None
+        )
+
+    @staticmethod
+    def discarded_prefill_output(batch: InputBatch) -> SamplerOutput:
         # Match get_num_sampled_and_rejected for seq_len < prefill_len.
         sampled, rejected = batch.seq_lens.new_zeros((2, batch.num_reqs)).unbind()
         return SamplerOutput(

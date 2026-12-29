@@ -175,6 +175,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
 )
@@ -347,6 +348,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._skip_pcp_prefill_sampler = (
             self._pcp_full_prefill
             and os.getenv("DSV41_PCP_SKIP_INTERMEDIATE_SAMPLER") == "1"
+        )
+
+        self._skip_pcp_intermediate_restore = (
+            self._skip_pcp_prefill_sampler
+            and os.getenv("DSV41_PCP_SKIP_INTERMEDIATE_RESTORE") == "1"
         )
 
         # Pooling models.
@@ -2047,6 +2053,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
+            if scheduler_output.pcp_next_chunk_window and self.pcp_manager is not None:
+                batch = self.pcp_manager.global_batch
+                eligible = (
+                    scheduler_output.skip_drafts
+                    and batch_desc.cg_mode == CUDAGraphMode.NONE
+                    and self._can_discard_pcp_restore(
+                        batch, self._can_discard_pcp_sample(batch, None, 0)
+                    )
+                )
+                input_batch.pcp_next_chunk_window = (
+                    self.pcp_manager.agree_replay_window(
+                        scheduler_output.pcp_next_chunk_window, eligible
+                    )
+                )
             block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
@@ -2358,6 +2378,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )[: input_batch.num_tokens]
         return None
 
+    def _can_discard_pcp_sample(
+        self, batch: InputBatch, grammar: GrammarOutput | None, num_spec_tokens: int
+    ) -> bool:
+        return (
+            self._skip_pcp_prefill_sampler
+            and not num_spec_tokens
+            and grammar is None
+            and self.pp_handler is None
+            and self.batch_sharder is None
+            and self.collective_lm_head is None
+            and self.aux_output_connector is None
+            and type(self.sampler) is Sampler
+            and self.prompt_logprobs_worker is not None
+            and self.sampler.can_discard_prefill(batch, self.prompt_logprobs_worker)
+        )
+
+    def _can_discard_pcp_restore(
+        self, batch: InputBatch, can_skip_sample: bool
+    ) -> bool:
+        return (
+            self._skip_pcp_intermediate_restore
+            and can_skip_sample
+            and self.adaptive_verification is None
+            and self.speculator is not None
+            and self.speculator.can_discard_prefill_context(batch)
+        )
+
     @torch.inference_mode()
     @step_eplb_after()
     def sample_tokens(
@@ -2406,31 +2453,47 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Last rank: sample tokens
         assert hidden_states is not None
         draft_hidden_states = hidden_states
+        local_window = input_batch.pcp_next_chunk_window
         if self.pcp_manager is not None:
+            input_batch = self.pcp_manager.global_batch
+
+        can_skip = self._can_discard_pcp_sample(
+            input_batch, grammar_output, num_spec_tokens
+        )
+        skip_restore = self._can_discard_pcp_restore(input_batch, can_skip)
+        if local_window and not skip_restore:
+            raise RuntimeError("PCP replay output requested after a write-only step")
+        if self.pcp_manager is not None and not skip_restore:
+            sampling_rows = None
+            logprobs = self.prompt_logprobs_worker
+            if (
+                self._pcp_full_prefill
+                and type(self.speculator) is DSparkSpeculator
+                and num_spec_tokens == 0
+                and not input_batch.num_draft_tokens
+                and input_batch.logits_indices.numel() == input_batch.num_reqs
+                and self.batch_sharder is None
+                and self.aux_output_connector is None
+                and logprobs is not None
+                and not np.any(
+                    logprobs.uses_prompt_logprobs[input_batch.idx_mapping_np]
+                )
+                and not any(
+                    req_id in logprobs.token_id_scores for req_id in input_batch.req_ids
+                )
+            ):
+                sampling_rows = self.speculator.bounded_context_rows(input_batch)
             hidden_states, aux_hidden_states, input_batch = (
-                self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
+                self.pcp_manager.restore_for_sampling(
+                    hidden_states, aux_hidden_states, rows=sampling_rows
+                )
             )
 
-        skipped = None
-        if (
-            self._skip_pcp_prefill_sampler
-            and not num_spec_tokens
-            and grammar_output is None
-            and self.pp_handler is None
-            and self.batch_sharder is None
-            and self.collective_lm_head is None
-            and self.aux_output_connector is None
-            and type(self.sampler) is Sampler
-            and self.prompt_logprobs_worker is not None
-        ):
-            skipped = self.sampler.try_skip_discarded_prefill(
-                input_batch, self.prompt_logprobs_worker
-            )
-        if skipped is not None:
-            sampler_output, num_sampled, num_rejected = (
-                skipped,
-                skipped.num_sampled,
-                skipped.num_rejected,
+        if can_skip:
+            sampler_output = Sampler.discarded_prefill_output(input_batch)
+            num_sampled, num_rejected = (
+                sampler_output.num_sampled,
+                sampler_output.num_rejected,
             )
         else:
             sampler_output, num_sampled, num_rejected = self.sample(
@@ -2530,7 +2593,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
-        if self.speculator is not None:
+        if skip_restore:
+            self.req_states.invalidate_drafts(input_batch.idx_mapping)
+        elif self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
                 self.speculator.prepare_propose(

@@ -171,6 +171,37 @@ def _indexer_exchange(rank, init_method):
         dist.destroy_process_group()
 
 
+def _replay_vote(rank, init_method):
+    from datetime import timedelta
+
+    from vllm.v1.worker.gpu import pcp_manager as pcp
+
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=8,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        group = SimpleNamespace(cpu_group=dist.group.WORLD)
+        manager = pcp.PCPManager.__new__(pcp.PCPManager)
+        with patch.object(pcp, "get_pcp_group", return_value=group):
+            assert manager.agree_replay_window(128, rank != 6) == 0
+            assert manager.agree_replay_window(128, True) == 128
+    finally:
+        dist.destroy_process_group()
+
+
+def test_pcp_write_only_collective_vote(tmp_path):
+    torch.multiprocessing.start_processes(
+        _replay_vote,
+        args=((tmp_path / "vote").as_uri(),),
+        nprocs=8,
+        start_method="fork",
+    )
+
+
 def test_indexer_owner_collectives(tmp_path):
     torch.multiprocessing.start_processes(
         _indexer_exchange,

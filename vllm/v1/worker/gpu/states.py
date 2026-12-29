@@ -117,6 +117,11 @@ class RequestState:
         if self.num_speculative_steps > 0:
             self.draft_tokens[req_idx].zero_()
 
+    def invalidate_drafts(self, idx_mapping: torch.Tensor) -> None:
+        # The global batch supplies device int64 indices. Do not stage a host
+        # scalar for advanced index assignment on the worker stream.
+        self.draft_tokens.index_fill_(0, idx_mapping, -1)
+
     def apply_staged_writes(self) -> None:
         self.prompt_len.copy_to_uva()
         self.prefill_len.copy_to_uva()

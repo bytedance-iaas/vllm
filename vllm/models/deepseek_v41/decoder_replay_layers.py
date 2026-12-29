@@ -67,6 +67,7 @@ class DecoderReplayLayers:
         self.has_early_aux = has_early_aux
         # Set by the model state every step; None runs the layers on the batch.
         self.replay_batch: ReplayBatch | None = None
+        self.write_only = False
         # Set by the model state with replay graphs: PIECEWISE model graphs of
         # this many tokens or more break out to the replay batch.
         self.trim_threshold: int | None = None
