@@ -17,6 +17,7 @@ from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
     MoEPermuteScratch,
     get_moe_permute_scratch,
     moe_permute,
+    moe_permute_mxfp4,
     moe_permute_unpermute_supported,
     moe_prepare_scatter,
     moe_unpermute,
@@ -35,6 +36,49 @@ if current_platform.is_rocm():
         "moe_permute_unpermute_supported is not defined for ROCm",
         allow_module_level=True,
     )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(120),
+    reason="The packed Humming PCP path targets SM120",
+)
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_mxfp4_scatter(dtype: torch.dtype) -> None:
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    gen = torch.Generator(device=device).manual_seed(4999)
+    scratch = MoEPermuteScratch(num_experts=384, num_local_experts=48, device=device)
+    mapping = torch.full((384,), -1, dtype=torch.int32, device=device)
+    mapping[144:192] = torch.arange(48, device=device)
+    for n in (1, 37, 3073, 128, 7):
+        x = torch.randint(
+            0, 256, (n, 2560), dtype=torch.uint8, generator=gen, device=device
+        )
+        scales = torch.randint(
+            0, 256, (n, 160), dtype=torch.uint8, generator=gen, device=device
+        ).view(torch.int32)
+        ids = torch.randint(0, 384, (n, 6), dtype=dtype, device=device, generator=gen)
+        ids[::11] = -1
+        ids[1::5] = torch.arange(144, 150, device=device)
+        if n == 7:
+            ids[:] = 0
+        y = x.new_empty((n * 6, 2560))
+        ref = moe_permute(x, scales, ids, 384, 48, mapping, y, scratch)
+        valid = int(ref[2][-1])
+        assert valid == int(((ids >= 144) & (ids < 192)).sum())
+        ref_values, ref_words, ref_offsets, ref_inverse, _ = ref
+        assert ref_words is not None
+        expected = [
+            t.clone() for t in (ref_values, ref_words, ref_offsets, ref_inverse)
+        ]
+        y.fill_(255)
+        values, exponents, offsets, inverse = moe_permute_mxfp4(
+            x, scales, ids, mapping, y, scratch
+        )
+        assert torch.equal(offsets, expected[2])
+        assert torch.equal(inverse, expected[3])
+        assert torch.equal(values[:valid], expected[0][:valid])
+        assert torch.equal(exponents[:valid], expected[1][:valid])
+        assert torch.all(values[valid:] == 255)
 
 
 def torch_permute(

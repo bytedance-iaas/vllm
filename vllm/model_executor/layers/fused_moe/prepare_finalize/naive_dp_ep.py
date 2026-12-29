@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from functools import cache, partial
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+    DeferredUnpermute,
     TopKWeightAndReduceContiguous,
     TopKWeightAndReduceDelegate,
     TopKWeightAndReduceNoOP,
@@ -21,11 +25,20 @@ from vllm.model_executor.layers.fused_moe.utils import (
     restore_dispatched_scale_layout,
 )
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import current_stream
 from vllm.v1.worker.ubatching import (
     dbo_enabled,
     dbo_switch_to_compute_sync,
     dbo_yield_and_switch_from_compute_to_comm,
 )
+
+if TYPE_CHECKING:
+    from .pcp_peer_combine import PeerLayout
+
+
+@cache
+def _pcp_combine_stream(device: torch.device, priority: int) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device, priority=priority)
 
 
 def _quantize_and_setup_dispatch(
@@ -37,6 +50,13 @@ def _quantize_and_setup_dispatch(
     if defer_input_quant:
         a1q = a1
         a1q_scale = None
+    elif getattr(quant_config, "pre_dispatch_mx", False):
+        from vllm.model_executor.layers.quantization.utils.humming.moe import (
+            HummingMoEQuantConfig,
+        )
+
+        assert isinstance(quant_config, HummingMoEQuantConfig)
+        a1q, a1q_scale = quant_config.quantize_mx_for_dispatch(a1)
     else:
         input_sf = (
             quant_config.a1_gscale
@@ -100,7 +120,79 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # hidden_states and writes the gathered result back to the context so
         # experts can use the per-rank-local mapping.
         self._lora_context = None
+        self._peer_layout: PeerLayout | None = None
         self._allow_owner_replay = envs.VLLM_DSV41_PCP_REPLAY_OWNER_MOE
+        cfg = get_current_vllm_config_or_none()
+        self._pcp_overlap_finalize = (
+            envs.VLLM_DSV41_PCP_AGRS_OVERLAP_FINALIZE
+            and cfg is not None
+            and cfg.is_dsv41_full_prefill_pcp_mooncake
+            and current_platform.is_cuda()
+            # Synchronous EPLB moves weights after forward joins the streams.
+            and not (
+                cfg.parallel_config.enable_eplb
+                and cfg.parallel_config.eplb_config.use_async
+            )
+        )
+
+    def post_init_setup(self, fused_experts: mk.FusedMoEExperts):
+        cfg = get_current_vllm_config_or_none()
+        if cfg is None or not cfg.is_dsv41_full_prefill_pcp_mooncake:
+            return
+        from vllm.distributed import get_pcp_group
+        from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+            HummingGroupedExperts,
+        )
+        from vllm.v1.worker.gpu.pcp_manager import pcp_rank_token_upper_bound
+
+        from .pcp_peer_combine import PeerLayout, agree_layout
+
+        moe = fused_experts.moe_config
+        slots = moe.num_local_experts
+        layout = None
+        if (
+            self._pcp_overlap_finalize
+            and envs.VLLM_DSV41_PCP_AGRS_INT8_COMBINE
+            and cfg.parallel_config.expert_placement_strategy == "linear"
+            and current_platform.is_device_capability(120)
+            and isinstance(fused_experts, HummingGroupedExperts)
+            and fused_experts.quant_config.pre_dispatch_mx
+            and moe.num_logical_experts == 384
+            and 48 <= slots < 64
+            and moe.num_experts == 8 * slots
+            and moe.experts_per_token == 6
+            and moe.hidden_dim == 5120
+        ):
+            spec = cfg.speculative_config
+            assert spec is not None
+            capacity = pcp_rank_token_upper_bound(
+                cfg.scheduler_config.max_num_batched_tokens,
+                cfg.scheduler_config.max_num_seqs,
+                cfg.parallel_config.prefill_context_parallel_size,
+                cfg.parallel_config.decode_context_parallel_size,
+                1 + spec.num_speculative_tokens,
+            )
+            relay = envs.VLLM_DSV41_PCP_AGRS_RELAY
+            fuse = relay and envs.VLLM_DSV41_PCP_AGRS_FUSE_UNPERMUTE
+            priority = fuse and envs.VLLM_DSV41_PCP_AGRS_PRIORITY
+            early = (
+                priority
+                and envs.VLLM_DSV41_PCP_AGRS_MX_DISPATCH
+                and fused_experts._split_w2_tuning is not None
+            )
+            layout = PeerLayout(
+                capacity,
+                slots,
+                relay=relay,
+                dispatch=relay and envs.VLLM_DSV41_PCP_AGRS_MX_DISPATCH,
+                fuse=fuse,
+                priority=priority,
+                early=early,
+                split_gate=early and fused_experts._split_gate_tuning is not None,
+            )
+        # All producer ranks participate before any of them selects peer I/O.
+        agree_layout(get_pcp_group().cpu_group, layout)
+        self._peer_layout = layout
 
     def _replay_owner(self) -> int | None:
         if not self._allow_owner_replay or not is_forward_context_available():
@@ -158,6 +250,45 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # supports_async() stays False: it also selects MK-internal
         # shared-expert overlap. Only validated on ROCm so far.
         return current_platform.is_rocm()
+
+    def supports_async_finalize(self) -> bool:
+        return self._pcp_overlap_finalize
+
+    def finalize_async(
+        self,
+        output: torch.Tensor,
+        fused_expert_output: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        apply_router_weight_on_input: bool,
+        weight_and_reduce_impl: mk.TopKWeightAndReduce,
+    ) -> Callable[[], None]:
+        assert self.supports_async_finalize() and not dbo_enabled()
+        compute = current_stream()
+        layout = self._peer_layout
+        priority = (
+            layout is not None
+            and layout.priority
+            and 512 <= output.size(0) <= layout.capacity
+            and isinstance(weight_and_reduce_impl, DeferredUnpermute)
+        )
+        combine = _pcp_combine_stream(output.device, -1 if priority else 0)
+        combine.wait_stream(compute)
+        try:
+            with torch.cuda.stream(combine):
+                self.finalize(
+                    output,
+                    fused_expert_output,
+                    topk_weights,
+                    topk_ids,
+                    apply_router_weight_on_input,
+                    weight_and_reduce_impl,
+                )
+        except BaseException:
+            # Finalize may already have enqueued work before failing.
+            compute.wait_stream(combine)
+            raise
+        return lambda: compute.wait_stream(combine)
 
     @contextmanager
     def _comm_region(self) -> Generator[None]:
@@ -256,6 +387,45 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             )
             return a1q, scale, None, topk_ids, topk_weights
 
+        layout = self._peer_layout
+        deferred = (
+            layout is not None
+            and layout.fuse
+            and layout.unpermute_min_rows <= a1.size(0) <= layout.capacity
+            and not apply_router_weight_on_input
+            and scales is not None
+            and topk_weights.dtype == torch.float32
+        )
+        meta = (
+            mk.ExpertTokensMetadata(None, None, deferred_unpermute=DeferredUnpermute())
+            if deferred
+            else None
+        )
+        if (
+            layout is not None
+            and layout.dispatch
+            and layout.dispatch_min_rows <= a1.size(0) <= layout.capacity
+        ):
+            from .pcp_peer_combine import get_peer
+            from .pcp_peer_dispatch import DispatchRelayCombine
+
+            # The profile has no LoRA mapping; only group scales accompany values.
+            assert local_token_lora_mapping is None and scales is not None
+            peer, comm = get_peer(layout, a1.device)
+            assert isinstance(peer, DispatchRelayCombine)
+            a1q, scale, topk_weights, topk_ids = peer.dispatch(
+                a1q, scales[0], topk_weights, topk_ids, comm
+            )
+            if layout.early and meta is not None:
+                assert meta.deferred_unpermute is not None
+                meta.deferred_unpermute.project_and_send = partial(
+                    peer.project_and_send,
+                    topk_ids,
+                    topk_weights,
+                    _pcp_combine_stream(a1q.device, -1),
+                )
+            return a1q, scale, meta, topk_ids, topk_weights
+
         with self._comm_region():
             res = get_ep_group().dispatch(
                 a1q,
@@ -284,7 +454,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             else:
                 a1q_scale = a1q_scale_orig
 
-        return a1q, a1q_scale, None, topk_ids, topk_weights
+        return a1q, a1q_scale, meta, topk_ids, topk_weights
 
     def finalize(
         self,
@@ -295,6 +465,21 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         apply_router_weight_on_input: bool,
         weight_and_reduce_impl: mk.TopKWeightAndReduce,
     ) -> None:
+        if isinstance(weight_and_reduce_impl, DeferredUnpermute):
+            from .pcp_peer_combine import combine_routed
+
+            assert self._peer_layout is not None and self._peer_layout.fuse
+            weight_and_reduce_impl.wait_for_prefix()
+            values, indices, offsets = weight_and_reduce_impl.inputs()
+            combine_routed(
+                fused_expert_output,
+                topk_ids,
+                output,
+                self._peer_layout,
+                (values, topk_weights, indices, offsets),
+                prefix_sent=weight_and_reduce_impl.prefix_stream is not None,
+            )
+            return
         if isinstance(weight_and_reduce_impl, TopKWeightAndReduceDelegate):
             weight_and_reduce_impl = TopKWeightAndReduceContiguous()
 
@@ -324,6 +509,18 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             dist.reduce(output, dst=group.ranks[owner], group=group.device_group)
             if group.rank_in_group != owner:
                 output.zero_()
+            return
+
+        if (
+            self._peer_layout is not None
+            and self._peer_layout.combine_min_rows
+            <= output.shape[0]
+            <= self._peer_layout.capacity
+            and isinstance(weight_and_reduce_impl, TopKWeightAndReduceNoOP)
+        ):
+            from .pcp_peer_combine import combine_routed
+
+            combine_routed(out, topk_ids, output, self._peer_layout)
             return
 
         with self._comm_region():

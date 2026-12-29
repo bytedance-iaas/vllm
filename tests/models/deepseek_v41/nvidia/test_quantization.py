@@ -125,6 +125,51 @@ def test_mxfp4_moe_method(monkeypatch, capability, expected):
 
 
 @pytest.mark.parametrize(
+    "case", ["producer", "decode", "backend", "schema", "explicit-null", "matching"]
+)
+def test_sm120_mxfp4_activation_reaches_humming_schema(case, monkeypatch):
+    pytest.importorskip("humming")
+    from vllm.config.quantization import QuantSpec, layer_target_spec_scope
+    from vllm.model_executor.layers.fused_moe.oracle import mxfp4
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
+    from vllm.utils.humming import dtypes
+
+    monkeypatch.setenv("VLLM_DSV41_MOE_ACTIVATION", "mxfp4")
+    if case == "schema":
+        monkeypatch.setenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", '{"group_size":32}')
+    monkeypatch.setattr(quantization, "current_platform", _platform(120))
+    cfg = SimpleNamespace(
+        is_dsv41_full_prefill_pcp_mooncake=case != "decode", model_config=None
+    )
+    monkeypatch.setattr(quantization, "get_current_vllm_config", lambda: cfg)
+    monkeypatch.setattr(mxfp4, "get_current_vllm_config", lambda: cfg)
+    monkeypatch.setattr(mxfp4, "get_current_vllm_config_or_none", lambda: cfg)
+    monkeypatch.setattr(
+        quantization, "Mxfp4MoEMethod", lambda moe, activation_key: activation_key
+    )
+    moe = SimpleNamespace(moe_backend="auto" if case == "backend" else "humming")
+    spec = (
+        QuantSpec(activation=None)
+        if case == "explicit-null"
+        else QuantSpec(activation=kMxfp4Dynamic)
+        if case == "matching"
+        else None
+    )
+    with layer_target_spec_scope(spec):
+        if case in ("backend", "schema", "explicit-null"):
+            with pytest.raises(ValueError, match="PCP MXFP4"):
+                quantization.mxfp4_moe_method(moe)
+        else:
+            key = quantization.mxfp4_moe_method(moe)
+            assert key == (kMxfp8Dynamic if case == "decode" else kMxfp4Dynamic)
+            schema = mxfp4._humming_input_schema(key)
+            assert schema.a_dtype == (
+                dtypes.float8e4m3 if case == "decode" else dtypes.float4e2m1
+            )
+            assert schema.input_scale_group_size == 32
+
+
+@pytest.mark.parametrize(
     ("backend", "intermediate", "stock", "sm80"),
     [
         # Marlin, TP8: the 288 columns per rank pad to 320, not 384.

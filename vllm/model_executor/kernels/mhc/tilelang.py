@@ -6,6 +6,7 @@ import torch
 
 from vllm import envs
 from vllm.platforms import current_platform
+from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -23,6 +24,27 @@ def sm120_mhc_tuning(hidden_size: int, hc_mult: int):
     return (
         tuning if tuning is not None and tuning.supports(hidden_size, hc_mult) else None
     )
+
+
+def use_mhc_post_collapse(
+    device: torch.device, hidden_size: int, hc_mult: int, num_tokens: int
+) -> bool:
+    if not (
+        envs.VLLM_DSV41_PCP_MHC_FUSED_INPUT
+        and device.type == "cuda"
+        and current_platform.is_cuda()
+        and (hidden_size, hc_mult) == (5120, 4)
+    ):
+        return False
+    index = (
+        device.index
+        if device.index is not None
+        else torch.accelerator.current_device_index()
+    )
+    # One CTA per token; below three waves use the stock delayed epilogue.
+    return current_platform.is_device_capability(
+        120, index
+    ) and num_tokens >= 3 * num_compute_units(index)
 
 
 def _hc_prenorm_gemm_outputs(
@@ -336,6 +358,7 @@ def mhc_fused_post_pre_delayed_tilelang(
         mhc_pre_big_fuse_tilelang,
     )
     from vllm.model_executor.kernels.mhc.warmup import (
+        MHC_POST_COLLAPSE_KERNEL,
         MHC_PRE_NORM_KERNEL,
         compute_mhc_pre_num_splits,
     )
@@ -388,6 +411,10 @@ def mhc_fused_post_pre_delayed_tilelang(
             aux,
         )
 
+    if norm_weight is not None:
+        assert norm_weight.shape == (hidden_size,)
+        assert norm_weight.dtype == torch.bfloat16 and norm_weight.is_contiguous()
+    collapsed = False
     tuning = sm120_mhc_tuning(hidden_size, hc_mult) if tune_sm120 else None
     tuned_fused = tuning is not None and num_tokens == tuning.FUSED_TOKENS
     tiled_post_token_counts = (
@@ -420,18 +447,33 @@ def mhc_fused_post_pre_delayed_tilelang(
         post_kernel = (
             _SM120_MHC_POST_TILELANG_KERNEL if tuned_post else _MHC_POST_TILELANG_KERNEL
         )
-        post_kernel(
-            comb_res_mix,
-            residual,
-            post_layer_mix.view(num_tokens, hc_mult),
-            x,
-            residual_cur,
-            hc_mult,
-            hidden_size,
-        )
+        use_deep_gemm = is_deep_gemm_supported()
+        post_mix = post_layer_mix.view(num_tokens, hc_mult)
+        if (
+            not tuned_post
+            and not capture_aux
+            and pre_mix is not None
+            and norm_weight is not None
+            and use_deep_gemm
+            and use_mhc_post_collapse(residual.device, hidden_size, hc_mult, num_tokens)
+        ):
+            collapsed = MHC_POST_COLLAPSE_KERNEL.try_launch(
+                comb_res_mix,
+                residual,
+                post_mix,
+                x,
+                residual_cur,
+                pre_mix,
+                norm_weight,
+                layer_input,
+                norm_eps=norm_eps,
+            )
+        if not collapsed:
+            post_kernel(
+                comb_res_mix, residual, post_mix, x, residual_cur, hc_mult, hidden_size
+            )
         # The delayed epilogue is compiled per bucketed split count, so the
         # projection has to use the same bucket rather than the raw estimate.
-        use_deep_gemm = is_deep_gemm_supported()
         n_splits = (
             compute_mhc_pre_num_splits(input_size, num_tokens) if use_deep_gemm else 1
         )
@@ -465,8 +507,6 @@ def mhc_fused_post_pre_delayed_tilelang(
         aux,
     )
     if norm_weight is not None:
-        assert norm_weight.shape == (hidden_size,)
-        assert norm_weight.dtype == torch.bfloat16 and norm_weight.is_contiguous()
         MHC_PRE_NORM_KERNEL(
             mixes,
             sqrsum,
@@ -492,6 +532,7 @@ def mhc_fused_post_pre_delayed_tilelang(
             save_pre_mix=True,
             rms_numel=input_size,
             write_aux=capture_aux,
+            split_mode="stats" if collapsed else "fused",
         )
         return outputs
     mhc_pre_big_fuse_tilelang(

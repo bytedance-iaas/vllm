@@ -38,9 +38,12 @@ def _tk300_projection_module():
     return None
 
 
-def tk300_humming_projections_enabled() -> bool:
+def tk300_humming_projections_enabled(*, grouped: bool = False) -> bool:
     return (
-        envs.VLLM_TK300_HUMMING_PROJECTIONS
+        (
+            envs.VLLM_TK300_HUMMING_PROJECTIONS
+            or (grouped and envs.VLLM_DSV41_WOA_MX == "mxfp4")
+        )
         and not envs.VLLM_BATCH_INVARIANT
         and not envs.VLLM_HUMMING_USE_F16_ACCUM
         and current_platform.is_cuda()
@@ -153,7 +156,7 @@ class HummingMxfp8BmmLinearKernel(Mxfp8LinearKernel):
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
-        if not tk300_humming_projections_enabled():
+        if not tk300_humming_projections_enabled(grouped=True):
             return False, "TK300 grouped Humming projection is unavailable"
         return True, None
 
@@ -180,9 +183,30 @@ class HummingMxfp8BmmLinearKernel(Mxfp8LinearKernel):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         projection = _tk300_projection_module()
         assert projection is not None
-        self.projection, tensors = projection.GroupedProjection.prepare(
-            layer.weight.data, layer.weight_scale.data
-        )
+        weight, scales = layer.weight.data, layer.weight_scale.data
+        if envs.VLLM_DSV41_WOA_MX == "mxfp4":
+            from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+                mxfp4_quantize,
+            )
+            from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+                dequant_mxfp8_to_bf16,
+            )
+
+            prepare = getattr(projection.GroupedProjection, "prepare_mxfp4", None)
+            if prepare is None:
+                raise RuntimeError("MXFP4 WO-A requires Humming with prepare_mxfp4")
+            weight, scales = mxfp4_quantize(
+                dequant_mxfp8_to_bf16(weight, scales.view(torch.uint8))
+            )
+            self.projection, tensors = prepare(
+                weight,
+                scales,
+                interleaved_output=envs.VLLM_ENABLE_DSV41_SM120_WO_A_INTERLEAVED,
+            )
+        else:
+            self.projection, tensors = projection.GroupedProjection.prepare(
+                weight, scales
+            )
         for name, tensor in tensors.items():
             replace_parameter(layer, name, tensor)
         layer._tk300_humming_wo_a = self
