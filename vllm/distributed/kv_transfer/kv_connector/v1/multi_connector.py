@@ -193,7 +193,28 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for connector_cls, temp_config in self._get_connector_classes_and_configs(
             vllm_config
         ):
-            self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
+            connector: KVConnectorBase_V1
+            child = temp_config.kv_transfer_config
+            if child is not None and child.get_from_extra_config(
+                "packed_pcp_single_copy_host", False
+            ):
+                from .offloading_connector import OffloadingConnector
+
+                if connector_cls is not OffloadingConnector:
+                    raise ValueError(
+                        "packed_pcp_single_copy_host requires OffloadingConnector"
+                    )
+                connector = OffloadingConnector(
+                    temp_config,
+                    role,
+                    kv_cache_config,
+                    # EngineCore projects block_size to the smallest cacheable
+                    # group. Offloading certifies the actual 128/64 groups.
+                    packed_pcp_producer=vllm_config.supports_dsv41_sm120_packed_pcp,
+                )
+            else:
+                connector = connector_cls(temp_config, role, kv_cache_config)
+            self._connectors.append(connector)
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
         assert vllm_config.kv_transfer_config is not None
@@ -312,9 +333,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         ret: list[tuple[type[KVConnectorBaseType], VllmConfig]] = []
         for ktc in ktcs:
             temp_config = copy.copy(vllm_config)
-            engine_id = ktc.get("engine_id", vllm_config.kv_transfer_config.engine_id)
             temp_config.kv_transfer_config = KVTransferConfig(
-                **ktc, engine_id=engine_id
+                **{"engine_id": vllm_config.kv_transfer_config.engine_id, **ktc}
             )
             ret.append(
                 (
@@ -409,6 +429,24 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def finish_forward(self) -> None:
         for c in self._connectors:
             c.finish_forward()
+
+    def get_committed_send_handler(
+        self,
+    ) -> Callable[[KVConnectorMetadata], None] | None:
+        handlers = [
+            (i, h)
+            for i, c in enumerate(self._connectors)
+            if (h := c.get_committed_send_handler()) is not None
+        ]
+        if len(handlers) != 1:
+            return None
+        index, handler = handlers[0]
+
+        def submit(metadata: KVConnectorMetadata) -> None:
+            assert isinstance(metadata, MultiKVConnectorMetadata)
+            handler(metadata.metadata[index])
+
+        return submit
 
     def reset_capture_state(self) -> None:
         for c in self._connectors:
@@ -521,16 +559,52 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         connector = self._connectors[self._requests_to_connector[request.request_id]]
         return connector.get_loaded_kv_cache_group_ids(request)
 
+    def fits_fresh_sync_load(
+        self, request: "Request", num_external_tokens: int
+    ) -> bool:
+        chosen = self._requests_to_connector.get(request.request_id)
+        return chosen is not None and self._connectors[chosen].fits_fresh_sync_load(
+            request, num_external_tokens
+        )
+
+    def has_ready_serial_eic_load(
+        self, request: "Request", *, selected_only: bool = False
+    ) -> bool:
+        if selected_only:
+            chosen = self._requests_to_connector.get(request.request_id)
+            return chosen is not None and self._connectors[
+                chosen
+            ].has_ready_serial_eic_load(request, selected_only=True)
+        return any(
+            connector.has_ready_serial_eic_load(request)
+            for connector in self._connectors
+        )
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
+        return self.get_num_new_matched_tokens_for_step(
+            request, num_computed_tokens, None
+        )
+
+    def get_num_new_matched_tokens_for_step(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        max_sync_compute_tokens: int | None,
+    ) -> tuple[int | None, bool]:
         to_return = (0, False)
         for i, c in enumerate(self._connectors):
-            toks, load_async = c.get_num_new_matched_tokens(
-                request, num_computed_tokens
-            )
+            if max_sync_compute_tokens is None:
+                toks, load_async = c.get_num_new_matched_tokens(
+                    request, num_computed_tokens
+                )
+            else:
+                toks, load_async = c.get_num_new_matched_tokens_for_step(
+                    request, num_computed_tokens, max_sync_compute_tokens
+                )
             # If there is a connector still looking up the matches,
             # we return None to indicate that we are not done yet.
             if toks is None:

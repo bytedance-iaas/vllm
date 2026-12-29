@@ -75,6 +75,8 @@ def get_sliding_window_size_in_chunks(
 def build_offloading_config(
     vllm_config: "VllmConfig",
     kv_cache_config: "KVCacheConfig",
+    *,
+    packed_pcp_producer: bool = False,
 ) -> OffloadingConfig:
     """Translate vLLM configuration into the native offloading boundary."""
     kv_transfer_config = vllm_config.kv_transfer_config
@@ -103,6 +105,49 @@ def build_offloading_config(
             f"Hybrid models (e.g. Mamba+Attention) need "
             f"--enable-prefix-caching to align block sizes."
         )
+
+    mixed_indexer_group_id = None
+    if extra_config.get("packed_pcp_single_copy_host", False):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.mixed_page import (
+            certify_mixed_groups,
+        )
+
+        tiers = extra_config.get("secondary_tiers", [])
+        if not (
+            extra_config["packed_pcp_single_copy_host"] is True
+            and packed_pcp_producer
+            and parallel_config.world_size == parallel_config.local_world_size == 8
+            and parallel_config.distributed_executor_backend == "mp"
+            and extra_config.get("dsv41_sm120_inline_nvfp4_layout") is True
+            and not extra_config.get("canonical_layout")
+            and extra_config.get("spec_name", "CPUOffloadingSpec")
+            in ("CPUOffloadingSpec", "TieringOffloadingSpec")
+            and isinstance(tiers, list)
+            and (
+                not tiers
+                or (
+                    extra_config.get("spec_name") == "TieringOffloadingSpec"
+                    and len(tiers) == 1
+                    and isinstance(tiers[0], dict)
+                    and tiers[0].get("type") == "eic"
+                    and tiers[0].get("protocol_version") == "v5"
+                    and tiers[0].get("atomic_page_publish") is True
+                    and tiers[0].get("canonical_replicated_pages") is True
+                )
+            )
+            and sorted(group_tokens_per_block) == [64, 128]
+            and tokens_per_hash == 64
+        ):
+            raise ValueError(
+                "Mixed pages require the certified local PCP8 128/64 producer layout"
+            )
+        main = selected_groups[group_tokens_per_block.index(128)]
+        mixed_indexer_group_id, indexer = selected_groups[
+            group_tokens_per_block.index(64)
+        ]
+        certify_mixed_groups(main[1], indexer)
+        selected_groups = (main,)
+        group_tokens_per_block = (128,)
 
     blocks_per_chunk = 1
     blocks_per_chunk_config = extra_config.get("blocks_per_chunk")
@@ -255,6 +300,16 @@ def build_offloading_config(
             )
         )
 
+    if mixed_indexer_group_id is not None:
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.mixed_page import (
+            PAYLOAD_BYTES,
+        )
+
+        if blocks_per_chunk != 1:
+            raise ValueError("One mixed PCP page must cover exactly 128 tokens")
+        replicated_layout = True
+        worker_kv_bytes_per_block = PAYLOAD_BYTES
+
     kv_events_config = vllm_config.kv_events_config
     cache_dtype = (
         vllm_config.model_config.dtype
@@ -264,6 +319,7 @@ def build_offloading_config(
 
     return OffloadingConfig(
         groups=groups,
+        mixed_indexer_group_id=mixed_indexer_group_id,
         worker_kv_bytes_per_block=worker_kv_bytes_per_block,
         enable_kv_cache_events=(
             kv_events_config is not None and kv_events_config.enable_kv_cache_events

@@ -15,6 +15,9 @@ Configuration via kv_connector_extra_config:
   - cache_policy_module_path: (optional) Python import path to load
     eviction_policy from when it names an out-of-tree CachePolicy not
     registered via CachePolicyFactory
+  - pcp_peer_staging: (optional) Split large replicated mixed-page loads among
+    same-switch peers in one PCP8 engine (default: false). Required loads
+    borrow idle peer scratch or use direct DMA without waiting for prefetch.
   - secondary_tiers: (optional) List of secondary tier configurations
     Each secondary tier config is a dict with:
       - type: (required) Type of secondary tier (e.g., "example", "fs",
@@ -586,6 +589,15 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 num_cpu_chunks=self.num_chunks,
                 mmap_region=worker_mmap,
                 canonical_layout=self.config.canonical_layout,
+                pcp_peer_staging=(
+                    self.extra_config.get("pcp_peer_staging") is True
+                    and self.replicated_layout
+                    and self.config.mixed_indexer_group_id is not None
+                    and self.config.parallel.pcp_size
+                    == self.config.parallel.world_size
+                    == 8
+                    and self.config.parallel.data_parallel_size == 1
+                ),
             )
         except Exception:
             worker_mmap.cleanup()

@@ -100,14 +100,137 @@ def test_pcp_discarded_prefill_sampler(boundary, monkeypatch):
         logits_indices=torch.tensor([15, 31]),
         seq_lens=torch.tensor([16, 32], dtype=torch.int32),
     )
-    result = sampler.try_skip_discarded_prefill(batch, logprobs)
+    assert sampler.can_discard_prefill(batch, logprobs) == (boundary == "intermediate")
     if boundary != "intermediate":
-        assert result is None
         return
-    assert result is not None
+    result = sampler.discarded_prefill_output(batch)
     assert result.sampled_token_ids.tolist() == [[-1], [-1]]
     assert result.num_sampled.tolist() == result.num_rejected.tolist() == [0, 0]
     assert result.logprobs_tensors is result.num_nans is None
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "lens,window,observer,expected",
+    [
+        ([144, 160], 128, None, True),
+        ([145, 161], 128, None, True),
+        ([144, 159], 128, None, False),
+        ([16, 160], 128, None, False),
+        ([144, 160], None, None, False),
+        ([144, 160], 128, "draft_logits", False),
+        ([144, 160], 128, "acceptance_estimator", False),
+        ([144, 160], 128, "draft_watermarker", False),
+    ],
+)
+def test_pcp_discard_dspark_context(lens, window, observer, expected):
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    spec: Any = DSparkSpeculator.__new__(DSparkSpeculator)
+    spec._discard_producer_window = None
+    spec.context_window = window
+    spec.draft_logits = spec.acceptance_estimator = spec.draft_watermarker = None
+    if observer:
+        setattr(spec, observer, object())
+    batch = SimpleNamespace(
+        num_reqs=2,
+        prefill_len_np=np.array(lens),
+        seq_lens_cpu_upper_bound=torch.tensor([16, 32, 999]),
+    )
+    assert spec.can_discard_prefill_context(batch) is expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "remaining,observer,expected",
+    [
+        (164, None, True),
+        (163, None, False),
+        (0, None, False),
+        (164, "acceptance_estimator", False),
+        (164, "draft_watermarker", False),
+    ],
+)
+def test_pcp_discard_dspark_producer(remaining, observer, expected):
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    spec: Any = DSparkSpeculator.__new__(DSparkSpeculator)
+    spec.context_window = None
+    spec._discard_producer_window = 164
+    spec.draft_logits = object()
+    spec.acceptance_estimator = spec.draft_watermarker = None
+    if observer:
+        setattr(spec, observer, object())
+    batch = SimpleNamespace(
+        num_reqs=2,
+        prefill_len_np=np.array([1024, 32 + remaining]),
+        seq_lens_cpu_upper_bound=torch.tensor([16, 32, 999]),
+    )
+    assert spec.can_discard_prefill_context(batch) is expected
+
+
+@pytest.mark.parametrize("indices", [[], [2], [5, 0, 3]])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_pcp_invalidate_drafts(indices, device):
+    from vllm.v1.worker.gpu.states import RequestState
+
+    if device == "cuda" and (not torch.cuda.is_available() or torch.version.hip):
+        pytest.skip("CUDA sync detection required")
+    state = RequestState.__new__(RequestState)
+    state.draft_tokens = torch.arange(30, device=device).reshape(6, 5)
+    mapping = torch.tensor(indices, dtype=torch.int64, device=device)
+    expected = torch.arange(30).reshape(6, 5)
+    expected[indices] = -1
+    if device == "cuda":
+        previous = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            state.invalidate_drafts(mapping)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+    else:
+        state.invalidate_drafts(mapping)
+    torch.testing.assert_close(state.draft_tokens.cpu(), expected)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("aux", [(), (1,)])
+def test_pcp_write_only_boundary_kv(aux, monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm.models.deepseek_v41.nvidia import model as dsv41
+
+    monkeypatch.setattr(
+        dsv41, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True)
+    )
+    h = torch.arange(20).view(4, 5)
+    pos = torch.arange(4) + 93
+    ids = pos.flip((0,))
+    mix = torch.ones(4, 2)
+    residual = h[:, None, :]
+    replay = SimpleNamespace(write_only=True, write_batch_kv=Mock())
+    model: Any = SimpleNamespace(
+        start_layer=0,
+        decoder_replay_start=3,
+        engram_hash=None,
+        use_sequence_parallel=False,
+        use_native_mega_moe=False,
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=8, enable_expert_parallel=True
+        ),
+        _run_layers=Mock(return_value=(h, residual, mix, mix, mix)),
+        aux_hidden_state_layers=aux,
+        decoder_replay_layers=replay,
+    )
+    out = dsv41.DeepseekV4Model.forward(model, ids, pos, None, inputs_embeds=h)
+    model._run_layers.assert_called_once()
+    replay.write_batch_kv.assert_called_once_with(h, pos, ids, mix, mix, mix, residual)
+    assert not replay.write_only
+    if aux:
+        assert isinstance(out, tuple)
+        out, states = out
+        assert states == []
+    assert isinstance(out, torch.Tensor) and out.shape == (0, 5)
 
 
 def _make_config(cudagraph_mode: CUDAGraphMode):
@@ -229,6 +352,7 @@ def test_sm120_packed_attention_selection(case, monkeypatch):
     elif case == "decode":
         config.parallel_config.prefill_context_parallel_size = 1
         config.parallel_config.data_parallel_size = 32
+    assert config.supports_dsv41_sm120_packed_pcp is (case in ("producer", "page"))
     assert config.is_dsv41_sm120_packed_pcp_producer is (case == "producer")
     if case in ("decode", "producer"):
         assert _select_dsv4_attn_cls(config) is DeepseekV4FlashInferSM120Attention
@@ -1135,3 +1259,64 @@ def test_parallel_config_manages_decode_sharding(
     )
 
     assert parallel_config.pcp_shard_decode_requests is expected
+
+
+@pytest.mark.cpu_test
+def test_pcp_tail_gather_preserves_order_with_empty_ranks():
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import _trailing_context_rows
+
+    starts = np.array([0, 2, 37, 50])
+    rows = _trailing_context_rows(starts, 4)
+    assert rows is not None
+    np.testing.assert_array_equal(rows, [0, 1, 33, 34, 35, 36, 46, 47, 48, 49])
+    restore = np.arange(50) * 3 % 64
+    shards = np.arange(64).reshape(8, 8)
+    parts = []
+    for rank in range(8):
+        plan = pcp_manager_module._compact_restore_indices(restore, rows, 8, 8, rank)
+        assert plan is not None
+        selection, positions = plan
+        parts.append(shards[rank, selection])
+    gathered = np.stack(parts)
+    assert gathered.shape[1] < 8
+    np.testing.assert_array_equal(gathered.ravel()[positions], restore[rows])
+    assert (
+        pcp_manager_module._compact_restore_indices(
+            np.arange(64), np.arange(8), 8, 8, 0
+        )
+        is None
+    )
+
+
+@pytest.mark.cpu_test
+def test_pcp_tail_gather_dspark_mla_replay_blocks():
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashSlidingWindowManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import _pcp_draft_window
+
+    def group(params: Any, cacheable: bool = False) -> Any:
+        return SimpleNamespace(
+            manager_config=SimpleNamespace(params=params),
+            block_size=32,
+            prefix_cacheable=cacheable,
+        )
+
+    params = SlidingWindowManager.Params(sliding_window=128, bounded_replay=True)
+    mla = group(params)
+    assert _pcp_draft_window([mla], 5) == 128 + 5 + 31
+    assert _pcp_draft_window([group(params, True)], 5) is None
+    ordinary = group(SlidingWindowManager.Params(sliding_window=128))
+    assert _pcp_draft_window([mla, ordinary], 5) is None
+    assert _pcp_draft_window([mla], 128) is None
+    assert _pcp_draft_window([], 5) is None
+    dflash = group(
+        DFlashSlidingWindowManager.Params(
+            sliding_window=128,
+            num_speculative_tokens=5,
+            max_in_flight_steps=2,
+            extra_retained_tokens=1,
+        )
+    )
+    assert _pcp_draft_window([dflash, mla], 5) == 128 + 10 + 1 + 31

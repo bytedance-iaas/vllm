@@ -598,6 +598,12 @@ class GPULoadStoreSpec(BlockIDsLoadStoreSpec):
         assert len(block_indices) == len(group_sizes)
         self.group_sizes: Sequence[int] = group_sizes
         self.block_indices: Sequence[int] = block_indices
+        self.indexer_block_ids: np.ndarray | None = None
+
+    def set_indexer_blocks(self, block_ids: list[int]) -> None:
+        if len(block_ids) != 2 * len(self.block_ids):
+            raise ValueError("Incomplete mixed PCP indexer pair")
+        self.indexer_block_ids = np.asarray(block_ids, dtype=np.int64)
 
 
 @dataclass(slots=True)
@@ -689,6 +695,8 @@ class CanonicalKVCaches:
     # Per-KV-cache-group list of data references that map each layer
     # in the group to the appropriate entry in the tensors list.
     group_data_refs: list[list[CanonicalKVCacheRef]]
+    # Certified mixed 128/64 PCP page, represented by independent field views.
+    mixed_page: bool = False
 
 
 @dataclass(slots=True)
@@ -707,6 +715,8 @@ class DevicePointers:
     group_block_counts: tuple[int, ...]  # device blocks per group
     group_data_ref_counts: tuple[int, ...]  # data_refs per group
     block_indices: tuple[int, ...]  # logical block offset per group
+    # Load-side hint only: independent forward work can cover DMA staging.
+    has_concurrent_compute: bool = False
 
 
 class DevicePointerGroupInfo(NamedTuple):

@@ -35,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
+    MultiKVConnectorMetadata,
     MultiKVConnectorPromMetrics,
     MultiKVConnectorStats,
     MultiKVConnectorWorkerMetadata,
@@ -229,6 +230,25 @@ def _lookahead_connector_config(supported: bool) -> dict[str, Any]:
     }
 
 
+@pytest.mark.cpu_test
+def test_committed_send_handler_routes_only_one_child():
+    connector = object.__new__(MultiConnector)
+    children = [MagicMock(spec_set=KVConnectorBase_V1) for _ in range(2)]
+    connector._connectors = children
+    for child in children:
+        child.get_committed_send_handler.return_value = None
+    assert connector.get_committed_send_handler() is None
+    selected = MagicMock()
+    children[1].get_committed_send_handler.return_value = selected
+    handler = connector.get_committed_send_handler()
+    assert handler is not None
+    metadata = MultiKVConnectorMetadata(metadata=(MagicMock(), MagicMock()))
+    handler(metadata)
+    selected.assert_called_once_with(metadata.metadata[1])
+    children[0].get_committed_send_handler.return_value = MagicMock()
+    assert connector.get_committed_send_handler() is None
+
+
 def test_register_finished_partial_tail_notifies_every_connector():
     connector = object.__new__(MultiConnector)
     first = MagicMock(spec_set=KVConnectorBase_V1)
@@ -372,6 +392,7 @@ def test_multi_example_connector_consistency():
                 {
                     "kv_connector": "TestExampleConnector",
                     "kv_role": "kv_both",
+                    "engine_id": "storage1-engine",
                     "kv_connector_extra_config": {
                         "shared_storage_path": str(storage_1_path),
                         "name": "storage1",
@@ -591,6 +612,33 @@ def get_connector_events() -> dict[str, list[str]]:
             print(f"[ERROR] Could not read connector events for {name}: {e}")
 
     return connector_events
+
+
+@pytest.mark.cpu_test
+def test_multi_connector_child_engine_ids():
+    connectors = [
+        {
+            "kv_connector": "ExampleConnector",
+            "kv_role": "kv_both",
+            "engine_id": "child-engine",
+        },
+        {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
+    ]
+    config = MagicMock()
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"connectors": connectors},
+    )
+    child_configs = MultiConnector._get_connector_classes_and_configs(config)
+
+    assert config.kv_transfer_config is not None
+    expected_ids = ("child-engine", config.kv_transfer_config.engine_id)
+    for (_, child), expected_id in zip(child_configs, expected_ids, strict=True):
+        assert child.kv_transfer_config is not None
+        assert child.kv_transfer_config.engine_id == expected_id
+    assert connectors[0]["engine_id"] == "child-engine"
+    assert "engine_id" not in connectors[1]
 
 
 def test_engine_id_conflict():

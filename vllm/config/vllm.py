@@ -689,14 +689,19 @@ class VllmConfig:
         )
 
     @property
-    def is_dsv41_sm120_packed_pcp_producer(self) -> bool:
+    def supports_dsv41_sm120_packed_pcp(self) -> bool:
         return (
             self.is_dsv41_full_prefill_pcp_mooncake
             and current_platform.is_device_capability(120)
             and self.cache_config.cache_dtype == "nvfp4_ds_mla"
             and self.attention_config.resolve_indexer_kv_dtype("fp8") == "mxfp4"
-            and self.cache_config.block_size == 128
             and not self.scheduler_config.disable_hybrid_kv_cache_manager
+        )
+
+    @property
+    def is_dsv41_sm120_packed_pcp_producer(self) -> bool:
+        return (
+            self.supports_dsv41_sm120_packed_pcp and self.cache_config.block_size == 128
         )
 
     @property

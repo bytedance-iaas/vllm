@@ -15,6 +15,7 @@ from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _make_kv_cache_config,
     _make_mamba_hybrid_kv_cache_config,
     _make_vllm_config,
+    _mixed_pcp_config,
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockLoadStoreSpec,
@@ -239,6 +240,7 @@ def test_swa_offload_window_covers_unaligned_hit(
     manager = CPUOffloadingManager(num_chunks=100)
     spec = SimpleNamespace(
         config=SimpleNamespace(
+            mixed_indexer_group_id=None,
             groups=tuple(
                 SimpleNamespace(
                     group_id=i,
@@ -248,7 +250,7 @@ def test_swa_offload_window_covers_unaligned_hit(
                     ),
                 )
                 for i, group in enumerate(groups)
-            )
+            ),
         ),
         tokens_per_block=(256, 64, 8),
         tokens_per_hash=8,
@@ -637,6 +639,106 @@ def _store_jobs(
     sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_COMPUTE)
     handler.build_store_jobs(scheduler_output, scheduler._req_status, sink)
     return sink.jobs
+
+
+def _mixed_pcp_request():
+    config, cache = _mixed_pcp_config()
+    spec = MockOffloadingSpec(
+        build_offloading_config(config, cache, packed_pcp_producer=True)
+    )
+    sched = OffloadingConnectorScheduler(spec, config, cache)
+    init_none_hash(sha256)
+    req = Request(
+        request_id="mixed",
+        prompt_token_ids=list(range(513)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(64, sha256),
+    )
+    sched.on_new_request(req)
+    return sched, req
+
+
+def test_mixed_pcp_retry_fences_only_accepted_complete_pairs():
+    sched, req = _mixed_pcp_request()
+    state = sched._req_status[req.request_id]
+    state.update_offload_keys()
+    # Main 4 lacks a half, 7's pair is truncated. Neither key is offered.
+    state.update_block_id_groups(([12, 2, 0, 9, 10, 11, 13], [3, 4, 6, 7]))
+    prepare = _as_mock(sched.manager.prepare_store)
+    prepare.side_effect = _consume_at_most([1, 1])
+    out = SchedulerOutput.make_empty()
+    out.num_scheduled_tokens[req.request_id] = 512
+    for main, halves, positions in ((3, [12, 2], [0, 2]), (6, [10, 11], [2])):
+        [(job_id, job)] = _store_jobs(sched, out).items()
+        assert prepare.call_args.args[0] == [
+            state.group_states[0].offload_keys[i] for i in positions
+        ]
+        assert isinstance(job.src_spec, GPULoadStoreSpec)
+        assert job.src_spec.block_ids.tolist() == [main]
+        assert job.src_spec.indexer_block_ids is not None
+        assert job.src_spec.indexer_block_ids.tolist() == halves
+        assert set(sched._job_statuses[job_id].deferred_fence_block_ids) == {
+            main,
+            *halves,
+        }
+    state.group_states[0].clear_blocks()
+    assert not state.group_states[0].indexer_ids and not state.group_states[0].block_ids
+
+
+@pytest.mark.parametrize("shared_half", [False, True])
+def test_mixed_pcp_load_skips_local_prefix_and_requires_private_halves(
+    shared_half, monkeypatch
+):
+    sched, req = _mixed_pcp_request()
+    lookup = _as_mock(sched.manager.lookup)
+    lookup.return_value = LookupResult.HIT
+    assert sched.get_num_new_matched_tokens(req, 64) == (0, False)
+    lookup.assert_not_called()
+    assert sched.get_num_new_matched_tokens(req, 128, max_num_new_tokens=192) == (
+        128,
+        True,
+    )
+    halves = [KVCacheBlock(i, ref_cnt=1) for i in [2, 4, 9, 1]]
+    main = [KVCacheBlock(i, ref_cnt=1) for i in [3, 6]]
+    blocks = KVCacheBlocks((halves, main))
+    if shared_half:
+        prepare = MagicMock(wraps=sched.manager.prepare_load)
+        monkeypatch.setattr(sched.manager, "prepare_load", prepare)
+        halves[-1].ref_cnt += 1
+        with pytest.raises(ValueError, match="non-fresh"):
+            sched.update_state_after_alloc(req, blocks, 128)
+        prepare.assert_not_called()
+        assert not sched._current_batch_load_jobs
+    else:
+        sched.update_state_after_alloc(req, blocks, 128)
+        [job] = sched._current_batch_load_jobs.values()
+        assert isinstance(job.dst_spec, GPULoadStoreSpec)
+        assert job.dst_spec.block_ids.tolist() == [6]
+        assert job.dst_spec.indexer_block_ids is not None
+        assert job.dst_spec.indexer_block_ids.tolist() == [9, 1]
+        assert sched._current_batch_allocated_block_ids == {6, 9, 1}
+    sched._release_step()
+
+
+@pytest.mark.parametrize("num_tokens", [0, 16])
+def test_mixed_load_hint_requires_independent_compute(num_tokens):
+    sched, req = _mixed_pcp_request()
+    _as_mock(sched.manager.lookup).return_value = LookupResult.HIT
+    assert sched.get_num_new_matched_tokens(req, 128, max_num_new_tokens=192) == (
+        128,
+        True,
+    )
+    blocks = KVCacheBlocks(
+        tuple(
+            [KVCacheBlock(i, ref_cnt=1) for i in ids] for ids in ([2, 4, 9, 1], [3, 6])
+        )
+    )
+    sched.update_state_after_alloc(req, blocks, 128)
+    out = SchedulerOutput.make_empty()
+    out.total_num_scheduled_tokens = num_tokens
+    meta = sched.build_connector_meta(out)
+    assert meta.load_jobs and meta.has_concurrent_compute == bool(num_tokens)
 
 
 def _reduce_kv_connector_stats(runner):
@@ -1843,6 +1945,18 @@ def test_external_cache_hit_sources_reconcile_different_group_chunk_sizes(
 @pytest.mark.parametrize(
     ("ranges", "expected"),
     [
+        pytest.param(
+            [
+                (3, 6, "host"),
+                (6, 8, "host"),
+                (8, 10, "host"),
+                (10, 13, "disk"),
+                (13, 16, "disk"),
+                (5, 7, "p2p"),
+            ],
+            {CacheHitSource.HOST: 4, CacheHitSource.P2P: 2, CacheHitSource.DISK: 6},
+            id="touching-ranges-with-later-overlap",
+        ),
         pytest.param(
             [(8, 12, "host"), (0, 8, "host"), (4, 10, "host")],
             {CacheHitSource.HOST: 8, CacheHitSource.EXTERNAL_UNSPECIFIED: 4},

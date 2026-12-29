@@ -324,6 +324,15 @@ class LRUCachePolicy(CachePolicy):
         self._push_evictable(key)
 
     @override
+    def mark_evictable_many(self, keys: Sequence[OffloadKey]) -> None:
+        # Completion only releases previously unindexed keys. Use the current
+        # lease class and logical rank, never the order of transfer completion.
+        for key in keys:
+            retained = self.chunks[key].retained
+            self._evictable[key] = retained
+            self._indexes[retained].add(key, self._ranks[key])
+
+    @override
     def mark_non_evictable(self, key: OffloadKey) -> None:
         # key must have been evictable before it was pinned.
         retained = self._evictable.pop(key)

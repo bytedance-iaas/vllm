@@ -57,6 +57,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.eic.manager import EicTierManager
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -99,6 +100,7 @@ class PendingPromotion:
 @dataclass(slots=True)
 class RequestState:
     req_context: ReqContext
+    admission_endpoints: tuple[OffloadKey, OffloadKey] | None = None
     pending_primary_stores: int = 0
     is_finished: bool = False
     request_level_tiers: set[int] | None = None
@@ -154,6 +156,12 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         self._deferred_release_chunk_ids: set[int] = set()
 
         self._kv_memoryview = mmap_region.create_kv_memoryview()
+
+    def can_reserve_admission(self, chunks: int, reclaim_idle: bool) -> bool:
+        available = self._get_num_free_chunks()
+        if reclaim_idle:
+            available += self._num_evictable_cache_chunks
+        return 0 < chunks <= available - max(chunks, self._num_chunks // 4, 1)
 
     def prepare_write(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -317,6 +325,13 @@ class TieringOffloadingManager(OffloadingManager):
         self._lock = threading.Lock()
         self.primary_tier: CPUPrimaryTierOffloadingManager = primary_tier
         self.secondary_tiers = secondary_tiers or []
+
+        self.admission_tier = (
+            self.secondary_tiers[0]
+            if len(self.secondary_tiers) == 1
+            and isinstance(self.secondary_tiers[0], EicTierManager)
+            else None
+        )
 
         self._job_id_counter: int = 0
         # Job tracking: maps job_id to metadata for all in-flight transfers.
@@ -519,10 +534,87 @@ class TieringOffloadingManager(OffloadingManager):
         self._processed_jobs_this_step = True
         try:
             self._process_finished_jobs(self._polled_tiers)
+            if self.admission_tier is not None:
+                self.admission_tier.promote_ready(
+                    len(self._pending_load_submissions.get(0, {})),
+                    self._allocate_admission,
+                )
             for tier in self._polled_tiers:
                 tier.serve_external_requests(self._tier_parents[tier])
         finally:
             self._processed_jobs_this_step = gate
+
+    def offer_admission(self, context: ReqContext, keys: list[OffloadKey]) -> None:
+        tier = self.admission_tier
+        if (
+            tier is not None
+            and keys
+            and not self._promotions_held
+            and context.load_tier_filter.allows(tier.medium, tier.locality)
+            and self.primary_tier.lookup(keys[0], context) is LookupResult.MISS
+        ):
+            tier.offer_admission(context, keys)
+
+    def admission_is_resident(self, context: ReqContext) -> bool:
+        state = self._req_state.get(context.req_id)
+        return bool(
+            state is not None
+            and state.req_context is context
+            and not state.is_finished
+            and state.admission_endpoints is not None
+            and all(
+                self.primary_tier.lookup(k, context) is LookupResult.HIT
+                for k in state.admission_endpoints
+            )
+        )
+
+    def _allocate_admission(
+        self, context: ReqContext, keys: list[OffloadKey]
+    ) -> TransferJob | None:
+        tier = self.admission_tier
+        assert tier is not None
+        state = self._req_state.get(context.req_id)
+        if (
+            state is None
+            or state.req_context is not context
+            or state.is_finished
+            or self._promotions_held
+            or context.req_id in self._pending_load_submissions.get(0, {})
+            or not context.load_tier_filter.allows(tier.medium, tier.locality)
+        ):
+            return None
+        missing = []
+        for key in keys:
+            hit = self.primary_tier.lookup(key, context)
+            if hit is LookupResult.MISS:
+                missing.append(key)
+            elif hit is not LookupResult.HIT:
+                return None
+        if not self.primary_tier.can_reserve_admission(
+            len(missing), tier.reclaim_idle and len(missing) == len(keys)
+        ):
+            return None
+        result = self.primary_tier.prepare_write(missing, context)
+        if result is None:
+            return None
+        if list(result.keys_to_store) != missing or result.keys_to_retry:
+            self.primary_tier.complete_write(result.keys_to_store, context, False)
+            return None
+        assert isinstance(result.store_spec, CPULoadStoreSpec)
+        job = TransferJob(
+            self._next_job_id(),
+            missing,
+            result.store_spec.chunk_ids,
+            True,
+            context,
+            speculative=True,
+        )
+        state.admission_endpoints = (keys[0], keys[-1])
+        self._register_job(job, 0)
+        self._request_load_sources.setdefault(context.req_id, {}).update(
+            dict.fromkeys(missing, tier.cache_hit_source)
+        )
+        return job
 
     @property
     def _transfer_jobs(self) -> dict[JobId, JobMetadata]:
@@ -1044,11 +1136,7 @@ class TieringOffloadingManager(OffloadingManager):
             return
 
         for tier_idx in request_level_tiers:
-            tier = self.secondary_tiers[tier_idx]
-            if not self._should_store_to_tier(tier, len(ready_keys)):
-                continue
-            job_metadata = self.create_store_job(ready_keys, req_context, tier_idx)
-            tier.submit_store(job_metadata)
+            self._submit_cascade(tier_idx, ready_keys, req_context)
 
     def _flush_pending_cascades(self) -> None:
         """Retry request-level cascades parked on an in-flight primary write.
@@ -1104,19 +1192,24 @@ class TieringOffloadingManager(OffloadingManager):
         if success:
             # Each participating tier gets its own pin for the async transfer.
             skip_tiers = state.skip_cascade_tiers
-            for tier_idx, tier in enumerate(self.secondary_tiers):
+            for tier_idx in range(len(self.secondary_tiers)):
                 if skip_tiers is not None and tier_idx in skip_tiers:
                     continue
-                if not self._should_store_to_tier(tier, len(keys)):
-                    continue
-                job_metadata = self.create_store_job(keys, req_context, tier_idx)
-                tier.submit_store(job_metadata)
+                self._submit_cascade(tier_idx, keys, req_context)
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
         assert state.pending_primary_stores > 0
         state.pending_primary_stores -= 1
         self._maybe_finalize_request(req_id)
+
+    def _submit_cascade(
+        self, tier_idx: int, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> None:
+        tier = self.secondary_tiers[tier_idx]
+        if self._should_store_to_tier(tier, len(keys)):
+            for batch in tier.cascade_batches(keys):
+                tier.submit_store(self.create_store_job(batch, req_context, tier_idx))
 
     def create_store_job(
         self,

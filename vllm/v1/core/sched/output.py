@@ -234,6 +234,8 @@ class KVConnectorBlockState:
     resolve_block_ids: Callable[[str], tuple[list[int], ...]]
     # Exact Mamba boundary-state hand-offs.
     boundary_state_offloads: dict[str, list[tuple[int, int, int]]]
+    # Zero when this step has no tracked KV writer.
+    writer_step: int = 0
 
     def get_block_ids(self, req_id: str) -> tuple[list[int], ...] | None:
         if req_id not in self.req_ids:
@@ -341,6 +343,9 @@ class SchedulerOutput:
     # when the step schedules no tokens but frees encoder cache entries.
     encoder_cache_events: "list[ECCacheEvent] | None" = None
     encoder_cache_epoch: int = 0
+
+    # The next FCFS head chunk must trim this window even under co-batching.
+    pcp_next_chunk_window: int = 0
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

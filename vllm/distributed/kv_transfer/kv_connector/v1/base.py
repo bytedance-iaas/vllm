@@ -383,6 +383,15 @@ class KVConnectorBase_V1(ABC):
         """Notify the connector that the model no longer reads this step's KV."""
         return
 
+    def get_committed_send_handler(
+        self,
+    ) -> Callable[[KVConnectorMetadata], None] | None:
+        """Optionally submit retired sends from a local MP input reader.
+
+        No loads or model work may run here. Hold receipts until normal binding.
+        """
+        return None
+
     def reset_capture_state(self) -> None:
         """Reset worker state mutated while capturing CUDA graphs."""
         return
@@ -579,6 +588,36 @@ class KVConnectorBase_V1(ABC):
     def get_local_cache_hit_limit_for_replay(self, request: "Request") -> int | None:
         """Limit local reuse when a P/D load can restore replayed KV groups."""
         return None
+
+    def fits_fresh_sync_load(
+        self, request: "Request", num_external_tokens: int
+    ) -> bool:
+        """Can this hit fit the sync byte budget of an empty step?
+
+        An advisory check after a match. It must not reserve any bytes, and
+        the next scheduling step still has to match the request again.
+        """
+        return False
+
+    def has_ready_serial_eic_load(
+        self, request: "Request", *, selected_only: bool = False
+    ) -> bool:
+        """Check EIC readiness, restricted to the matched connector after lookup."""
+        return False
+
+    def get_num_new_matched_tokens_for_step(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        max_sync_compute_tokens: int | None,
+    ) -> tuple[int | None, bool]:
+        """Match a prefix when independent work is already scheduled.
+
+        The optional bound applies only to computing the uncached suffix
+        alongside the load. It must never truncate a cache hit. Connectors
+        without a choice of load mode retain their usual behavior.
+        """
+        return self.get_num_new_matched_tokens(request, num_computed_tokens)
 
     @abstractmethod
     def get_num_new_matched_tokens(

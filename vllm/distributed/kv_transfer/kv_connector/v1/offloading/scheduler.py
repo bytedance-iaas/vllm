@@ -62,6 +62,7 @@ from vllm.v1.kv_offload.base import (
     TierMatcher,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
@@ -533,6 +534,15 @@ class OffloadingConnectorScheduler:
         narrowed it (None if not reached).
         """
         num_computed_tokens = req_status.num_locally_computed_tokens
+        if self.config.mixed_indexer_group_id is not None:
+            # A half-page local hit can have a shared indexer destination. Do
+            # not claim this hit, before core allocates or hashes any blocks.
+            if num_computed_tokens % 128:
+                return 0, None
+            limit = req_status.req.num_tokens - num_computed_tokens
+            if max_num_new_tokens is not None:
+                limit = min(limit, max_num_new_tokens)
+            max_num_new_tokens = round_down(limit, 128)
         max_hit_size_tokens: int = req_status.req.num_tokens
         if self._sliding_window_groups:
             # the last prompt token has to be recomputed to get the logprobs
@@ -891,7 +901,7 @@ class OffloadingConnectorScheduler:
         if boundary > request.shared_prefix_boundary:
             request.shared_prefix_boundary = boundary
 
-    def on_new_request(self, request: Request) -> None:
+    def on_new_request(self, request: Request) -> RequestOffloadState:
         """Called when a new request is added to the scheduler."""
         req_context = _create_req_context(request, self)
         req_status = RequestOffloadState(
@@ -910,12 +920,29 @@ class OffloadingConnectorScheduler:
         self._events_tracker.on_new_request(
             req_context, request, self.config.kv_group_configs
         )
+        return req_status
+
+    def has_ready_serial_eic_load(self, request: Request) -> bool:
+        if (
+            not isinstance(self.manager, TieringOffloadingManager)
+            or self._chunks_being_loaded is None
+            or self._chunks_being_loaded
+            or self._current_batch_load_jobs
+            or self._reset_fence
+        ):
+            return False
+        self._acquire_step()
+        return self.manager.admission_is_resident(
+            self._req_status[request.request_id].req_context
+        )
 
     def get_num_new_matched_tokens(
         self,
         request: Request,
         num_computed_tokens: int,
         max_num_new_tokens: int | None = None,
+        *,
+        max_sync_compute_tokens: int | None = None,
     ) -> tuple[int | None, bool]:
         """Get number of new tokens that can be loaded beyond the
         num_computed_tokens.
@@ -926,6 +953,8 @@ class OffloadingConnectorScheduler:
                 computed tokens for this request
             max_num_new_tokens (int | None): cap on the number of tokens that
                 may be loaded beyond `num_computed_tokens`, if any.
+            max_sync_compute_tokens: optional space for the whole remaining
+                suffix in a step with other work. Larger suffixes load async.
 
         Returns:
             A tuple with the following elements:
@@ -944,7 +973,7 @@ class OffloadingConnectorScheduler:
 
         req_status = self._req_status[request.request_id]
         for group_state in req_status.group_states:
-            group_state.block_ids.clear()
+            group_state.clear_blocks()
         for handler in self._store_handlers.values():
             handler.on_request_restarted(request.request_id)
 
@@ -988,7 +1017,7 @@ class OffloadingConnectorScheduler:
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
 
         sync_load = self._reserve_sync_load(
-            req_status, num_computed_tokens, num_hit_tokens
+            req_status, num_computed_tokens, num_hit_tokens, max_sync_compute_tokens
         )
         return num_hit_tokens, bool(num_hit_tokens) and not sync_load
 
@@ -997,6 +1026,7 @@ class OffloadingConnectorScheduler:
         req_status: RequestOffloadState,
         num_computed_tokens: int,
         num_hit_tokens: int | None,
+        max_sync_compute_tokens: int | None = None,
     ) -> bool:
         """Reserve the step's sync-load budget for a hit, if it fits."""
         req_id = req_status.req.request_id
@@ -1006,6 +1036,15 @@ class OffloadingConnectorScheduler:
             not self.config.sync_load_budget_bytes
             or not num_hit_tokens
             or num_computed_tokens + num_hit_tokens >= req_status.req.num_tokens
+        ):
+            return False
+        # If the request must continue next step anyway, use this step's
+        # independent work for the transfer instead of blocking its forward.
+        # A load-only step has no such cover and keeps the byte-budget rule.
+        if (
+            max_sync_compute_tokens is not None
+            and req_status.req.num_tokens - num_computed_tokens - num_hit_tokens
+            > max_sync_compute_tokens
         ):
             return False
         # Overestimates sliding-window and recurrent groups, which load less.
@@ -1039,14 +1078,26 @@ class OffloadingConnectorScheduler:
         events: list[tuple[int, int, CacheHitSource]] = [
             (end, 0, CacheHitSource.EXTERNAL_UNSPECIFIED)
         ]
+        # Adjacent pages from one tier need just the outer endpoints. Do not
+        # join overlapping ranges: other cache groups may cover either side.
+        get_source = self.manager.get_load_source
+        previous: CacheHitSource | None = None
+        right = start
         for lo, hi, key in req_status.load_key_ranges:
             lo, hi = max(start, lo), min(end, hi)
             if lo >= hi:
                 continue
-            source = CacheHitSource(
-                self.manager.get_load_source(key, req_status.req_context)
-            )
-            events.extend(((lo, 1, source), (hi, -1, source)))
+            source = get_source(key, req_status.req_context)
+            if lo == right and previous == source and previous is not None:
+                right = hi
+                continue
+            if previous is not None:
+                events.append((right, -1, previous))
+            previous = CacheHitSource(source)
+            events.append((lo, 1, previous))
+            right = hi
+        if previous is not None:
+            events.append((right, -1, previous))
 
         # Sweep endpoints instead of rescanning every range for each interval.
         active: Counter[CacheHitSource] = Counter()
@@ -1066,6 +1117,8 @@ class OffloadingConnectorScheduler:
 
     def _num_prefix_blocks(self, group_idx: int, local_prefix_tokens: int) -> int:
         """Return the number of shared prefix blocks in a full-attention group."""
+        if group_idx == self.config.mixed_indexer_group_id:
+            return local_prefix_tokens // 64
         group_config = self._group_configs_by_id.get(group_idx)
         if (
             group_config is None
@@ -1110,6 +1163,7 @@ class OffloadingConnectorScheduler:
         keys_to_load: list[OffloadKey] = []
         req_status.load_key_ranges.clear()
         dst_block_ids: list[int] = []
+        indexer_ids: list[int] = []
         # per group
         group_sizes: list[int] = []
         block_indices: list[int] = []
@@ -1183,6 +1237,20 @@ class OffloadingConnectorScheduler:
                         )
                         req_status.load_key_ranges.append((range_start, range_end, key))
 
+            if (idx := self.config.mixed_indexer_group_id) is not None:
+                halves = blocks.blocks[idx][
+                    2 * load_start_gpu_block_idx : 2 * num_gpu_blocks
+                ]
+                if len(halves) != 2 * num_pending_gpu_blocks or any(
+                    b.is_null
+                    or b.ref_cnt != 1
+                    or (not sync_load and b.block_hash is not None)
+                    for b in halves
+                ):
+                    raise ValueError(
+                        "Missing or non-fresh mixed PCP indexer destination"
+                    )
+                indexer_ids.extend(b.block_id for b in halves)
             dst_block_ids.extend(
                 block.block_id
                 for block in group_blocks[load_start_gpu_block_idx:num_gpu_blocks]
@@ -1197,6 +1265,9 @@ class OffloadingConnectorScheduler:
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )
+
+        if self.config.mixed_indexer_group_id is not None:
+            dst_spec.set_indexer_blocks(indexer_ids)
 
         load_job_id = self._generate_job_id()
         self._current_batch_load_jobs[load_job_id] = TransferJob(
@@ -1234,7 +1305,7 @@ class OffloadingConnectorScheduler:
 
             if is_full_table:
                 for group_state in req_status.group_states:
-                    group_state.block_ids.clear()
+                    group_state.clear_blocks()
 
             if block_id_groups:
                 if self._sliding_window_groups:
@@ -1422,6 +1493,11 @@ class OffloadingConnectorScheduler:
                 store_jobs |= sink.jobs
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
+            has_concurrent_compute=(
+                self.config.mixed_indexer_group_id is not None
+                and bool(self._current_batch_load_jobs)
+                and scheduler_output.total_num_scheduled_tokens > 0
+            ),
             store_jobs=store_jobs,
             jobs_to_flush=self._current_batch_jobs_to_flush,
             offloading_enabled=self._offloading_enabled,

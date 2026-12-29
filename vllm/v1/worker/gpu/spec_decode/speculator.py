@@ -88,6 +88,10 @@ class BaseSpeculator(ABC):
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
 
+    def can_discard_prefill_context(self, batch: InputBatch) -> bool:
+        """Whether skipping this unobserved K=0 step leaves no draft state."""
+        return False
+
     @abstractmethod
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         pass

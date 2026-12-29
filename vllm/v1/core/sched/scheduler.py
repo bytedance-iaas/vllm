@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -98,6 +99,18 @@ from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+
+def _pcp_guarantees_trim(chunk: int, window: int, budget: int, pcp_size: int) -> bool:
+    """Bound both sides of the PCP replay-batch dispatch rule.
+
+    With x other rows the replay batch keeps at most window + x global
+    rows. The padded main batch has at least ceil((chunk + x) / pcp_size)
+    rows per rank. The hardest case is x = budget - chunk, even if all
+    those rows must be kept (e.g. prompt logprobs). Equality runs the
+    untrimmed path, which can still read the preceding chunk.
+    """
+    return (window + budget - chunk) * pcp_size < budget
 
 
 class Scheduler(SchedulerInterface):
@@ -219,6 +232,22 @@ class Scheduler(SchedulerInterface):
             )
 
             self.requires_kv_delivery = self.connector.requires_kv_delivery
+
+        self.eic_serial_load_when_full = (
+            os.getenv("VLLM_DSV41_EIC_SERIAL_LOAD_WHEN_FULL") == "1"
+            and vllm_config.is_dsv41_full_prefill_pcp_mooncake
+            and self.lora_config is None
+            and self.scheduler_config.policy == "fcfs"
+            and (
+                vllm_config.max_concurrent_batches == 1
+                or (
+                    vllm_config.max_concurrent_batches == 2
+                    and self.scheduler_config.async_scheduling
+                    and self.defer_block_free
+                    and not self.defer_async_loads
+                )
+            )
+        )
 
         self.kv_event_publisher = EventPublisherFactory.create(
             self.kv_events_config,
@@ -361,6 +390,13 @@ class Scheduler(SchedulerInterface):
         )
         self.prefix_replay_tokens = replay_windows.pop() if replay_windows else 0
         self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
+        self.defer_pcp_replay = (
+            os.getenv("DSV41_PCP_DEFER_INTERMEDIATE_REPLAY") == "1"
+            and self.prefix_replay_tokens > 0
+            and self.num_prefill_lookahead <= 1
+            and self.policy == SchedulingPolicy.FCFS
+            and vllm_config.is_dsv41_full_prefill_pcp_mooncake
+        )
         # The model runner skips drafting in steps where no scheduled request
         # can use the drafts. Only drafters with their own forward pass reserve
         # lookahead slots.
@@ -742,6 +778,97 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    def _prefer_next_eic_batch(
+        self,
+        request: Request,
+        num_external_tokens: int,
+        suffix: int,
+        remaining: int,
+        draft_slots: int,
+        scheduled: dict[str, int],
+    ) -> bool:
+        """Keep a small transfer and its consumer together in the next batch.
+
+        With two batches in flight, an async load in this batch can make the
+        next forward wait for this batch's completion report. A sync load in
+        the next batch lets us enqueue the consumer while this one runs.
+        Only yield to an already scheduled, terminal batch. Never hold up an
+        empty step or defer a load that needs multiple steps anyway.
+        """
+        limit = self.scheduler_config.long_prefill_token_threshold
+        if (
+            self.vllm_config.max_concurrent_batches != 2
+            or request.num_preemptions
+            or request.resumable
+            or request.has_encoder_inputs
+            or self.aux_output_connector is not None
+            or not 0 < suffix <= self.max_num_scheduled_tokens
+            or suffix <= remaining
+            or suffix > self.scheduler_config.max_num_batched_tokens - draft_slots
+            or (limit > 0 and suffix > limit)
+            or self.connector is None
+            or not self.connector.fits_fresh_sync_load(request, num_external_tokens)
+        ):
+            return False
+        for req in self.running:
+            if (count := scheduled.get(req.request_id)) is not None and (
+                req.num_computed_tokens + count < req.num_tokens
+                or not self._drafts_unused(req, req.num_computed_tokens, count)
+            ):
+                return False
+        return True
+
+    def _pcp_next_chunk_window(
+        self, scheduled: dict[str, int], draft_slots: int
+    ) -> int:
+        """Certify that the next chunk can rebuild all decoder-only SWA.
+
+        An unfinished FCFS head has first use of both budgets. Waiting
+        admissions append after it. A paused step writes no new rows, and
+        preemption abandons the window (prefix hits rewind it on resume).
+        Even a single request must respect the cap that can become active
+        when another request arrives. Equal-to-window chunks read prior KV.
+        """
+        if (
+            len(scheduled) != 1
+            or not self.running
+            or self.need_mamba_block_aligned_split
+            or self.pp_microbatch_cap is not None
+        ):
+            return 0
+        req = self.running[0]
+        window = self.prefix_replay_tokens
+        count = scheduled.get(req.request_id, 0)
+        if (
+            count <= window
+            or req.has_encoder_inputs
+            or req.resumable
+            or req.use_structured_output
+            or req.num_output_tokens
+            or req.num_output_placeholders
+        ):
+            return 0
+        end = req.num_computed_tokens + count
+        limit = self.scheduler_config.long_prefill_token_threshold
+        budget = min(
+            self.max_num_scheduled_tokens,
+            self.scheduler_config.max_num_batched_tokens - draft_slots,
+        )
+        next_chunk = min(
+            req.num_prompt_tokens - end,
+            self.max_model_len - self.num_sampled_tokens_per_step - end,
+            budget,
+            limit if limit > 0 else budget,
+        )
+        if not _pcp_guarantees_trim(
+            next_chunk,
+            window,
+            budget,
+            self.parallel_config.prefill_context_parallel_size,
+        ):
+            return 0
+        return window
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -1116,7 +1243,19 @@ class Scheduler(SchedulerInterface):
                 loads_only = (
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
-                if not loads_only:
+                serial_load = (
+                    self.eic_serial_load_when_full
+                    and num_running < self.max_num_active_reqs
+                    and (token_budget <= 0 or input_budget <= draft_slots)
+                    and self._pause_state == PauseState.UNPAUSED
+                    and not self.kv_holding_waiting
+                    and not self.async_kv_waiting
+                    and not num_async_kv_loads
+                )
+                if serial_load:
+                    loads_only = True
+                    request_queue = self.waiting
+                elif not loads_only:
                     # Requests holding KV blocks are always drained first, and are
                     # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
                     request_queue = self.kv_holding_waiting
@@ -1140,6 +1279,17 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.peek_request()
                 request_id = request.request_id
 
+                if serial_load and (
+                    request.status != RequestStatus.WAITING
+                    or request.num_computed_tokens
+                    or request.num_stale_output_tokens
+                    or request.has_encoder_inputs
+                    or request.mm_features
+                    or request.resumable
+                    or self.connector is None
+                    or not self.connector.has_ready_serial_eic_load(request)
+                ):
+                    break
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
                     skip_request(request_queue)
@@ -1199,20 +1349,41 @@ class Scheduler(SchedulerInterface):
                         block_aligned_local = (
                             num_new_local_computed_tokens - partial_tail
                         )
-                        ext_tokens, load_kv_async = (
-                            self.connector.get_num_new_matched_tokens(
-                                request, block_aligned_local
+                        if self.eic_serial_load_when_full and num_scheduled_tokens:
+                            ext_tokens, load_kv_async = (
+                                self.connector.get_num_new_matched_tokens_for_step(
+                                    request,
+                                    block_aligned_local,
+                                    max(
+                                        0, min(token_budget, input_budget - draft_slots)
+                                    ),
+                                )
                             )
-                        )
+                        else:
+                            ext_tokens, load_kv_async = (
+                                self.connector.get_num_new_matched_tokens(
+                                    request, block_aligned_local
+                                )
+                            )
                         if request.skip_reading_external_kv:
                             ext_tokens, load_kv_async = 0, False
 
                         if ext_tokens is None:
+                            if serial_load:
+                                break
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
                             # the number of matched tokens.
                             skip_request(request_queue)
                             continue
+
+                        if serial_load and (
+                            not load_kv_async
+                            or not self.connector.has_ready_serial_eic_load(
+                                request, selected_only=True
+                            )
+                        ):
+                            break
 
                         if self.prefix_replay_tokens and not (
                             ext_tokens and self._load_restores_replay_window(request)
@@ -1313,6 +1484,22 @@ class Scheduler(SchedulerInterface):
                     if self._ec_transfer_pending(request, effective_computed_tokens):
                         skip_request(request_queue)
                         continue
+
+                    if (
+                        self.eic_serial_load_when_full
+                        and load_kv_async
+                        and num_scheduled_tokens
+                        and request_queue is self.waiting
+                        and self._prefer_next_eic_batch(
+                            request,
+                            num_external_computed_tokens,
+                            request.num_tokens - effective_computed_tokens,
+                            min(token_budget, input_budget - draft_slots),
+                            draft_slots,
+                            num_scheduled_tokens,
+                        )
+                    ):
+                        break
 
                     # Track first scheduled prefill, not post-preemption repeat prefills
                     if request.prefill_stats and request.num_preemptions <= 0:
@@ -1634,6 +1821,8 @@ class Scheduler(SchedulerInterface):
                     self._reserve_parked(request)
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
                     skip_request(request_queue)
+                    if serial_load:
+                        break
                     continue
 
                 request = request_queue.pop_request()
@@ -1769,6 +1958,11 @@ class Scheduler(SchedulerInterface):
         # table. Drained every step so stale offers cannot accumulate.
         boundary_state_offloads = self.kv_cache_manager.take_boundary_state_offloads()
 
+        writer_step = (
+            self.sched_step_seq + 1
+            if self.defer_block_free and total_num_scheduled_tokens > 0
+            else 0
+        )
         kv_connector_block_state = None
         if self.connector is not None:
             # Any request scheduled this step can become a connector job now,
@@ -1782,6 +1976,7 @@ class Scheduler(SchedulerInterface):
                 req_ids=block_state_req_ids,
                 resolve_block_ids=self.kv_cache_manager.get_block_ids,
                 boundary_state_offloads=boundary_state_offloads,
+                writer_step=writer_step,
             )
 
         kv_cache_block_copies, cow_retained_blocks = (
@@ -1829,6 +2024,11 @@ class Scheduler(SchedulerInterface):
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
+            pcp_next_chunk_window=(
+                self._pcp_next_chunk_window(num_scheduled_tokens, draft_slots)
+                if self.defer_pcp_replay and not drafts_needed
+                else 0
+            ),
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -1858,8 +2058,8 @@ class Scheduler(SchedulerInterface):
 
         # Advance the fence only for non-empty steps (those that actually
         # write KV and have their output processed later in update_from_output).
-        if self.defer_block_free and total_num_scheduled_tokens > 0:
-            self.sched_step_seq += 1
+        if writer_step:
+            self.sched_step_seq = writer_step
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)

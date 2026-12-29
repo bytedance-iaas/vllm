@@ -44,7 +44,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -74,6 +74,29 @@ def _trailing_context_rows(
     return np.repeat(window_start - kept_start, keep) + np.arange(int(keep.sum()))
 
 
+def _pcp_draft_window(groups: list[KVCacheGroup], num_steps: int) -> int | None:
+    """Keep complete tail blocks for every DSpark layer on the producer."""
+    widths = []
+    for group in groups:
+        params = group.manager_config.params
+        if isinstance(params, DFlashSlidingWindowManager.Params):
+            tail = params.tail_tokens
+        elif (
+            type(params) is SlidingWindowManager.Params
+            and params.bounded_replay
+            and not group.prefix_cacheable
+            and params.sliding_window >= num_steps + 1
+        ):
+            # DeepseekV4SWACache uses the ordinary SWA manager. Each chunk
+            # writes the full live window, including pages sent to Decode.
+            # Retain a full verify as well for potentially rejected rows.
+            tail = params.sliding_window + num_steps
+        else:
+            return None
+        widths.append(tail + params.extra_retained_tokens + group.block_size - 1)
+    return max(widths, default=None)
+
+
 class DSparkSpeculator(DFlashSpeculator):
     _speculator_name = "DSpark"
 
@@ -81,7 +104,8 @@ class DSparkSpeculator(DFlashSpeculator):
         super().__init__(vllm_config, device)
 
         # Use the target topology, before the draft config replaces PCP with 1.
-        if vllm_config.is_dsv41_full_prefill_pcp_mooncake:
+        self._pcp_producer = vllm_config.is_dsv41_full_prefill_pcp_mooncake
+        if self._pcp_producer:
             window = vllm_config.model_config.hf_text_config.sliding_window
             if isinstance(window, int) and window > 0:
                 self._context_projection_chunk_size = self.max_num_reqs * window
@@ -289,27 +313,58 @@ class DSparkSpeculator(DFlashSpeculator):
                 elif isinstance(params, SlidingWindowManager.Params):
                     tails.append(window + params.extra_retained_tokens)
             self.context_window = max(tails)
+        self._producer_window = (
+            _pcp_draft_window(draft_groups, self.num_speculative_steps)
+            if self._pcp_producer
+            else None
+        )
+        self._discard_producer_window = (
+            self._producer_window
+            if all(not group.prefix_cacheable for group in draft_groups)
+            else None
+        )
+        if self.context_window is not None or self._producer_window is not None:
             self._context_row_pool = UvaBufferPool(self.max_num_tokens, torch.int64)
 
-    def _context_rows(self, input_batch: InputBatch) -> torch.Tensor | None:
+    def can_discard_prefill_context(self, batch: InputBatch) -> bool:
+        """Called on the global batch after ruling out observable target logits."""
+        # On a full PCP producer the runner invalidates all K=0 draft IDs.
+        # Stored logits have no consumer until a fresh proposal overwrites them.
+        window = self._discard_producer_window or self.context_window
+        if (
+            type(self) is not DSparkSpeculator
+            or window is None
+            or (self.draft_logits is not None and not self._discard_producer_window)
+            or self.acceptance_estimator is not None
+            or self.draft_watermarker is not None
+        ):
+            return False
+        # Later chunks must rebuild even the oldest partial transfer block.
+        end = batch.seq_lens_cpu_upper_bound.numpy()[: batch.num_reqs]
+        return bool(np.all(batch.prefill_len_np - end >= window))
+
+    def bounded_context_rows(self, input_batch: InputBatch) -> np.ndarray | None:
         """Keep only scheduled rows within each request's draft context window.
 
         Adaptive verification shortens leading Decode requests only. Their query
         lengths already fit the window, so CPU boundaries remain valid here.
         """
+        window = self._producer_window or self.context_window
         if (
-            self.context_window is None
+            window is None
             or input_batch.num_reqs == 0
             or (
                 input_batch.max_query_len is not None
-                and input_batch.max_query_len <= self.context_window
+                and input_batch.max_query_len <= window
             )
         ):
             return None
-        rows = _trailing_context_rows(
-            input_batch.query_start_loc_np[: input_batch.num_reqs + 1],
-            self.context_window,
+        return _trailing_context_rows(
+            input_batch.query_start_loc_np[: input_batch.num_reqs + 1], window
         )
+
+    def _context_rows(self, input_batch: InputBatch) -> torch.Tensor | None:
+        rows = self.bounded_context_rows(input_batch)
         return None if rows is None else self._context_row_pool.copy_to_uva(rows)
 
     def supports_batch_sharded_draft_logits(self) -> bool:
