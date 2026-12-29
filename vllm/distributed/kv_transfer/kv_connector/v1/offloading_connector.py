@@ -48,6 +48,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
@@ -167,16 +168,92 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
-        self.connector_scheduler.on_new_request(request)
+        state = self.connector_scheduler.on_new_request(request)
+        manager = self.connector_scheduler.manager
+        if (
+            not isinstance(manager, TieringOffloadingManager)
+            or manager.admission_tier is None
+        ):
+            return
+        tier = manager.admission_tier
+        groups = state.config.kv_group_configs
+        params = request.kv_transfer_params or {}
+        if (
+            not tier.accepts_admission(request.num_prompt_tokens)
+            or len(groups) != 1
+            or request.resumable
+            or request.skip_reading_external_kv
+            or "kv_load_tiers" in params
+            or "max_load_tokens" in params
+        ):
+            return
+        (group,) = groups
+        first = group.hashes_per_chunk - 1
+        if (
+            group.tokens_per_chunk != 128
+            or group.group_idx != tier.pages.group_id
+            or group.sliding_window_size_in_chunks is not None
+            or len(request.block_hashes) <= first
+            or self._kv_cache_manager is None
+            or self._kv_cache_manager.block_pool.get_cached_block(
+                request.block_hashes[first], [group.group_idx]
+            )
+            is not None
+        ):
+            return
+        state.update_offload_keys()
+        pages = (request.num_prompt_tokens - 1) // 128
+        with manager.lock:
+            manager.offer_admission(
+                state.req_context, state.group_states[0].offload_keys[:pages]
+            )
+
+    @cached_property
+    def _uses_admission_tier(self) -> bool:
+        manager = self.scheduler.manager
+        return (
+            isinstance(manager, TieringOffloadingManager)
+            and manager.admission_tier is not None
+        )
+
+    def fits_fresh_sync_load(self, request: Request, num_external_tokens: int) -> bool:
+        if not self._uses_admission_tier:
+            return False
+        config = self.scheduler.config
+        return (
+            0
+            < num_external_tokens * config.kv_bytes_per_token
+            <= config.sync_load_budget_bytes
+        )
+
+    def has_ready_serial_eic_load(
+        self, request: Request, *, selected_only: bool = False
+    ) -> bool:
+        return self._uses_admission_tier and self.scheduler.has_ready_serial_eic_load(
+            request
+        )
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
+    ) -> tuple[int | None, bool]:
+        return self.get_num_new_matched_tokens_for_step(
+            request, num_computed_tokens, None
+        )
+
+    def get_num_new_matched_tokens_for_step(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        max_sync_compute_tokens: int | None,
     ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(
             request,
             num_computed_tokens,
             max_num_new_tokens=self._max_loadable_tokens(request, num_computed_tokens),
+            max_sync_compute_tokens=(
+                max_sync_compute_tokens if self._uses_admission_tier else None
+            ),
         )
 
     def _max_loadable_tokens(

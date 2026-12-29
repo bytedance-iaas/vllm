@@ -7,6 +7,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
@@ -90,6 +91,7 @@ class TransferJob:
     is_promotion: bool
     req_context: ReqContext
     submit_time: float = field(default_factory=time.monotonic)
+    speculative: bool = False
 
 
 @dataclass(slots=True)
@@ -259,6 +261,19 @@ class SecondaryTierManager(ABC):
 
         """
         pass
+
+    max_chunks_per_cascade: int = 0
+
+    def cascade_batches(
+        self, keys: Collection[OffloadKey]
+    ) -> Iterable[Collection[OffloadKey]]:
+        """Partition before pinning primary slots; each batch owns its completion."""
+        if not self.max_chunks_per_cascade:
+            yield keys
+            return
+        it = iter(keys)
+        while batch := tuple(islice(it, self.max_chunks_per_cascade)):
+            yield batch
 
     @abstractmethod
     def submit_store(self, job_metadata: TransferJob) -> None:
