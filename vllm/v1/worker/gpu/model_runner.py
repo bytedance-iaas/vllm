@@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -341,6 +342,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._pcp_full_prefill = (
             self.pcp_manager is not None
             and vllm_config.is_dsv41_full_prefill_pcp_mooncake
+        )
+
+        self._skip_pcp_prefill_sampler = (
+            self._pcp_full_prefill
+            and os.getenv("DSV41_PCP_SKIP_INTERMEDIATE_SAMPLER") == "1"
         )
 
         # Pooling models.
@@ -2405,9 +2411,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
-        sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output, dp_sync_state
-        )
+        skipped = None
+        if (
+            self._skip_pcp_prefill_sampler
+            and not num_spec_tokens
+            and grammar_output is None
+            and self.pp_handler is None
+            and self.batch_sharder is None
+            and self.collective_lm_head is None
+            and self.aux_output_connector is None
+            and type(self.sampler) is Sampler
+            and self.prompt_logprobs_worker is not None
+        ):
+            skipped = self.sampler.try_skip_discarded_prefill(
+                input_batch, self.prompt_logprobs_worker
+            )
+        if skipped is not None:
+            sampler_output, num_sampled, num_rejected = (
+                skipped,
+                skipped.num_sampled,
+                skipped.num_rejected,
+            )
+        else:
+            sampler_output, num_sampled, num_rejected = self.sample(
+                hidden_states, input_batch, grammar_output, dp_sync_state
+            )
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
