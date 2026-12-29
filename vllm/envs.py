@@ -339,6 +339,8 @@ if TYPE_CHECKING:
     VLLM_DSV41_PCP_SWA_TAILS: bool = False
     VLLM_DSV41_PCP_SWA_PRIORITY: bool = False
     VLLM_DSV41_PCP_INPLACE_Q_ROPE: bool = False
+    VLLM_DSV41_PCP_MHC_FUSED_INPUT: bool = False
+    VLLM_DSV41_PCP_MHC_CACHED_POST: bool = False
     VLLM_DSV41_PCP_ALIGN_REPLAY: bool = False
     VLLM_DSV41_PCP_REPLAY_OWNER_MOE: bool = False
     VLLM_DSV41_PCP_SHARD_INDEXER: bool = False
@@ -2302,6 +2304,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_DSV41_PCP_INPLACE_Q_ROPE": lambda: (
         os.getenv("VLLM_DSV41_PCP_INPLACE_Q_ROPE") == "1"
+    ),
+    "VLLM_DSV41_PCP_MHC_FUSED_INPUT": lambda: (
+        os.getenv("VLLM_DSV41_PCP_MHC_FUSED_INPUT") == "1"
+    ),
+    "VLLM_DSV41_PCP_MHC_CACHED_POST": lambda: (
+        os.getenv("VLLM_DSV41_PCP_MHC_CACHED_POST") == "1"
     ),
     "VLLM_DSV41_PCP_ALIGN_REPLAY": lambda: (
         os.getenv("VLLM_DSV41_PCP_ALIGN_REPLAY") == "1"

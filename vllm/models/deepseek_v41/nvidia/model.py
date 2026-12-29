@@ -467,14 +467,19 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_eps = config.hc_eps
         self.hc_post_alpha = 2.0
         if vllm_config.kernel_config.enable_jit_warmup and current_platform.is_cuda():
-            from vllm.model_executor.kernels.mhc.tilelang import sm120_mhc_tuning
+            from vllm.model_executor.kernels.mhc.tilelang import (
+                sm120_mhc_tuning,
+                use_mhc_post_collapse,
+            )
             from vllm.model_executor.kernels.mhc.tilelang_kernels import (
                 _MHC_FUSED_TILELANG_KERNEL,
+                _MHC_POST_TILELANG_KERNEL,
                 _SM120_MHC_POST_TILELANG_KERNEL,
                 mhc_fused_post_pre_splits,
             )
             from vllm.model_executor.kernels.mhc.warmup import (
                 HC_PRENORM_GEMM_KERNEL,
+                MHC_POST_COLLAPSE_KERNEL,
                 MHC_PRE_NORM_KERNEL,
                 compute_mhc_pre_num_splits,
             )
@@ -486,6 +491,13 @@ class DeepseekV4DecoderLayer(nn.Module):
                 max_tokens = (max_tokens + tp_size - 1) // tp_size
             hc_dim = self.hc_mult * self.hidden_size
             tuning = sm120_mhc_tuning(self.hidden_size, self.hc_mult)
+            if envs.VLLM_DSV41_PCP_MHC_CACHED_POST and (
+                self.hidden_size,
+                self.hc_mult,
+            ) == (5120, 4):
+                _MHC_POST_TILELANG_KERNEL.register_warmup(
+                    hidden_size=self.hidden_size, hc_mult=self.hc_mult
+                )
             tuned_splits: tuple[int, ...] = ()
             dg_splits: tuple[int, ...] = ()
             use_deep_gemm = is_deep_gemm_supported()
@@ -557,13 +569,32 @@ class DeepseekV4DecoderLayer(nn.Module):
                 if mhc_stream is not None and not self.ampere_mhc
                 else ("fused",)
             )
+            warm_post_collapse = use_deep_gemm and use_mhc_post_collapse(
+                torch.device(vllm_config.device_config.device),
+                self.hidden_size,
+                self.hc_mult,
+                max_tokens,
+            )
+            if warm_post_collapse:
+                MHC_POST_COLLAPSE_KERNEL.register_warmup(norm_eps=self.rms_norm_eps)
             for variant in variants:
-                for split_mode in split_modes:
+                collapse = (
+                    warm_post_collapse
+                    and variant["use_pre_mix_in"]
+                    and not variant.get("write_aux", False)
+                )
+                modes = (
+                    (*split_modes, "stats")
+                    if collapse and "stats" not in split_modes
+                    else split_modes
+                )
+                for split_mode in modes:
                     MHC_PRE_NORM_KERNEL.register_warmup(
                         split_mode=split_mode,
                         max_tokens=(
                             max_tokens
                             if split_mode == "fused"
+                            or (collapse and split_mode == "stats")
                             else min(max_tokens, MHC_OVERLAP_MAX_TOKENS)
                         ),
                         hidden_size=self.hidden_size,
