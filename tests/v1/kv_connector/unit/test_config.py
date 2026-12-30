@@ -7,12 +7,14 @@ import sys
 
 import pytest
 
+from vllm import envs
 from vllm.config import (
     CacheConfig,
     KVTransferConfig,
     ParallelConfig,
     VllmConfig,
 )
+from vllm.device_allocator import alloc_conf
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
 pytestmark = pytest.mark.cpu_test
@@ -216,6 +218,42 @@ def test_no_kv_connector_ignores_expandable_segments(monkeypatch):
     configured."""
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     _build_config(kv_connector=None)
+
+
+@pytest.fixture
+def runtime_segments(monkeypatch):
+    for name in alloc_conf.ALLOC_CONF_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(envs, "VLLM_RUNTIME_EXPANDABLE_SEGMENTS", True)
+
+
+@pytest.mark.parametrize("name", alloc_conf.ALLOC_CONF_ENV_VARS)
+def test_runtime_segments_require_non_expandable_startup(
+    runtime_segments, monkeypatch, name
+):
+    monkeypatch.setenv(name, "max_split_size_mb:512,expandable_segments:True")
+    with pytest.raises(ValueError, match=name):
+        _build_config(kv_connector=None)
+    monkeypatch.setenv(name, "expandable_segments:False")
+    config = _build_config(kv_connector="MooncakeConnector")
+    assert config.kv_transfer_config.kv_connector == "MooncakeConnector"
+
+
+@pytest.mark.parametrize("mode", ["enable_sleep_mode", "enable_cumem_allocator"])
+def test_runtime_segments_reject_cumem(runtime_segments, mode):
+    with pytest.raises(ValueError, match=mode):
+        _build_config(kv_connector=None, **{mode: True})
+
+
+@pytest.mark.parametrize("connector", ["MooncakeConnector", "MooncakeStoreConnector"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_runtime_segments_reject_custom_pool(runtime_segments, connector, nested):
+    extra = {"custom_mem_pool": True}
+    if nested:
+        child = {"kv_connector": connector, "kv_connector_extra_config": extra}
+        connector, extra = "MultiConnector", {"connectors": [child]}
+    with pytest.raises(ValueError, match="custom_mem_pool"):
+        _build_config(kv_connector=connector, kv_connector_extra_config=extra)
 
 
 def test_kv_offloading_size_only_uses_native_default():

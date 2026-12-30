@@ -1401,8 +1401,27 @@ class VllmConfig:
                 "VLLM_RELOAD_MODE=auto or layerwise."
             )
 
+    def _verify_runtime_expandable_segments(self) -> None:
+        from vllm.device_allocator import alloc_conf
+
+        conflict = "VLLM_RUNTIME_EXPANDABLE_SEGMENTS is incompatible with "
+        for name in alloc_conf.ALLOC_CONF_ENV_VARS:
+            if alloc_conf.conf_flag_enabled(
+                os.getenv(name, ""), alloc_conf.EXPANDABLE_SEGMENTS
+            ):
+                raise ValueError(conflict + f"{name}=expandable_segments:True")
+        if self.model_config is not None:
+            if self.model_config.enable_sleep_mode:
+                raise ValueError(conflict + "enable_sleep_mode")
+            if self.model_config.enable_cumem_allocator:
+                raise ValueError(conflict + "enable_cumem_allocator")
+        if self.kv_transfer_config and self.kv_transfer_config.uses_custom_mem_pool():
+            raise ValueError(conflict + "custom_mem_pool")
+
     def _verify_kv_transfer_compat(self) -> None:
         """Reject configurations that silently corrupt KV transfers."""
+        if envs.VLLM_RUNTIME_EXPANDABLE_SEGMENTS:
+            self._verify_runtime_expandable_segments()
         if (
             self.kv_transfer_config is None
             or self.kv_transfer_config.kv_connector is None
