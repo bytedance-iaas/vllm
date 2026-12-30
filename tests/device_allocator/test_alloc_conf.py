@@ -2,12 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import pytest
+import torch
 
+from vllm import envs
 from vllm.device_allocator import alloc_conf
+from vllm.platforms import current_platform
+from vllm.platforms.interface import PlatformEnum
 
 pytestmark = pytest.mark.cpu_test
 
 ES = alloc_conf.EXPANDABLE_SEGMENTS
+FLAG = "VLLM_RUNTIME_EXPANDABLE_SEGMENTS"
 
 
 @pytest.mark.parametrize(
@@ -145,3 +150,67 @@ def test_non_expandable_allocations(monkeypatch):
             pass
         raise RuntimeError("capture failed")
     assert writes == ["max_split_size_mb:512,expandable_segments:False", conf]
+
+
+@pytest.mark.parametrize("raw,expected", [(None, False), ("0", False), ("1", True)])
+def test_runtime_segments_env(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv(FLAG, raising=False)
+    else:
+        monkeypatch.setenv(FLAG, raw)
+    assert envs.environment_variables[FLAG]() is expected
+
+
+@pytest.mark.parametrize(
+    "enabled,platform,backend,switch",
+    [
+        (False, PlatformEnum.CUDA, "native", False),
+        (True, PlatformEnum.CPU, "native", False),
+        (True, PlatformEnum.CUDA, "cudaMallocAsync", False),
+        (True, PlatformEnum.CUDA, "native", True),
+        (True, PlatformEnum.ROCM, "native", True),
+    ],
+)
+def test_runtime_segments_after_warmup(monkeypatch, enabled, platform, backend, switch):
+    from vllm.v1.worker.gpu.eplb_utils import EPLBController
+    from vllm.v1.worker.gpu_worker import Worker
+    from vllm.v1.worker.worker_base import CompilationTimes
+
+    events = []
+    times = CompilationTimes(1.0, 2.0, 32768)
+
+    class Runner:
+        eplb = EPLBController(None, torch.device("cpu"))
+
+    class WarmupWorker(Worker):
+        def __init__(self):
+            self.model_runner = Runner()
+
+        def _compile_or_warm_up_model(self):
+            assert self.model_runner.eplb.suppressed
+            events.append("warmup")
+            return times
+
+    settings = {"PYTORCH_ALLOC_CONF": "max_split_size_mb:512"}
+
+    def set_settings(conf):
+        events.append(conf)
+        settings["expandable_segments"] = True
+
+    monkeypatch.setattr(envs, FLAG, enabled)
+    monkeypatch.setattr(current_platform, "_enum", platform)
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: backend)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
+    monkeypatch.setattr(
+        torch.cuda.memory, "_snapshot", lambda: {"allocator_settings": settings}
+    )
+    monkeypatch.setattr(
+        torch._C, "_accelerator_setAllocatorSettings", set_settings, raising=False
+    )
+    worker = WarmupWorker()
+    assert worker.compile_or_warm_up_model() is times
+    assert not worker.model_runner.eplb.suppressed
+    expected = ["warmup"]
+    if switch:
+        expected.extend(["empty", "max_split_size_mb:512,expandable_segments:True"])
+    assert events == expected

@@ -383,6 +383,7 @@ if TYPE_CHECKING:
     VLLM_ELASTIC_EP_SCALE_UP_LAUNCH: bool = False
     VLLM_ELASTIC_EP_DRAIN_REQUESTS: bool = False
     VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: bool = True
+    VLLM_RUNTIME_EXPANDABLE_SEGMENTS: bool = False
     VLLM_XPU_SUPPORT_FP8_QUERY: bool | None = None
     VLLM_XPU_USE_SAMPLER_KERNEL: bool = True
     VLLM_XPU_INC_WNA16_BACKEND: Literal["auto", "ark", "w4a16", "w4a8"] = "auto"
@@ -2507,6 +2508,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # memory allocation. Enabled by default as of v0.21.0
     "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS": lambda: bool(
         int(os.getenv("VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", "1"))
+    ),
+    "VLLM_RUNTIME_EXPANDABLE_SEGMENTS": lambda: bool(
+        int(os.getenv("VLLM_RUNTIME_EXPANDABLE_SEGMENTS", "0"))
     ),
     # whether use xpu specific sample kernel
     # Whether XPU attention takes an FP8 query. If unset, enabled on Xe3p

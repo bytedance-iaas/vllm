@@ -1076,7 +1076,30 @@ class Worker(WorkerBase):
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Warmup forwards record expert load like real ones.
         with self.model_runner.eplb.suppress():
-            return self._compile_or_warm_up_model()
+            times = self._compile_or_warm_up_model()
+        if envs.VLLM_RUNTIME_EXPANDABLE_SEGMENTS:
+            self._enable_runtime_expandable_segments()
+        return times
+
+    @staticmethod
+    def _enable_runtime_expandable_segments() -> None:
+        """Keep registered KV and graph allocations on stable pages during startup."""
+        from vllm.device_allocator import alloc_conf
+
+        if not current_platform.is_cuda_alike() or (
+            torch.cuda.get_allocator_backend() != "native"
+        ):
+            logger.info("Skipping runtime expandable segments outside CUDA/ROCm native")
+            return
+        torch.cuda.empty_cache()
+        alloc_conf.set_alloc_conf(
+            alloc_conf.with_conf_flag(
+                alloc_conf.current_alloc_conf(), alloc_conf.EXPANDABLE_SEGMENTS, True
+            )
+        )
+        if alloc_conf.expandable_segments_enabled() is not True:
+            raise RuntimeError("Cannot verify runtime expandable_segments=True")
+        logger.info("Enabled runtime expandable_segments=True after model warmup")
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         if self.cache_config.enable_extensible_kv_cache:
